@@ -1,14 +1,17 @@
-import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  ExecUsageError, MAX_EXEC_IMAGE_BYTES, MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, detectImageMimeType, loadExecImage,
-  loadExecImages, parseExecPermission, parseExecTimeout, resolveExecPrompt, runExec,
+  ExecUsageError, FLARE_ANSWER_FORMAT_METHOD, MAX_EXEC_ANSWER_FORMAT_BYTES, MAX_EXEC_FIELD_BYTES, MAX_EXEC_IMAGE_BYTES,
+  MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, MAX_EXEC_LINE_BYTES, MAX_EXEC_DEPTH, assertExecAnswerFormatExclusive,
+  assertExecOutputSchemaStdinFree, detectImageMimeType, encodeExecEventLine, encodeExecFinalLine, execErrorRecord,
+  loadExecAnswerFormat, loadExecImage, loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission,
+  parseExecTimeout, promptReadsStdin, resolveExecPrompt, runExec,
 } from '../src/commands/exec.js'
 import type { Connection } from '../src/dsh/connection.js'
 import type { ResolvedTarget } from '../src/types.js'
-import { makeFakeConnection } from './support/fixtures.js'
+import { FLARE_BRIDGE_METHODS, makeFakeConnection } from './support/fixtures.js'
 
 /** A PNG's magic bytes: the only thing `--image` validation trusts. */
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
@@ -728,3 +731,631 @@ describe('runExec (dst exec) over a scripted connection', () => {
 // Type-level guard: the fake connection really is a Connection for `runExec`'s seam.
 const _connectionTypeCheck: (connection: Connection) => Connection = connection => connection
 void _connectionTypeCheck
+
+// ---- output formats: json summary & bounded ndjson stream ------------------------------------ //
+
+describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
+  const parseLines = (out: string): Array<Record<string, any>> =>
+    out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+
+  it('resolves --output-format and rejects conflicts or bad values', () => {
+    expect(parseExecOutputFormat(undefined, false)).toBe('text')
+    expect(parseExecOutputFormat(undefined, true)).toBe('ndjson')
+    expect(parseExecOutputFormat('json', false)).toBe('json')
+    expect(parseExecOutputFormat(' NDJSON ', false)).toBe('ndjson')
+    expect(parseExecOutputFormat('ndjson', true)).toBe('ndjson')
+    for (const raw of ['text', 'json']) {
+      expect(() => parseExecOutputFormat(raw, true), raw).toThrow(ExecUsageError)
+    }
+    for (const raw of ['yaml', '', 'stream']) {
+      expect(() => parseExecOutputFormat(raw, false), raw).toThrow(ExecUsageError)
+    }
+    expect(parseExecIncludeDeltas('ndjson', true)).toBe(true)
+    expect(parseExecIncludeDeltas('ndjson', false)).toBe(false)
+    expect(() => parseExecIncludeDeltas('text', true)).toThrow(ExecUsageError)
+    expect(() => parseExecIncludeDeltas('json', true)).toThrow(ExecUsageError)
+  })
+
+  it('emits the ndjson session bookend, core commit-point events and a lossless final', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt', messageId: 'm1' } },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        fake.notify('session.event', { sessionId: sid, event: { type: 'turn/start', data: { turn: 1 } } })
+        fake.notify('session.event', { sessionId: sid, event: { type: 'step/start', data: { turn: 1, step: 1 } } })
+        e.toolCall('read', '{"path":"src/a.ts"}')
+        e.toolResult('read', 'file body', false, 'c1')
+        fake.notify('session.event', {
+          sessionId: sid,
+          event: {
+            type: 'assistant/message',
+            data: {
+              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+              message: { content: [{ type: 'reasoning', thinking: 'thinking hard' }, { type: 'text', text: 'done' }] },
+            },
+          },
+        })
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      outputFormat: 'ndjson',
+    }))
+    expect(result.code).toBe(0)
+    const lines = parseLines(result.out)
+    for (const line of lines) expect(line.version).toBe(1)
+    expect(lines.map(line => line.type)).toEqual([
+      'session', 'turn_started', 'step_started', 'tool_call', 'tool_result',
+      'thinking', 'text', 'step_completed', 'turn_completed', 'final',
+    ])
+    const session = lines[0]!
+    expect(session).toMatchObject({
+      sessionId: sid, profile: 'flare', provider: 'flare', model: 'local-model', effort: null, cwd: '/work', resumed: false,
+    })
+    expect(lines[1]).toMatchObject({ type: 'turn_started', turn: 1 })
+    expect(lines[2]).toMatchObject({ type: 'step_started', turn: 1, step: 1 })
+    expect(lines[3]).toMatchObject({ type: 'tool_call', callId: '', name: 'read', arguments: '{"path":"src/a.ts"}' })
+    expect(lines[4]).toMatchObject({ type: 'tool_result', name: 'read', isError: false, output: 'file body' })
+    expect(lines[5]).toMatchObject({ type: 'thinking', text: 'thinking hard' })
+    expect(lines[6]).toMatchObject({ type: 'text', text: 'done' })
+    expect(lines[7]).toMatchObject({ type: 'step_completed', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } })
+    expect(lines[8]).toMatchObject({ type: 'turn_completed', turn: 1, reason: 'completed' })
+    const final = lines[9]!
+    expect(final).toMatchObject({
+      type: 'final', version: 1, sessionId: sid, profile: 'flare', provider: 'flare', model: 'local-model',
+      effort: null, cwd: '/work', resumed: false, status: 'ok', finishReason: 'completed', text: 'done',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, toolCalls: 1, deniedApprovals: 0,
+    })
+    expect(typeof final.durationMs).toBe('number')
+    expect(final.durationMs).toBeGreaterThanOrEqual(0)
+    // Stderr stays quiet on a clean run even in ndjson mode.
+    expect(result.err).toBe('')
+  })
+
+  it('streams reasoning_delta and text_delta only with --include-deltas', async () => {
+    const runWith = async (includeDeltas: boolean): Promise<Array<Record<string, any>>> => {
+      let sid = ''
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return {} },
+        'session/wait': () => {
+          const e = events(fake, () => sid)
+          e.stream({ type: 'reasoning-delta', text: 'hmm' })
+          e.stream({ type: 'text-delta', text: 'hel' })
+          e.stream({ type: 'text-delta', text: 'lo' })
+          e.assistant('hello')
+          e.turnEnd('completed')
+          return {}
+        },
+      })
+      const result = await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        outputFormat: 'ndjson', ...(includeDeltas ? { includeDeltas: true } : {}),
+      }))
+      expect(result.code).toBe(0)
+      return parseLines(result.out)
+    }
+    const commit = await runWith(false)
+    expect(commit.some(line => line.type === 'reasoning_delta' || line.type === 'text_delta')).toBe(false)
+    const streamed = await runWith(true)
+    expect(streamed.filter(line => line.type === 'reasoning_delta' || line.type === 'text_delta')).toEqual([
+      { type: 'reasoning_delta', version: 1, text: 'hmm' },
+      { type: 'text_delta', version: 1, text: 'hel' },
+      { type: 'text_delta', version: 1, text: 'lo' },
+    ])
+  })
+
+  it('bounds non-final fields at 8 KiB and lines at 32 KiB while final.text stays lossless', async () => {
+    const hugeOutput = 'x'.repeat(100 * 1024)
+    const hugeAnswer = 'y'.repeat(50 * 1024)
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.toolResult('shell', hugeOutput, false, 'c1')
+        e.assistant(hugeAnswer)
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+    }))
+    expect(result.code).toBe(0)
+    const rawLines = result.out.split('\n').filter(line => line.length > 0)
+    const toolLine = rawLines.find(line => JSON.parse(line).type === 'tool_result')!
+    expect(Buffer.byteLength(toolLine, 'utf8')).toBeLessThanOrEqual(MAX_EXEC_LINE_BYTES)
+    const toolRecord = JSON.parse(toolLine) as Record<string, any>
+    expect(toolRecord.truncated).toBe(true)
+    expect(Buffer.byteLength(toolRecord.output, 'utf8')).toBeLessThanOrEqual(MAX_EXEC_FIELD_BYTES)
+    expect(toolRecord.output.endsWith('…')).toBe(true)
+    const finalLine = rawLines.find(line => JSON.parse(line).type === 'final')!
+    const final = JSON.parse(finalLine) as Record<string, any>
+    expect(final.text).toBe(hugeAnswer)
+    expect(final.text.length).toBe(hugeAnswer.length)
+
+    // The encoders enforce the depth cap and redact every non-final string.
+    const nested: Record<string, any> = {}
+    let cursor = nested
+    for (let depth = 0; depth < MAX_EXEC_DEPTH + 4; depth += 1) {
+      const next: Record<string, any> = {}
+      cursor.child = next
+      cursor = next
+    }
+    const encoded = JSON.parse(encodeExecEventLine({ type: 'probe', nested }, ['sk-secret-12345678'])) as Record<string, any>
+    expect(encoded.truncated).toBe(true)
+    expect(JSON.stringify(encoded)).toContain('[truncated: depth]')
+    const redacted = JSON.parse(encodeExecEventLine({ type: 'tool_call', arguments: 'key sk-secret-12345678' }, ['sk-secret-12345678'])) as Record<string, any>
+    expect(redacted.arguments).toBe('key [redacted]')
+    expect(redacted.truncated).toBeUndefined()
+    // A record right at the 32 KiB line cap is shrunk and marked truncated.
+    const wide = Object.fromEntries(Array.from({ length: 40 }, (_value, index) => [`field${index}`, 'z'.repeat(MAX_EXEC_FIELD_BYTES)]))
+    const shrunkLine = encodeExecEventLine({ type: 'wide', ...wide }, [])
+    expect(Buffer.byteLength(shrunkLine, 'utf8')).toBeLessThanOrEqual(MAX_EXEC_LINE_BYTES)
+    expect(JSON.parse(shrunkLine).truncated).toBe(true)
+    // final.text is exempt; other final fields are still redacted and bounded.
+    const finalLineOut = encodeExecFinalLine({
+      type: 'final', text: `answer sk-secret-12345678 ${'q'.repeat(9000)}`, error: 'boom sk-secret-12345678',
+    }, ['sk-secret-12345678'])
+    const parsedFinal = JSON.parse(finalLineOut) as Record<string, any>
+    expect(parsedFinal.text).toContain('sk-secret-12345678')
+    expect(parsedFinal.error).toBe('boom [redacted]')
+  })
+
+  it('reports approval denials in ndjson and json, and honors --allow-denied', async () => {
+    const scenario = async (allowDenied: boolean, outputFormat: 'ndjson' | 'json') => {
+      let sid = ''
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return {} },
+        'session/wait': async () => {
+          const decision = await fake.request('approval/request', { toolName: 'bash', reason: 'run the suite' })
+          expect(decision).toEqual({ outcome: 'rejected' })
+          const e = events(fake, () => sid)
+          e.assistant('polite answer')
+          e.turnEnd('completed')
+          return {}
+        },
+      })
+      return await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        outputFormat, ...(allowDenied ? { allowDenied: true } : {}),
+      }))
+    }
+
+    const denied = await scenario(false, 'ndjson')
+    expect(denied.code).toBe(1)
+    const lines = parseLines(denied.out)
+    expect(lines.some(line => line.type === 'approval_denied' && line.toolName === 'bash' && line.reason === 'run the suite')).toBe(true)
+    const final = lines.find(line => line.type === 'final')!
+    expect(final.status).toBe('denied')
+    expect(final.text).toBe('polite answer')
+    expect(final.deniedApprovals).toBe(1)
+    const error = lines.at(-1)!
+    expect(error).toMatchObject({ type: 'error', version: 1, code: 'denied', exitCode: 1 })
+    expect(String(error.message)).toContain('unsafe action denied (pass --yes or --allow-unsafe to allow automatically)')
+
+    const allowed = await scenario(true, 'ndjson')
+    expect(allowed.code).toBe(0)
+    expect(parseLines(allowed.out).some(line => line.type === 'error')).toBe(false)
+
+    const deniedJson = await scenario(false, 'json')
+    expect(deniedJson.code).toBe(1)
+    const jsonLines = parseLines(deniedJson.out)
+    expect(jsonLines).toHaveLength(1)
+    expect(jsonLines[0]).toMatchObject({
+      type: 'result', version: 1, status: 'denied', text: 'polite answer', deniedApprovals: 1,
+      finishReason: 'completed', toolCalls: 0,
+    })
+    expect(jsonLines[0]!.error).toContain('unsafe action denied')
+  })
+
+  it('writes a single json result object with the summary fields, and status for truncation', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        fake.notify('session.event', {
+          sessionId: sid,
+          event: {
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: 'the answer' }] } },
+          },
+        })
+        fake.notify('session.query.completed', { sessionId: sid, finishReason: 'max-tokens' })
+        return {}
+      },
+    })
+    const truncated = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      outputFormat: 'json', resumeId: 'abc123',
+    }))
+    expect(truncated.code).toBe(1)
+    const parsed = parseLines(truncated.out)
+    expect(parsed).toHaveLength(1)
+    expect(parsed[0]).toMatchObject({
+      type: 'result', version: 1, sessionId: 'abc123', profile: 'flare', provider: 'flare', model: 'local-model',
+      effort: null, cwd: '/work', resumed: true, status: 'truncated', finishReason: 'max-tokens', text: 'the answer',
+      usage: {}, toolCalls: 0, deniedApprovals: 0,
+    })
+    expect(typeof parsed[0]!.durationMs).toBe('number')
+    expect(parsed[0]!.error).toContain('the answer was truncated')
+  })
+
+  it('writes a structured error object on pre-turn failures in json and ndjson', async () => {
+    const jsonFail = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'json',
+      connect: async () => { throw new Error('cannot reach dsh') },
+    }))
+    expect(jsonFail.code).toBe(1)
+    expect(parseLines(jsonFail.out)).toEqual([{
+      type: 'error', version: 1, message: 'exec failed: cannot reach dsh', code: 'connect', exitCode: 1,
+    }])
+
+    const ndjsonFail = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson',
+      connect: async () => { throw new Error('cannot reach dsh') },
+    }))
+    expect(ndjsonFail.code).toBe(1)
+    expect(parseLines(ndjsonFail.out)).toEqual([{
+      type: 'error', version: 1, message: 'exec failed: cannot reach dsh', code: 'connect', exitCode: 1,
+    }])
+    // Redaction applies to the error record's message too.
+    expect(execErrorRecord('leaked sk-secret-12345678', 1, 'x', { API_KEY: 'sk-secret-12345678' }).message)
+      .toBe('leaked [redacted]')
+  })
+
+  it('maps Flare worker progress into fork_* / worker_* events and closes the fork on its tool result', async () => {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'start', round: 0 })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'thinking', round: 1, thinking: true })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'reasoning', round: 1, text: 'pondering' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'tool', round: 1, tool: 'shell', summary: 'ls', toolId: 7 })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'tool-done', round: 1, tool: 'shell', toolId: 7, durationMs: 12, exitCode: 0, isError: false })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'output', round: 1, tool: 'shell', text: 'a.txt' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'nudge', round: 2, message: 'try again' })
+        e.workerProgress({ callId: 'w1', kind: 'scout', phase: 'round', round: 2 })
+        e.toolCall('scout', '{"question":"q"}')
+        e.toolResult('scout', 'success: true\nSummary: done', false, 'w1')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+    }))
+    expect(result.code).toBe(0)
+    const lines = parseLines(result.out)
+    const profileEvents = lines.filter(line => !['session', 'tool_call', 'tool_result', 'turn_completed', 'final'].includes(line.type))
+    expect(profileEvents.map(line => line.type)).toEqual([
+      'fork_started', 'worker_thinking', 'worker_reasoning', 'worker_tool_call', 'worker_tool_result',
+      'worker_shell_output', 'warning', 'fork_completed',
+    ])
+    expect(profileEvents[0]).toMatchObject({ type: 'fork_started', forkId: 'w1', kind: 'scout', round: 0 })
+    expect(profileEvents[1]).toMatchObject({ type: 'worker_thinking', forkId: 'w1', active: true })
+    expect(profileEvents[2]).toMatchObject({ type: 'worker_reasoning', forkId: 'w1', tail: 'pondering' })
+    expect(profileEvents[3]).toMatchObject({ type: 'worker_tool_call', forkId: 'w1', tool: 'shell', summary: 'ls', toolId: 7 })
+    expect(profileEvents[4]).toMatchObject({ type: 'worker_tool_result', forkId: 'w1', tool: 'shell', toolId: 7, durationMs: 12, exitCode: 0, isError: false })
+    expect(profileEvents[5]).toMatchObject({ type: 'worker_shell_output', forkId: 'w1', tool: 'shell', chunk: 'a.txt' })
+    expect(profileEvents[6]).toMatchObject({ type: 'warning', source: 'worker_nudge', message: 'try again' })
+    expect(profileEvents[7]).toMatchObject({ type: 'fork_completed', forkId: 'w1', kind: 'scout', succeeded: true })
+  })
+
+  it('maps DST subagent progress into subagent_* events without any Flare event names', async () => {
+    let sid = ''
+    // No `flare/*` verb advertised: the capability-first resolution picks the DST profile.
+    let fake!: Fake
+    fake = makeFakeConnection({
+      'session/query': (params: any) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const notify = (params: Record<string, unknown>) => fake.notify('dsh-tui/subagent-progress', { sessionId: sid, ...params })
+        notify({ childId: 'c1', runId: 'r1', provider: 'explorer', phase: 'start' })
+        notify({ childId: 'c1', runId: 'r1', phase: 'step' })
+        notify({ childId: 'c1', runId: 'r1', phase: 'tool', tool: 'read', summary: 'src/a.ts' })
+        notify({ childId: 'c1', runId: 'r1', phase: 'tool-end', tool: 'read', failed: false })
+        notify({ childId: 'c1', runId: 'r1', phase: 'end', stopReason: 'completed', durationMs: 42 })
+        fake.notify('session.event', { sessionId: sid, event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } })
+        return {}
+      },
+    }, { target: { cwd: '/work' }, methods: ['session/cancel', 'session/list'] })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+    }))
+    expect(result.code).toBe(0)
+    const lines = parseLines(result.out)
+    const profileEvents = lines.filter(line => line.type.startsWith('subagent_') || line.type.startsWith('fork_') || line.type.startsWith('worker_'))
+    expect(profileEvents.map(line => line.type)).toEqual([
+      'subagent_started', 'subagent_tool_call', 'subagent_tool_result', 'subagent_completed',
+    ])
+    expect(profileEvents[0]).toMatchObject({ type: 'subagent_started', childId: 'c1', runId: 'r1', provider: 'explorer' })
+    expect(profileEvents[1]).toMatchObject({ type: 'subagent_tool_call', childId: 'c1', tool: 'read', summary: 'src/a.ts' })
+    expect(profileEvents[2]).toMatchObject({ type: 'subagent_tool_result', childId: 'c1', tool: 'read', failed: false })
+    expect(profileEvents[3]).toMatchObject({ type: 'subagent_completed', childId: 'c1', stopReason: 'completed', durationMs: 42 })
+  })
+
+
+  it('reports timeout and signal aborts with their statuses and exit codes in json and ndjson', async () => {
+    const never = new Promise<void>(() => {})
+    const timedOut = async (outputFormat: 'json' | 'ndjson') => {
+      let fake!: Fake
+      fake = fakeFor({ 'session/query': () => ({}), 'session/wait': async () => { await never } })
+      const result = await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
+        outputFormat, timeoutMs: 20,
+      }))
+      expect(result.code).toBe(124)
+      return parseLines(result.out)
+    }
+    const jsonTimeout = await timedOut('json')
+    expect(jsonTimeout).toEqual([expect.objectContaining({
+      type: 'result', version: 1, status: 'timeout', text: '',
+      error: expect.stringContaining('exec: timed out'),
+    })])
+    const ndjsonTimeout = await timedOut('ndjson')
+    expect(ndjsonTimeout.find(line => line.type === 'final')).toMatchObject({ type: 'final', version: 1, status: 'timeout', text: '' })
+    expect(ndjsonTimeout.at(-1)).toMatchObject({ type: 'error', version: 1, code: 'timeout', exitCode: 124 })
+
+    // SIGTERM mid-turn: exit 143, status aborted, final + error records in ndjson.
+    let sid = ''
+    let awake!: () => void
+    const pending = new Promise<void>(resolve => { awake = resolve })
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': async () => { await pending },
+    })
+    const baseline = new Set(process.listeners('SIGTERM'))
+    const run = captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection, outputFormat: 'ndjson',
+    }))
+    await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
+    for (const listener of process.listeners('SIGTERM')) {
+      if (!baseline.has(listener)) (listener as () => void)()
+    }
+    const aborted = await run
+    awake()
+    expect(aborted.code).toBe(143)
+    const lines = parseLines(aborted.out)
+    expect(lines.find(line => line.type === 'final')).toMatchObject({ status: 'aborted', version: 1 })
+    expect(lines.at(-1)).toMatchObject({ type: 'error', code: 'aborted', exitCode: 143 })
+    expect(lines.at(-1)!.message).toBe('exec: turn cancelled (SIGTERM)')
+  })
+
+  it('keeps profile-specific ndjson event names out of the core exec runner', () => {
+    const source = readFileSync(new URL('../src/commands/exec.ts', import.meta.url), 'utf8')
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map(line => line.replace(/(^|[^:])\/\/.*$/, '$1')).join('\n')
+    // `dsh-tui/worker-progress` itself is read by the core for its denial notice; the
+    // profile-only event names and the subagent channel never appear here.
+    for (const literal of ['subagent-progress', 'fork_started', 'fork_completed', 'worker_tool_call', 'worker_thinking', 'worker_shell_output', 'subagent_started', 'subagent_tool_call', 'dsh-tui/subagent']) {
+      expect(code, literal).not.toContain(literal)
+    }
+  })
+})
+
+// ---- native structured outputs (`--output-json` / `--output-schema` / `--output-lark`) ---------- //
+
+describe('dst exec native structured output flags (Wave 4B)', () => {
+  const parseLines = (out: string): Array<Record<string, any>> =>
+    out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+
+  it('validates exclusive flags, stdin contention, size, emptiness and JSON-object schemas', async () => {
+    const dir = scratch()
+    try {
+      const schemaPath = join(dir, 'schema.json')
+      writeFileSync(schemaPath, '{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
+      const grammarPath = join(dir, 'answer.lark')
+      writeFileSync(grammarPath, 'start: /[a-z]+/\n')
+
+      // None of the flags: no format at all.
+      expect(await loadExecAnswerFormat({ flags: {} })).toBeUndefined()
+      // `--output-json` is the bare JSON-object mode.
+      expect(await loadExecAnswerFormat({ flags: { outputJson: true } })).toEqual({ kind: 'json_object' })
+      // `--output-schema <path>`: the schema text (trimmed) with its kind.
+      expect(await loadExecAnswerFormat({ flags: { outputSchema: schemaPath } })).toEqual({
+        kind: 'json_schema',
+        schema: '{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}',
+      })
+      // `--output-schema -` reads stdin.
+      expect(await loadExecAnswerFormat({ flags: { outputSchema: '-' }, readStdin: async () => '{"type":"object"}\n' })).toEqual({
+        kind: 'json_schema', schema: '{"type":"object"}',
+      })
+      // `--output-lark <path>`: the grammar content verbatim.
+      expect(await loadExecAnswerFormat({ flags: { outputLark: grammarPath } })).toEqual({
+        kind: 'lark', grammar: 'start: /[a-z]+/\n',
+      })
+
+      // More than one structured-output flag is a conflict.
+      for (const flags of [
+        { outputJson: true, outputSchema: schemaPath },
+        { outputJson: true, outputLark: grammarPath },
+        { outputSchema: schemaPath, outputLark: grammarPath },
+        { outputJson: true, outputSchema: schemaPath, outputLark: grammarPath },
+      ]) {
+        expect(() => assertExecAnswerFormatExclusive(flags)).toThrow(ExecUsageError)
+        await expect(loadExecAnswerFormat({ flags })).rejects.toThrow(/choose only one of --output-json, --output-schema/)
+      }
+
+      // `--output-schema -` beside a stdin prompt is refused before either is read.
+      expect(promptReadsStdin({ words: ['-'], stdinTty: true })).toBe(true)
+      expect(promptReadsStdin({ words: [], stdinTty: false })).toBe(true)
+      expect(promptReadsStdin({ words: ['hello'], stdinTty: false })).toBe(false)
+      expect(promptReadsStdin({ words: [], promptFile: schemaPath, stdinTty: false })).toBe(false)
+      expect(() => assertExecOutputSchemaStdinFree({ outputSchema: '-' }, { words: ['-'], stdinTty: true })).toThrow(/reads stdin/)
+      expect(() => assertExecOutputSchemaStdinFree({ outputSchema: '-' }, { words: [], stdinTty: false })).toThrow(/reads stdin/)
+      expect(() => assertExecOutputSchemaStdinFree({ outputSchema: '-' }, { words: ['hello'], stdinTty: false })).not.toThrow()
+      expect(() => assertExecOutputSchemaStdinFree({ outputSchema: schemaPath }, { words: ['-'], stdinTty: true })).not.toThrow()
+
+      // Invalid JSON, a non-object schema, an empty file, a missing file and an oversized
+      // input are all usage errors (exit 2 upstream, before `dsh` spawns).
+      const badJson = join(dir, 'bad.json')
+      writeFileSync(badJson, '{not json')
+      await expect(loadExecAnswerFormat({ flags: { outputSchema: badJson } })).rejects.toThrow(/must be valid JSON/)
+      for (const [name, content] of [['array.json', '[1,2]'], ['scalar.json', '"text"'], ['null.json', 'null']] as const) {
+        const file = join(dir, name)
+        writeFileSync(file, content)
+        await expect(loadExecAnswerFormat({ flags: { outputSchema: file } }), name).rejects.toThrow(/must be a JSON object/)
+      }
+      const blank = join(dir, 'blank.json')
+      writeFileSync(blank, '   \n')
+      await expect(loadExecAnswerFormat({ flags: { outputSchema: blank } })).rejects.toThrow(/is empty/)
+      await expect(loadExecAnswerFormat({ flags: { outputSchema: join(dir, 'missing.json') } })).rejects.toThrow(/--output-schema/)
+      await expect(loadExecAnswerFormat({ flags: { outputSchema: '-' }, readStdin: async () => '   ' })).rejects.toThrow(/--output-schema - is empty/)
+      await expect(loadExecAnswerFormat({ flags: { outputLark: join(dir, 'missing.lark') } })).rejects.toThrow(/--output-lark/)
+      await expect(loadExecAnswerFormat({ flags: { outputLark: blank } })).rejects.toThrow(/--output-lark .* is empty/)
+
+      const huge = join(dir, 'huge.json')
+      writeFileSync(huge, '{"type":"object"')
+      truncateSync(huge, MAX_EXEC_ANSWER_FORMAT_BYTES + 1)
+      await expect(loadExecAnswerFormat({ flags: { outputSchema: huge } })).rejects.toThrow(new RegExp(String(MAX_EXEC_ANSWER_FORMAT_BYTES)))
+      await expect(loadExecAnswerFormat({
+        flags: { outputSchema: '-' },
+        readStdin: async () => `{"pad":"${'x'.repeat(MAX_EXEC_ANSWER_FORMAT_BYTES)}"}`,
+      })).rejects.toThrow(new RegExp(String(MAX_EXEC_ANSWER_FORMAT_BYTES)))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  /** A Flare-profile fake connection that advertises `flare/set-answer-format`. */
+  function formatFake(handlers: Record<string, (params: any) => unknown>): Fake {
+    return makeFakeConnection(handlers, {
+      target: { cwd: '/work' },
+      methods: [...FLARE_BRIDGE_METHODS, FLARE_ANSWER_FORMAT_METHOD],
+    })
+  }
+
+  it('applies the format through flare/set-answer-format before session/query', async () => {
+    const order: string[] = []
+    let sid = ''
+    let fake!: Fake
+    const formats: unknown[] = []
+    fake = formatFake({
+      [FLARE_ANSWER_FORMAT_METHOD]: (params) => { order.push('set-answer-format'); formats.push(params.format); return { format: params.format } },
+      'session/query': (params) => { order.push('session/query'); sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.assistant('{"answer":"ok"}')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'answer in json',
+      answerFormat: { kind: 'json_object' }, connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    expect(result.out).toBe('{"answer":"ok"}\n')
+    expect(result.err).toBe('')
+    // The format RPC runs before the prompt, for the same session the query names.
+    expect(order).toEqual(['set-answer-format', 'session/query'])
+    expect(fake.calls.find(([method]) => method === FLARE_ANSWER_FORMAT_METHOD)).toEqual([
+      FLARE_ANSWER_FORMAT_METHOD, { sessionId: sid, format: { kind: 'json_object' } },
+    ])
+    expect(formats).toEqual([{ kind: 'json_object' }])
+
+    // A schema and a lark grammar ride the same verb with their own payloads.
+    const payloads: unknown[] = []
+    const second = formatFake({
+      [FLARE_ANSWER_FORMAT_METHOD]: (params) => { payloads.push(params.format); return { format: params.format } },
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': () => {
+        second.notify('session.event', { sessionId: sid, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        return {}
+      },
+    })
+    const schemaRun = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'schema', answerFormat: { kind: 'json_schema', schema: '{"type":"object"}' },
+      connect: async () => second.connection,
+    }))
+    expect(schemaRun.code).toBe(0)
+    expect(payloads).toEqual([{ kind: 'json_schema', schema: '{"type":"object"}' }])
+    const third = formatFake({
+      [FLARE_ANSWER_FORMAT_METHOD]: (params) => { payloads.push(params.format); return { format: params.format } },
+      'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+      'session/wait': () => {
+        third.notify('session.event', { sessionId: sid, event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+        return {}
+      },
+    })
+    const larkRun = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'lark', answerFormat: { kind: 'lark', grammar: 'start: "x"' },
+      connect: async () => third.connection,
+    }))
+    expect(larkRun.code).toBe(0)
+    expect(payloads[1]).toEqual({ kind: 'lark', grammar: 'start: "x"' })
+  })
+
+  it('fails closed with exit 2 on a bridge that does not advertise flare/set-answer-format', async () => {
+    // The default fake advertises no `flare/set-answer-format`: fail before a session exists.
+    const plain = fakeFor({ 'session/query': () => ({ kind: 'prompt' }) })
+    const text = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
+      connect: async () => plain.connection,
+    }))
+    expect(text.code).toBe(2)
+    expect(text.out).toBe('')
+    expect(text.err).toContain('require a profile supporting native answer constraints')
+    expect(text.err).toContain('-p flare')
+    expect(plain.calls).toEqual([])
+
+    // A stock server has no bridge capabilities at all: same fail-closed exit 2.
+    const stock = fakeFor({})
+    ;(stock.connection as unknown as { capabilities: unknown }).capabilities = {}
+    const stockRun = await captureRun(() => runExec({
+      target: { ...target(), profile: 'dsh-tui' }, mode: 'stock', prompt: 'hello',
+      answerFormat: { kind: 'json_schema', schema: '{"type":"object"}' }, connect: async () => stock.connection,
+    }))
+    expect(stockRun.code).toBe(2)
+    expect(stock.calls).toEqual([])
+
+    // With `--output-format json`/`ndjson` the failure still writes a structured error to stdout.
+    const jsonFake = fakeFor({})
+    const jsonRun = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
+      answerFormat: { kind: 'json_object' }, connect: async () => jsonFake.connection,
+    }))
+    expect(jsonRun.code).toBe(2)
+    expect(JSON.parse(jsonRun.out.trim())).toMatchObject({
+      type: 'error', version: 1, code: 'answer_format', exitCode: 2,
+    })
+    expect(JSON.parse(jsonRun.out.trim()).message).toContain('native answer constraints')
+
+    const ndjsonFake = fakeFor({})
+    const ndjsonRun = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'ndjson',
+      answerFormat: { kind: 'json_object' }, connect: async () => ndjsonFake.connection,
+    }))
+    expect(ndjsonRun.code).toBe(2)
+    expect(parseLines(ndjsonRun.out)).toEqual([
+      expect.objectContaining({ type: 'error', version: 1, code: 'answer_format', exitCode: 2 }),
+    ])
+  })
+
+  it('reports a failed flare/set-answer-format call as exit 1 and never sends the prompt', async () => {
+    const failing = formatFake({
+      [FLARE_ANSWER_FORMAT_METHOD]: () => { throw new Error('unknown answer format kind') },
+      'session/query': () => ({ kind: 'prompt' }),
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
+      connect: async () => failing.connection,
+    }))
+    expect(result.code).toBe(1)
+    expect(result.out).toBe('')
+    expect(result.err).toContain('cannot apply the answer format (json_object)')
+    expect(failing.calls.some(([method]) => method === 'session/query')).toBe(false)
+  })
+})

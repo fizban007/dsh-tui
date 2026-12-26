@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
-import { flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
+import { clearFlareSessionState, flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { resolveSetPermissionRequest, setSessionPermission } from './permission.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
@@ -256,6 +256,10 @@ class BridgeServer extends BaseServer {
     // A `/btw` run the client started on this session outlives the record: cancel it before
     // the record is dropped, so closing a session never leaves a child agent running.
     this.dstBtw.cancelSession(sessionId)
+    // The Flare provider keeps per-session state (the native answer format set through
+    // `flare/set-answer-format`): drop it with the session so a long-lived bridge cannot
+    // accumulate it. Best effort and a no-op on a profile without the Flare provider.
+    clearFlareSessionState(this.flareHost(), sessionId)
     if (record === undefined) return { closed: false }
     sessions.delete(sessionId)
     await record.handle.dispose()

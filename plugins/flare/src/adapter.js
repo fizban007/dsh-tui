@@ -197,6 +197,124 @@ function requestInput(options) {
   ];
 }
 
+/**
+ * Validate and normalize one native answer format (`flare/set-answer-format` payload).
+ *
+ * Shapes mirror flare-code's `AnswerFormat`: `{ kind: 'none' }`, `{ kind: 'json_object' }`,
+ * `{ kind: 'json_schema', schema }` and `{ kind: 'lark', grammar }`. Returns `undefined`
+ * for anything malformed so the bridge boundary can reject it cleanly.
+ * @param {unknown} format
+ * @returns {{ kind: 'none' } | { kind: 'json_object' } | { kind: 'json_schema', schema: string } | { kind: 'lark', grammar: string } | undefined}
+ */
+export function normalizeAnswerFormat(format) {
+  if (format === null || typeof format !== 'object' || Array.isArray(format)) return undefined;
+  const record = /** @type {Record<string, unknown>} */ (format);
+  const kind = record.kind;
+  const keys = Object.keys(record);
+  if (kind === 'none' || kind === 'json_object') {
+    return keys.every(key => key === 'kind') ? { kind } : undefined;
+  }
+  if (kind === 'json_schema') {
+    if (!keys.every(key => key === 'kind' || key === 'schema')) return undefined;
+    if (typeof record.schema !== 'string' || record.schema.trim().length === 0) return undefined;
+    let parsed;
+    try {
+      parsed = JSON.parse(record.schema);
+    } catch {
+      return undefined;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    return { kind: 'json_schema', schema: record.schema };
+  }
+  if (kind === 'lark') {
+    if (!keys.every(key => key === 'kind' || key === 'grammar')) return undefined;
+    if (typeof record.grammar !== 'string' || record.grammar.trim().length === 0) return undefined;
+    return { kind: 'lark', grammar: record.grammar };
+  }
+  return undefined;
+}
+
+/**
+ * The `[OUTPUT FORMAT]` user-delta instruction describing the required final answer.
+ *
+ * Matches flare-code's `AnswerFormat::prompt_instruction`: because message 0 (`system`)
+ * stays byte-identical to preserve the server's KV prefix cache, the format has to travel
+ * in the user turn's delta so the model knows how to satisfy the constraint once tool
+ * calls finish.
+ * @param {{ kind: string, schema?: string, grammar?: string } | undefined} format
+ * @returns {string | undefined}
+ */
+export function answerFormatInstruction(format) {
+  if (format === undefined || format === null) return undefined;
+  switch (format.kind) {
+    case 'json_object':
+      return '[OUTPUT FORMAT] After all tool calls complete, respond ONLY with a valid JSON object (no Markdown fences or surrounding prose).';
+    case 'json_schema':
+      return `[OUTPUT FORMAT] After all tool calls complete, respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n${format.schema ?? ''}`;
+    case 'lark':
+      return `[OUTPUT FORMAT] After all tool calls complete, your final answer must match this exact Lark grammar:\n${format.grammar ?? ''}`;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The StartTurn `answer_constraint` for one answer format, or `undefined` for `none`.
+ * @param {{ kind: string, schema?: string, grammar?: string } | undefined} format
+ * @returns {Record<string, unknown> | undefined}
+ */
+export function answerConstraintFor(format) {
+  if (format === undefined || format === null) return undefined;
+  switch (format.kind) {
+    case 'json_object':
+      return { json_object: true };
+    case 'json_schema':
+      return { json_schema: format.schema };
+    case 'lark':
+      return { lark: format.grammar };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Append the `[OUTPUT FORMAT]` instruction to the user message a delta carries.
+ *
+ * Only delta messages are touched — message 0 (`system`) is never rewritten, so the
+ * server's KV prefix cache still hits on every turn. A delta with no user message (a
+ * tool-result continuation) is left alone: the instruction already rides the user turn
+ * that opened this generate cycle.
+ * @param {any[]} delta wire delta messages
+ * @param {string | undefined} instruction
+ * @returns {any[]}
+ */
+function withFormatInstruction(delta, instruction) {
+  if (instruction === undefined || !Array.isArray(delta)) return delta;
+  let index = -1;
+  for (let at = delta.length - 1; at >= 0; at -= 1) {
+    if (delta[at]?.role === ROLE.user) {
+      index = at;
+      break;
+    }
+  }
+  if (index < 0) return delta;
+  const message = delta[index];
+  const parts = Array.isArray(message.parts) ? [...message.parts] : [];
+  let appended = false;
+  for (let at = parts.length - 1; at >= 0; at -= 1) {
+    const part = parts[at];
+    if (part !== null && typeof part === 'object' && typeof part.text === 'string') {
+      parts[at] = { ...part, text: `${part.text}\n\n${instruction}` };
+      appended = true;
+      break;
+    }
+  }
+  if (!appended) parts.push({ text: instruction });
+  const next = [...delta];
+  next[index] = { ...message, parts };
+  return next;
+}
+
 export class FlareAdapter extends LlmAdapter {
   constructor(ctx, config) {
     super();
@@ -207,6 +325,14 @@ export class FlareAdapter extends LlmAdapter {
     this.trunkSeq = 0;
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
+    /**
+     * Per-session native answer formats (`sessionId -> { kind, schema?, grammar? }`), set
+     * through the bridge's `flare/set-answer-format` verb before a session's first prompt
+     * (`dst exec --output-schema` / `--output-lark` / `--output-json`). An absent entry
+     * means an unconstrained answer; the bridge clears the entry when the session closes.
+     * @type {Map<string, { kind: string, schema?: string, grammar?: string }>}
+     */
+    this.answerFormats = new Map();
     this.client = this.createClient(config);
     /**
      * The endpoint the profile was configured with (`llm-flare.baseURL`). It never
@@ -243,6 +369,38 @@ export class FlareAdapter extends LlmAdapter {
       apiKeyEnv: config.apiKeyEnv,
       timeoutMs: config.timeoutMs,
     });
+  }
+
+  /**
+   * Set one session's native answer format (`{ kind: 'none' }` clears it).
+   *
+   * Called through the bridge's `flare/set-answer-format` verb before the session's
+   * first prompt. The next trunk turn for that session reads it and applies the format's
+   * `answer_constraint` / `[OUTPUT FORMAT]` instruction.
+   * @param {string} sessionId
+   * @param {unknown} format
+   */
+  setAnswerFormat(sessionId, format) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new TypeError('sessionId must be a non-empty string');
+    }
+    const normalized = normalizeAnswerFormat(format);
+    if (normalized === undefined) throw new TypeError('format must be a valid answer format');
+    if (normalized.kind === 'none') this.answerFormats.delete(sessionId);
+    else this.answerFormats.set(sessionId, normalized);
+    return normalized;
+  }
+
+  /** The native answer format a session has, or `undefined` when unconstrained. */
+  answerFormat(sessionId) {
+    if (typeof sessionId !== 'string') return undefined;
+    return this.answerFormats.get(sessionId);
+  }
+
+  /** Drop a session's answer format (called on `session/close` so the map cannot grow unbounded). */
+  clearAnswerFormat(sessionId) {
+    if (typeof sessionId !== 'string') return;
+    this.answerFormats.delete(sessionId);
   }
 
   /**
@@ -485,6 +643,17 @@ export class FlareAdapter extends LlmAdapter {
       turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
       if (superseded !== undefined && superseded !== turn.parentId) this.retireContinuation(superseded);
     }
+    // Native structured output for this session (`flare/set-answer-format`): the format's
+    // `[OUTPUT FORMAT]` instruction rides the user delta (never message 0 `system`, so the
+    // server's KV prefix cache still hits). Deferred Lark leaves the user turn untouched
+    // here — its instruction is sent with the constrained finalization turn once a
+    // tool-free answer arrives (flare-code's `defer_lark_answer`).
+    const answerFormat = typeof options.sessionId === 'string' ? this.answerFormat(options.sessionId) : undefined;
+    const activeFormat = answerFormat !== undefined && answerFormat.kind !== 'none' ? answerFormat : undefined;
+    const deferLark = activeFormat !== undefined && activeFormat.kind === 'lark' && strictToolsEnabled(capabilities);
+    if (activeFormat !== undefined && !deferLark) {
+      turn = { ...turn, delta: withFormatInstruction(turn.delta, answerFormatInstruction(activeFormat)) };
+    }
     let attempts = 0;
     let loopBreaks = 0;
     let baseTurn = turn;
@@ -503,6 +672,7 @@ export class FlareAdapter extends LlmAdapter {
           inputHash,
           persistent,
           attemptId,
+          ...(activeFormat === undefined ? {} : { answerFormat: activeFormat }),
         })) {
           if (chunk.type !== 'usage' && chunk.type !== 'finish') contentEmitted = true;
           yield chunk;
@@ -527,6 +697,10 @@ export class FlareAdapter extends LlmAdapter {
               },
             ],
             requireExactPrefix: false,
+            // `continue_final_message` recovery resumes a previous final message, which a
+            // constrained answer cannot do (flare-code suppresses it whenever an answer
+            // format is active): the recovery delta above is the only nudge.
+            ...(activeFormat === undefined ? {} : { continueFinalMessage: '' }),
           };
           continue;
         }
@@ -537,6 +711,11 @@ export class FlareAdapter extends LlmAdapter {
         attempts += 1;
         const replacedParentId = turn.parentId;
         turn = (await this.createFromHistory(input, mappedTools, cacheSalt, options)).turn;
+        // The rebuilt continuation starts from the undecorated history, so the format
+        // instruction has to ride its delta again.
+        if (activeFormat !== undefined && !deferLark) {
+          turn = { ...turn, delta: withFormatInstruction(turn.delta, answerFormatInstruction(activeFormat)) };
+        }
         // The rebuilt turn is now the base a later loop-break restarts from, and the
         // continuation it replaces is only retired once the replacement exists.
         baseTurn = turn;
@@ -673,8 +852,16 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   async *turnChunks({
-    turn, options, capabilities, mappedTools, toolsHash, inputHash, persistent, attemptId,
+    turn, options, capabilities, mappedTools, toolsHash, inputHash, persistent, attemptId, answerFormat = undefined,
   }) {
+    const strict = strictToolsEnabled(capabilities);
+    const activeFormat = answerFormat !== undefined && answerFormat !== null && answerFormat.kind !== 'none'
+      ? answerFormat
+      : undefined;
+    // Deferred Lark (flare-code's `defer_lark_answer`): while strict tools are active, tool
+    // rounds run unconstrained and one tool-disabled finalization turn applies the grammar
+    // once the model answers without calling a tool.
+    const deferLark = activeFormat !== undefined && activeFormat.kind === 'lark' && strict;
     const start = {
       parent_continuation_id: turn.parentId,
       delta_messages: turn.delta,
@@ -687,7 +874,7 @@ export class FlareAdapter extends LlmAdapter {
         ? MAIN_ALLOWED_TOOLS
         : options.tools.map(tool => tool.name).filter(name => catalogNames.has(name));
       const allowed = offered.filter(name => catalogNames.has(name));
-      if (strictToolsEnabled(capabilities)) {
+      if (strict) {
         // Always send the restriction, even for an empty list: the wire catalog is shared
         // with every worker branch, so omitting `tool_choice` when the caller offers no
         // tools leaves the whole declared catalog — the root's `scout`/`audit`/`modify`
@@ -698,14 +885,14 @@ export class FlareAdapter extends LlmAdapter {
     if (options.reasoningEffort !== undefined) start.reasoning_effort = String(options.reasoningEffort);
     if (options.maxTokens !== undefined) start.max_output_tokens = options.maxTokens;
     if (typeof options.temperature === 'number') start.sampling = { temperature: options.temperature };
+    if (activeFormat !== undefined) {
+      // A constrained answer cannot resume a previous final message (`continue_final_message`
+      // loop-break recovery), and the format itself rides `answer_constraint`: suppression
+      // matches flare-code, which only enables continue_final_message without an answer format.
+      start.continue_final_message = '';
+      if (!deferLark) start.answer_constraint = answerConstraintFor(activeFormat);
+    }
 
-    const assembler = new BlockAssembler();
-    const out = [];
-    const emit = (chunk) => {
-      assembler.push(chunk);
-      out.push(chunk);
-      return chunk;
-    };
     const loopGuard = new LoopGuard();
     const previewSessionId = persistent && typeof options.sessionId === 'string' ? options.sessionId : undefined;
     const emitPreview = (type, text) => {
@@ -713,122 +900,169 @@ export class FlareAdapter extends LlmAdapter {
         this.emitTrunkProgress({ sessionId: previewSessionId, attemptId, type, text });
       }
     };
-    let nextIndex = 0;
-    let text;
-    let reasoning;
-    const calls = new Map();
-    let completed;
     // The endpoint that answers this turn; a switch mid-turn must not relabel its replay.
     const clientBaseURL = this.client.baseURL;
-    for await (const event of this.client.sessionTurn(start, options.signal)) {
-      if (event.reasoning_delta) {
-        if (reasoning === undefined) {
-          const index = nextIndex++;
-          reasoning = { index, text: '' };
-          emit({ type: 'block-start', index, blockType: 'reasoning' });
-        }
-        reasoning.text += event.reasoning_delta.text;
-        const detection = loopGuard.pushReasoning(event.reasoning_delta.text);
-        if (detection !== undefined) throw new LoopDetectedError(detection);
-        emitPreview('reasoning-delta', event.reasoning_delta.text);
-        emit({ type: 'reasoning-delta', index: reasoning.index, text: event.reasoning_delta.text });
-      } else if (event.text_delta) {
-        if (text === undefined) {
-          const index = nextIndex++;
-          text = { index, text: '' };
-          emit({ type: 'block-start', index, blockType: 'text' });
-        }
-        text.text += event.text_delta.text;
-        const detection = loopGuard.pushText(event.text_delta.text);
-        if (detection !== undefined) throw new LoopDetectedError(detection);
-        emitPreview('text-delta', event.text_delta.text);
-        emit({ type: 'text-delta', index: text.index, text: event.text_delta.text });
-      } else if (event.tool_call_delta) {
-        const delta = event.tool_call_delta;
-        const callIndex = Number(delta.call_index ?? 0);
-        const entry = calls.get(callIndex) ?? { id: '', name: '', arguments: '', argumentsJson: '' };
-        if (typeof delta.id === 'string' && delta.id.length > 0) entry.id = delta.id;
-        if (typeof delta.name === 'string' && delta.name.length > 0) entry.name = delta.name;
-        if (typeof delta.arguments_delta === 'string') entry.arguments += delta.arguments_delta;
-        if (delta.completed && typeof delta.arguments_json === 'string' && delta.arguments_json.length > 0) {
-          entry.argumentsJson = delta.arguments_json;
-        }
-        if (typeof delta.arguments_delta === 'string' && delta.arguments_delta.length > 0) {
-          const detection = loopGuard.pushToolArgs(callIndex, entry.name || delta.name || '', delta.arguments_delta);
+
+    /** Stream one StartTurn into chunks plus its assembled blocks (usage/finish come later). */
+    const collectTurn = async (turnStart) => {
+      const assembler = new BlockAssembler();
+      const out = [];
+      const emit = (chunk) => {
+        assembler.push(chunk);
+        out.push(chunk);
+        return chunk;
+      };
+      let nextIndex = 0;
+      let text;
+      let reasoning;
+      const calls = new Map();
+      let completed;
+      for await (const event of this.client.sessionTurn(turnStart, options.signal)) {
+        if (event.reasoning_delta) {
+          if (reasoning === undefined) {
+            const index = nextIndex++;
+            reasoning = { index, text: '' };
+            emit({ type: 'block-start', index, blockType: 'reasoning' });
+          }
+          reasoning.text += event.reasoning_delta.text;
+          const detection = loopGuard.pushReasoning(event.reasoning_delta.text);
           if (detection !== undefined) throw new LoopDetectedError(detection);
+          emitPreview('reasoning-delta', event.reasoning_delta.text);
+          emit({ type: 'reasoning-delta', index: reasoning.index, text: event.reasoning_delta.text });
+        } else if (event.text_delta) {
+          if (text === undefined) {
+            const index = nextIndex++;
+            text = { index, text: '' };
+            emit({ type: 'block-start', index, blockType: 'text' });
+          }
+          text.text += event.text_delta.text;
+          const detection = loopGuard.pushText(event.text_delta.text);
+          if (detection !== undefined) throw new LoopDetectedError(detection);
+          emitPreview('text-delta', event.text_delta.text);
+          emit({ type: 'text-delta', index: text.index, text: event.text_delta.text });
+        } else if (event.tool_call_delta) {
+          const delta = event.tool_call_delta;
+          const callIndex = Number(delta.call_index ?? 0);
+          const entry = calls.get(callIndex) ?? { id: '', name: '', arguments: '', argumentsJson: '' };
+          if (typeof delta.id === 'string' && delta.id.length > 0) entry.id = delta.id;
+          if (typeof delta.name === 'string' && delta.name.length > 0) entry.name = delta.name;
+          if (typeof delta.arguments_delta === 'string') entry.arguments += delta.arguments_delta;
+          if (delta.completed && typeof delta.arguments_json === 'string' && delta.arguments_json.length > 0) {
+            entry.argumentsJson = delta.arguments_json;
+          }
+          if (typeof delta.arguments_delta === 'string' && delta.arguments_delta.length > 0) {
+            const detection = loopGuard.pushToolArgs(callIndex, entry.name || delta.name || '', delta.arguments_delta);
+            if (detection !== undefined) throw new LoopDetectedError(detection);
+          }
+          calls.set(callIndex, entry);
+        } else if (event.error) {
+          const failure = new LlmError(
+            `Flare turn failed (${event.error.code}): ${event.error.message}`,
+            'SERVER',
+          );
+          failure.rebuildable = event.error.code === 'failed_precondition' || event.error.code === 'not_found';
+          throw failure;
+        } else if (event.completed) {
+          completed = event.completed;
+          break;
         }
-        calls.set(callIndex, entry);
-      } else if (event.error) {
-        const failure = new LlmError(
-          `Flare turn failed (${event.error.code}): ${event.error.message}`,
-          'SERVER',
-        );
-        failure.rebuildable = event.error.code === 'failed_precondition' || event.error.code === 'not_found';
-        throw failure;
-      } else if (event.completed) {
-        completed = event.completed;
-        break;
       }
-    }
-    if (completed === undefined) throw new LlmError('Flare turn ended without completion', 'STREAM_CLOSED');
-    if (reasoning !== undefined) {
-      emit({
-        type: 'block-end',
-        index: reasoning.index,
-        block: { type: 'reasoning', text: reasoning.text },
-      });
-    }
-    if (text !== undefined) {
-      emit({ type: 'block-end', index: text.index, block: { type: 'text', text: text.text } });
-    }
-    const orderedCalls = [...calls.entries()].sort((left, right) => left[0] - right[0]);
-    for (const [callIndex, entry] of orderedCalls) {
-      const name = entry.name;
-      if (name.length === 0) continue;
-      const id = entry.id.length > 0 ? entry.id : `call-${callIndex}`;
-      const parameters = entry.argumentsJson.length > 0 ? entry.argumentsJson : entry.arguments;
-      const args = parameters.length > 0 ? parameters : '{}';
-      const index = nextIndex++;
-      emit({ type: 'block-start', index, blockType: 'tool-call' });
-      emit({ type: 'tool-call-delta', index, id, name, argumentsDelta: args });
-      emit({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } });
-    }
-    const blocks = assembler.blocks();
-    if (blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
-    const promptTokens = Number(completed.prompt_tokens ?? 0);
-    const reusedTokens = Number(completed.reused_tokens ?? 0);
-    const outputTokens = Number(completed.output_tokens ?? 0);
-    const usage = {
-      inputTokens: Math.max(0, promptTokens - reusedTokens),
-      outputTokens,
-      cacheReadTokens: reusedTokens,
-      totalTokens: promptTokens + outputTokens,
+      if (completed === undefined) throw new LlmError('Flare turn ended without completion', 'STREAM_CLOSED');
+      if (reasoning !== undefined) {
+        emit({
+          type: 'block-end',
+          index: reasoning.index,
+          block: { type: 'reasoning', text: reasoning.text },
+        });
+      }
+      if (text !== undefined) {
+        emit({ type: 'block-end', index: text.index, block: { type: 'text', text: text.text } });
+      }
+      const orderedCalls = [...calls.entries()].sort((left, right) => left[0] - right[0]);
+      for (const [callIndex, entry] of orderedCalls) {
+        const name = entry.name;
+        if (name.length === 0) continue;
+        const id = entry.id.length > 0 ? entry.id : `call-${callIndex}`;
+        const parameters = entry.argumentsJson.length > 0 ? entry.argumentsJson : entry.arguments;
+        const args = parameters.length > 0 ? parameters : '{}';
+        const index = nextIndex++;
+        emit({ type: 'block-start', index, blockType: 'tool-call' });
+        emit({ type: 'tool-call-delta', index, id, name, argumentsDelta: args });
+        emit({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } });
+      }
+      return { out, blocks: assembler.blocks(), completed };
     };
-    const continuationId = completed.continuation?.continuation_id ?? '';
-    if (persistent && continuationId.length > 0 && typeof options.sessionId === 'string') {
-      recordTrunkLeaf(options.sessionId, continuationId);
+
+    /** The usage and finish chunks for one completed turn, with its persisted replay state. */
+    const finalChunks = (collected, outputTokensOverride) => {
+      const { out, blocks, completed } = collected;
+      const promptTokens = Number(completed.prompt_tokens ?? 0);
+      const reusedTokens = Number(completed.reused_tokens ?? 0);
+      const outputTokens = outputTokensOverride ?? Number(completed.output_tokens ?? 0);
+      const usage = {
+        inputTokens: Math.max(0, promptTokens - reusedTokens),
+        outputTokens,
+        cacheReadTokens: reusedTokens,
+        totalTokens: promptTokens + outputTokens,
+      };
+      const continuationId = completed.continuation?.continuation_id ?? '';
+      if (persistent && continuationId.length > 0 && typeof options.sessionId === 'string') {
+        recordTrunkLeaf(options.sessionId, continuationId);
+      }
+      const replay = persistent && continuationId.length > 0
+        ? {
+            response: {
+              v: 1,
+              provider: options.provider,
+              model: options.model,
+              continuationId,
+              toolsHash,
+              inputHash,
+              reasoningEffort: options.reasoningEffort ?? null,
+              assistantHash: hashBlocks(blocks),
+              promptTokens,
+              baseURL: clientBaseURL,
+            },
+          }
+        : undefined;
+      const reason = finishReason(completed.finish_reason, blocks.some(block => block.type === 'tool-call'));
+      if (persistent) recordPromptTokens(options.sessionId, promptTokens, capabilities.max_model_len);
+      return [
+        ...out,
+        { type: 'usage', usage },
+        replay === undefined ? { type: 'finish', reason } : { type: 'finish', reason, replayState: replay },
+      ];
+    };
+
+    const first = await collectTurn(start);
+    const firstHasCalls = first.blocks.some(block => block.type === 'tool-call');
+    if (deferLark && !firstHasCalls) {
+      // Tool-free unconstrained answer: run one constrained finalization turn with tools
+      // disabled (an empty allowed list under strict tools) and emit that answer instead —
+      // the unconstrained draft is replaced, and only the finalization's text/replay is
+      // surfaced to the caller (flare-code's `defer_lark_answer`).
+      const continuation = first.completed.continuation?.continuation_id ?? turn.parentId;
+      const larkPrompt = answerFormatInstruction(activeFormat) ?? '';
+      const finalStart = {
+        parent_continuation_id: continuation,
+        delta_messages: [{ role: ROLE.user, parts: [{ text: larkPrompt }] }],
+        parallel_tool_calls: false,
+        require_exact_prefix: false,
+        answer_constraint: answerConstraintFor(activeFormat),
+        continue_final_message: '',
+      };
+      if (strict) finalStart.tool_choice = allowedToolChoice([], false);
+      if (options.reasoningEffort !== undefined) finalStart.reasoning_effort = String(options.reasoningEffort);
+      if (options.maxTokens !== undefined) finalStart.max_output_tokens = options.maxTokens;
+      if (typeof options.temperature === 'number') finalStart.sampling = { temperature: options.temperature };
+      const second = await collectTurn(finalStart);
+      if (second.blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
+      const totalOutput = Number(first.completed.output_tokens ?? 0) + Number(second.completed.output_tokens ?? 0);
+      for (const chunk of finalChunks(second, totalOutput)) yield chunk;
+      return;
     }
-    const replay = persistent && continuationId.length > 0
-      ? {
-          response: {
-            v: 1,
-            provider: options.provider,
-            model: options.model,
-            continuationId,
-            toolsHash,
-            inputHash,
-            reasoningEffort: options.reasoningEffort ?? null,
-            assistantHash: hashBlocks(blocks),
-            promptTokens,
-            baseURL: clientBaseURL,
-          },
-        }
-      : undefined;
-    const reason = finishReason(completed.finish_reason, blocks.some(block => block.type === 'tool-call'));
-    if (persistent) recordPromptTokens(options.sessionId, promptTokens, capabilities.max_model_len);
-    emit({ type: 'usage', usage });
-    emit(replay === undefined ? { type: 'finish', reason } : { type: 'finish', reason, replayState: replay });
-    for (const chunk of out) yield chunk;
+    if (first.blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');
+    for (const chunk of finalChunks(first)) yield chunk;
   }
 
   /**

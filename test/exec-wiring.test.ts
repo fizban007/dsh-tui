@@ -171,3 +171,250 @@ describe('dst exec CLI wiring', () => {
     }
   })
 })
+
+describe('dst exec --output-format CLI wiring (Wave 4B)', () => {
+  /** Capture stdout writes for the structured-output assertions. */
+  function captureStdout(): { out: () => string; restore: () => void } {
+    const chunks: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as unknown as typeof process.stdout.write)
+    return { out: () => chunks.join(''), restore: () => { spy.mockRestore() } }
+  }
+
+  it('resolves --output-format, the --json alias and --include-deltas into runExec options', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const run = async (argv: string[]): Promise<Record<string, any>> => {
+      captured.exec.length = 0
+      expect(await main(argv)).toBe(0)
+      return captured.exec.at(-1)!
+    }
+    expect((await run(['exec', '--repo', work, 'hello'])).outputFormat).toBe('text')
+    expect((await run(['exec', '--repo', work, '--output-format', 'json', 'hello'])).outputFormat).toBe('json')
+    expect((await run(['exec', '--repo', work, '--output-format', 'ndjson', 'hello'])).outputFormat).toBe('ndjson')
+    const alias = await run(['exec', '--repo', work, '--json', 'hello'])
+    expect(alias.outputFormat).toBe('ndjson')
+    expect('includeDeltas' in alias).toBe(false)
+    const both = await run(['exec', '--repo', work, '--json', '--include-deltas', 'hello'])
+    expect(both.outputFormat).toBe('ndjson')
+    expect(both.includeDeltas).toBe(true)
+    const plain = await run(['exec', '--repo', work, '--include-deltas', '--output-format', 'ndjson', 'hello'])
+    expect(plain.includeDeltas).toBe(true)
+  })
+
+  it('rejects conflicting or unknown formats with exit 2 and a structured error when JSON is on', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const stdout = captureStdout()
+    try {
+      const cases: Array<[string[], RegExp, boolean]> = [
+        [['exec', '--repo', work, '--json', '--output-format', 'text', 'hello'], /--json selects ndjson output/, true],
+        [['exec', '--repo', work, '--json', '--output-format', 'json', 'hello'], /--json selects ndjson output/, true],
+        [['exec', '--repo', work, '--output-format', 'yaml', 'hello'], /--output-format needs text, json or ndjson/, false],
+        [['exec', '--repo', work, '--include-deltas', 'hello'], /--include-deltas needs --output-format ndjson/, false],
+        [['exec', '--repo', work, '--output-format', 'json', '--include-deltas', 'hello'], /--include-deltas needs --output-format ndjson/, true],
+      ]
+      for (const [argv, pattern, expectsJson] of cases) {
+        error.mockClear()
+        const before = stdout.out().length
+        const code = await main(argv)
+        expect(code, argv.join(' ')).toBe(2)
+        const printed = error.mock.calls.flat().map(String).join('\n')
+        expect(printed, argv.join(' ')).toMatch(pattern)
+        const extra = stdout.out().slice(before)
+        if (expectsJson) {
+          const record = JSON.parse(extra.trim()) as Record<string, any>
+          expect(record, argv.join(' ')).toMatchObject({ type: 'error', version: 1, code: 'usage', exitCode: 2 })
+          expect(String(record.message), argv.join(' ')).toMatch(pattern)
+        } else {
+          expect(extra, argv.join(' ')).toBe('')
+        }
+      }
+      expect(captured.exec).toHaveLength(0)
+    } finally {
+      stdout.restore()
+      error.mockRestore()
+    }
+  })
+
+  it('writes a structured error object on input failures when --json or --output-format json is selected', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const stdout = captureStdout()
+    try {
+      const cases: Array<[string[], RegExp]> = [
+        [['exec', '--repo', work, '--json', '--prompt-file', join(home, 'nope.txt')], /--prompt-file/],
+        [['exec', '--repo', work, '--json', '--timeout', 'zero', 'hello'], /--timeout needs a duration/],
+        [['exec', '--repo', work, '--output-format', 'json', '--image', join(home, 'missing.png'), 'hello'], /--image/],
+        [['exec', '--repo', work, '--json', '--add-dir', join(home, 'no-dir'), 'hello'], /does not exist or is not a directory/],
+      ]
+      for (const [argv, pattern] of cases) {
+        error.mockClear()
+        const before = stdout.out().length
+        const code = await main(argv)
+        expect(code, argv.join(' ')).toBe(2)
+        const record = JSON.parse(stdout.out().slice(before).trim()) as Record<string, any>
+        expect(record, argv.join(' ')).toMatchObject({ type: 'error', version: 1, code: 'usage', exitCode: 2 })
+        expect(String(record.message), argv.join(' ')).toMatch(pattern)
+      }
+      // Text mode keeps stdout empty on a usage error.
+      const textBefore = stdout.out().length
+      expect(await main(['exec', '--repo', work, '--timeout', 'zero', 'hello'])).toBe(2)
+      expect(stdout.out().slice(textBefore)).toBe('')
+      expect(captured.exec).toHaveLength(0)
+    } finally {
+      stdout.restore()
+      error.mockRestore()
+    }
+  })
+
+  it('writes a structured error object when argv parsing fails on an exec --json call', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const stdout = captureStdout()
+    try {
+      const code = await main(['exec', '--json', '--definitely-not-a-flag'])
+      expect(code).toBe(2)
+      const record = JSON.parse(stdout.out().trim()) as Record<string, any>
+      expect(record).toMatchObject({ type: 'error', version: 1, code: 'usage', exitCode: 2 })
+      expect(String(record.message)).toMatch(/--definitely-not-a-flag|Unknown option/i)
+    } finally {
+      stdout.restore()
+      error.mockRestore()
+    }
+  })
+
+  it('documents the output formats in --help', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(await main(['--help'])).toBe(0)
+      const usage = log.mock.calls.flat().map(String).join('\n')
+      expect(usage).toContain('--output-format <text|json|ndjson>')
+      expect(usage).toContain('--include-deltas')
+      expect(usage).toContain('alias for --output-format ndjson')
+    } finally {
+      log.mockRestore()
+    }
+  })
+})
+
+describe('dst exec native structured output CLI wiring (Wave 4B)', () => {
+  function captureStdout(): { out: () => string; restore: () => void } {
+    const chunks: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as unknown as typeof process.stdout.write)
+    return { out: () => chunks.join(''), restore: () => { spy.mockRestore() } }
+  }
+
+  it('forwards --output-json, --output-schema and --output-lark as the resolved answerFormat', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const schemaPath = join(home, 'schema.json')
+    writeFileSync(schemaPath, '{"type":"object","properties":{"answer":{"type":"string"}}}\n')
+    const larkPath = join(home, 'answer.lark')
+    writeFileSync(larkPath, 'start: /[a-z]+/\n')
+    const run = async (argv: string[]): Promise<Record<string, any>> => {
+      captured.exec.length = 0
+      expect(await main(argv)).toBe(0)
+      return captured.exec.at(-1)!
+    }
+
+    // None of the flags: no answerFormat key at all.
+    const plain = await run(['exec', '--repo', work, 'hello'])
+    expect('answerFormat' in plain).toBe(false)
+
+    const json = await run(['exec', '--repo', work, '--output-json', 'hello'])
+    expect(json.answerFormat).toEqual({ kind: 'json_object' })
+
+    const schema = await run(['exec', '--repo', work, '--output-schema', schemaPath, 'hello'])
+    expect(schema.answerFormat).toEqual({
+      kind: 'json_schema',
+      schema: '{"type":"object","properties":{"answer":{"type":"string"}}}',
+    })
+
+    const lark = await run(['exec', '--repo', work, '--output-lark', larkPath, 'hello'])
+    expect(lark.answerFormat).toEqual({ kind: 'lark', grammar: 'start: /[a-z]+/\n' })
+  })
+
+  it('rejects invalid structured-output flags with exit 2 before runExec, with a JSON error when structured stdout is on', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const schemaPath = join(home, 'schema.json')
+    writeFileSync(schemaPath, '{"type":"object"}')
+    const badJson = join(home, 'bad.json')
+    writeFileSync(badJson, '{not json')
+    const arraySchema = join(home, 'array.json')
+    writeFileSync(arraySchema, '[1,2]')
+    const blank = join(home, 'blank.json')
+    writeFileSync(blank, '  \n')
+    const larkPath = join(home, 'answer.lark')
+    writeFileSync(larkPath, 'start: "x"\n')
+    const huge = join(home, 'huge.json')
+    writeFileSync(huge, '{"type":"object"}')
+    // Just over the 256 KiB cap.
+    writeFileSync(huge, `{"pad":"${'x'.repeat(262_144)}"}`)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const stdout = captureStdout()
+    try {
+      const cases: Array<[string[], RegExp]> = [
+        [['exec', '--repo', work, '--output-json', '--output-schema', schemaPath, 'hello'], /choose only one of --output-json/],
+        [['exec', '--repo', work, '--output-json', '--output-lark', larkPath, 'hello'], /choose only one of --output-json/],
+        [['exec', '--repo', work, '--output-schema', schemaPath, '--output-lark', larkPath, 'hello'], /choose only one of --output-json/],
+        // `--output-schema -` beside a stdin prompt (`-`, or piped stdin with no words).
+        [['exec', '--repo', work, '--output-schema', '-', '-'], /--output-schema - reads stdin/],
+        [['exec', '--repo', work, '--output-schema', badJson, 'hello'], /--output-schema must be valid JSON/],
+        [['exec', '--repo', work, '--output-schema', arraySchema, 'hello'], /--output-schema must be a JSON object/],
+        [['exec', '--repo', work, '--output-schema', blank, 'hello'], /--output-schema .* is empty/],
+        [['exec', '--repo', work, '--output-schema', join(home, 'missing.json'), 'hello'], /--output-schema/],
+        [['exec', '--repo', work, '--output-schema', huge, 'hello'], /--output-schema .* is \d+ bytes \(limit 262144\)/],
+        [['exec', '--repo', work, '--output-lark', join(home, 'missing.lark'), 'hello'], /--output-lark/],
+        [['exec', '--repo', work, '--output-lark', blank, 'hello'], /--output-lark .* is empty/],
+      ]
+      for (const [argv, pattern] of cases) {
+        error.mockClear()
+        const before = stdout.out().length
+        const code = await main(argv)
+        expect(code, argv.join(' ')).toBe(2)
+        const printed = error.mock.calls.flat().map(String).join('\n')
+        expect(printed, argv.join(' ')).toMatch(pattern)
+        // Text mode keeps stdout empty on a usage error.
+        expect(stdout.out().slice(before), argv.join(' ')).toBe('')
+      }
+      // With `--json` (ndjson) selected the same usage errors still emit a structured error.
+      for (const [argv, pattern] of [
+        [['exec', '--repo', work, '--json', '--output-json', '--output-schema', schemaPath, 'hello'], /choose only one of/],
+        [['exec', '--repo', work, '--json', '--output-schema', badJson, 'hello'], /--output-schema must be valid JSON/],
+      ] as Array<[string[], RegExp]>) {
+        error.mockClear()
+        const before = stdout.out().length
+        const code = await main(argv)
+        expect(code, argv.join(' ')).toBe(2)
+        const record = JSON.parse(stdout.out().slice(before).trim()) as Record<string, any>
+        expect(record, argv.join(' ')).toMatchObject({ type: 'error', version: 1, code: 'usage', exitCode: 2 })
+        expect(String(record.message), argv.join(' ')).toMatch(pattern)
+      }
+      expect(captured.exec).toHaveLength(0)
+    } finally {
+      stdout.restore()
+      error.mockRestore()
+    }
+  })
+
+  it('documents the structured-output flags in --help', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(await main(['--help'])).toBe(0)
+      const usage = log.mock.calls.flat().map(String).join('\n')
+      expect(usage).toContain('--output-json')
+      expect(usage).toContain('--output-schema <path|->')
+      expect(usage).toContain('--output-lark <path>')
+    } finally {
+      log.mockRestore()
+    }
+  })
+})

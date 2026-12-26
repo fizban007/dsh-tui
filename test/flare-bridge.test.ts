@@ -1,11 +1,15 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import {
   cancelBtw,
+  clearFlareSessionState,
   discoverServers,
   FLARE_METHODS,
   flareRequest,
   isFlareMethod,
+  parseFlareAnswerFormat,
   runBtw,
+  setAnswerFormat,
   setEndpoint,
   subscribeTrunkProgress,
   subscribeWorkerProgress,
@@ -50,10 +54,12 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
       'flare/btw',
       'flare/btw-cancel',
       'flare/discover-servers',
+      'flare/set-answer-format',
       'flare/set-endpoint',
     ])
     expect(isFlareMethod('flare/btw')).toBe(true)
     expect(isFlareMethod('flare/discover-servers')).toBe(true)
+    expect(isFlareMethod('flare/set-answer-format')).toBe(true)
     expect(isFlareMethod('flare/set-endpoint')).toBe(true)
     expect(isFlareMethod('session/fork')).toBe(false)
     expect(isFlareMethod('flare/other')).toBe(false)
@@ -319,5 +325,109 @@ describe('flare/discover-servers and flare/set-endpoint (Wave 1B endpoint discov
     setEndpointSpy.mockClear()
     await flareRequest(h, 'flare/set-endpoint', { url: 'http://127.0.0.1:8002', sequence: 'soon' })
     expect(setEndpointSpy).toHaveBeenCalledWith('http://127.0.0.1:8002')
+  })
+})
+
+describe('flare/set-answer-format (Wave 4B native structured outputs)', () => {
+  function sessionlessHost(flare: any): FlareBridgeHost {
+    return {
+      flare: () => flare,
+      agentFor: () => { throw new Error('sessionless verb must not provision a session') },
+      hasSession: () => false,
+    }
+  }
+
+  it('validates the format payload at the bridge boundary', () => {
+    expect(parseFlareAnswerFormat({ kind: 'none' })).toEqual({ kind: 'none' })
+    expect(parseFlareAnswerFormat({ kind: 'json_object' })).toEqual({ kind: 'json_object' })
+    const schema = '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}'
+    expect(parseFlareAnswerFormat({ kind: 'json_schema', schema })).toEqual({ kind: 'json_schema', schema })
+    expect(parseFlareAnswerFormat({ kind: 'lark', grammar: 'start: "ok"\n' })).toEqual({ kind: 'lark', grammar: 'start: "ok"\n' })
+
+    // Non-object shapes and unknown kinds.
+    for (const bad of [undefined, null, 'json_object', [], 7]) {
+      expect(() => parseFlareAnswerFormat(bad)).toThrow(TypeError)
+    }
+    expect(() => parseFlareAnswerFormat({ kind: 'yaml' })).toThrow('unknown answer format kind "yaml"')
+    expect(() => parseFlareAnswerFormat({})).toThrow('unknown answer format kind')
+    // Extra keys are refused on every kind.
+    expect(() => parseFlareAnswerFormat({ kind: 'none', schema: '{}' })).toThrow('carries no field other than kind')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_object', grammar: 'x' })).toThrow('carries no field other than kind')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '{}', extra: 1 })).toThrow('carries only kind and schema')
+    expect(() => parseFlareAnswerFormat({ kind: 'lark', grammar: 'x', extra: 1 })).toThrow('carries only kind and grammar')
+    // A schema must be a non-empty JSON object; a grammar a non-empty string.
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema' })).toThrow('requires a non-empty schema string')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '   ' })).toThrow('requires a non-empty schema string')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: 42 })).toThrow('requires a non-empty schema string')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '{oops' })).toThrow('must be valid JSON')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '[]' })).toThrow('must be a JSON object')
+    expect(() => parseFlareAnswerFormat({ kind: 'json_schema', schema: '"text"' })).toThrow('must be a JSON object')
+    expect(() => parseFlareAnswerFormat({ kind: 'lark' })).toThrow('requires a non-empty grammar string')
+    expect(() => parseFlareAnswerFormat({ kind: 'lark', grammar: ' ' })).toThrow('requires a non-empty grammar string')
+  })
+
+  it('applies the format to the provider without provisioning a session', async () => {
+    const setAnswerFormatSpy = vi.fn((sessionId, format) => format)
+    const h = sessionlessHost({ setAnswerFormat: setAnswerFormatSpy })
+    const schema = '{"type":"object"}'
+    await expect(flareRequest(h, 'flare/set-answer-format', {
+      sessionId: 'sess-1', format: { kind: 'json_schema', schema },
+    })).resolves.toEqual({ format: { kind: 'json_schema', schema } })
+    expect(setAnswerFormatSpy).toHaveBeenCalledWith('sess-1', { kind: 'json_schema', schema })
+
+    // Clearing is the `none` kind.
+    setAnswerFormatSpy.mockClear()
+    await expect(setAnswerFormat(h, { sessionId: 'sess-1', format: { kind: 'none' } }))
+      .resolves.toEqual({ format: { kind: 'none' } })
+    expect(setAnswerFormatSpy).toHaveBeenCalledWith('sess-1', { kind: 'none' })
+
+    // A provider whose return value is not an echo still answers with the applied format.
+    const bare = sessionlessHost({ setAnswerFormat: () => undefined })
+    await expect(setAnswerFormat(bare, { sessionId: 'sess-2', format: { kind: 'json_object' } }))
+      .resolves.toEqual({ format: { kind: 'json_object' } })
+  })
+
+  it('rejects bad requests before touching the provider', async () => {
+    const spy = vi.fn()
+    const h = sessionlessHost({ setAnswerFormat: spy })
+    await expect(setAnswerFormat(h, { sessionId: '', format: { kind: 'none' } }))
+      .rejects.toThrow('sessionId must be a non-empty string')
+    await expect(setAnswerFormat(h, { sessionId: 's', format: { kind: 'bogus' } }))
+      .rejects.toThrow('unknown answer format kind')
+    await expect(setAnswerFormat(h, { sessionId: 's' })).rejects.toThrow('format must be an object')
+    expect(spy).not.toHaveBeenCalled()
+    // No provider, or a provider without the hook: a clear error naming what the verb needs.
+    await expect(setAnswerFormat(sessionlessHost(undefined), { sessionId: 's', format: { kind: 'json_object' } }))
+      .rejects.toThrow('flare/set-answer-format needs the flare provider in this profile')
+    await expect(setAnswerFormat(sessionlessHost({ allowSession() {} }), { sessionId: 's', format: { kind: 'json_object' } }))
+      .rejects.toThrow('flare/set-answer-format needs the flare provider in this profile')
+  })
+
+  it('clears the provider-side session state on session close, tolerating a bare provider', () => {
+    const clear = vi.fn()
+    clearFlareSessionState(sessionlessHost({ clearAnswerFormat: clear }), 'sess-1')
+    expect(clear).toHaveBeenCalledWith('sess-1')
+    // A profile without the Flare provider, without the hook, or a throwing hook is a no-op.
+    clearFlareSessionState(sessionlessHost(undefined), 'sess-1')
+    clearFlareSessionState(sessionlessHost({}), 'sess-1')
+    clearFlareSessionState(sessionlessHost({ clearAnswerFormat: () => { throw new Error('boom') } }), 'sess-1')
+    clearFlareSessionState(sessionlessHost({ clearAnswerFormat: clear }), '')
+    expect(clear).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('session/close clears the Flare answer-format state (Wave 4B)', () => {
+  it('the bridge close handler drops the session answer format before dropping the record (source guard)', () => {
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    // Every `flare/*` verb routes through `flareRequest`, which is what dispatches
+    // `flare/set-answer-format` to its handler.
+    expect(source).toContain('if (isFlareMethod(method)) return await flareRequest(this.flareHost(), method, params)')
+    const close = source.slice(source.indexOf('private async closeSession'))
+    const cleared = close.indexOf('clearFlareSessionState(this.flareHost(), sessionId)')
+    expect(cleared).toBeGreaterThan(-1)
+    // Cleared before the `record === undefined` early return, so a session with no live
+    // record still releases the state its answer format occupied.
+    expect(cleared).toBeLessThan(close.indexOf('if (record === undefined) return { closed: false }'))
+    expect(cleared).toBeLessThan(close.indexOf('sessions.delete(sessionId)'))
   })
 })

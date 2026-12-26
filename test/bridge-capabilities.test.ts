@@ -38,6 +38,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   flare: ['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint'],
   flareBtw: [],
   flareBtwCancel: [],
+  flareAnswerFormat: [],
   subagents: [],
   agents: [],
 }
@@ -50,6 +51,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   flare: ['dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
   flareBtw: [],
   flareBtwCancel: [],
+  flareAnswerFormat: [],
   subagents: ['dsh-tui/subagent-progress'],
   agents: [],
 }
@@ -75,6 +77,7 @@ const ALL_METHODS = [
   'flare/btw',
   'flare/btw-cancel',
   'flare/discover-servers',
+  'flare/set-answer-format',
   'flare/set-endpoint',
 ]
 
@@ -92,6 +95,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: false,
       flareBtw: false,
       flareBtwCancel: false,
+      flareAnswerFormat: false,
       subagents: false,
       agents: false,
     }
@@ -124,11 +128,12 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: true,
       flareBtw: true,
       flareBtwCancel: true,
+      flareAnswerFormat: true,
       subagents: true,
       agents: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(20)
+    expect(advertisedMethods(all)).toHaveLength(21)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -241,7 +246,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // A plain DSH profile (all services off): core verbs only, stream only.
     expect(bridgeCapabilities({
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
-      flareBtw: false, flareBtwCancel: false, subagents: false, agents: false,
+      flareBtw: false, flareBtwCancel: false, flareAnswerFormat: false, subagents: false, agents: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -253,6 +258,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: true,
       flareBtw: true,
       flareBtwCancel: true,
+      flareAnswerFormat: true,
       subagents: false,
       agents: false,
     })
@@ -260,7 +266,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       version: PROTOCOL_VERSION,
       methods: advertisedMethods({
         sessionData: true, permissionPresets: true, agentPresets: true,
-        flare: true, flareBtw: true, flareBtwCancel: true,
+        flare: true, flareBtw: true, flareBtwCancel: true, flareAnswerFormat: true,
       }),
       notifications: ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
     })
@@ -338,6 +344,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(providerOnly.flare).toBe(true)
     expect(providerOnly.flareBtw).toBe(false)
     expect(providerOnly.flareBtwCancel).toBe(false)
+    expect(providerOnly.flareAnswerFormat).toBe(false)
     const providerMethods = advertisedMethods(providerOnly)
     expect(providerMethods).toContain('flare/allow-session')
     expect(providerMethods).not.toContain('flare/btw')
@@ -349,18 +356,19 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       allowSession() {},
       runBtw() {},
       cancelBtw() {},
+      setAnswerFormat() {},
     }
     const mounted = probeServiceAvailability(lookup({ flare: full }))
-    expect(mounted).toMatchObject({ flare: true, flareBtw: true, flareBtwCancel: true })
+    expect(mounted).toMatchObject({ flare: true, flareBtw: true, flareBtwCancel: true, flareAnswerFormat: true })
     expect(advertisedMethods(mounted)).toEqual(
       expect.arrayContaining(['flare/btw', 'flare/btw-cancel']),
     )
     // Each verb is probed on its own function, and a non-callable property is not one.
     const one = probeServiceAvailability(lookup({ flare: { runBtw() {}, cancelBtw: 'yes' } }))
-    expect(one).toMatchObject({ flare: true, flareBtw: true, flareBtwCancel: false })
+    expect(one).toMatchObject({ flare: true, flareBtw: true, flareBtwCancel: false, flareAnswerFormat: false })
     // No flare service at all: the provider verbs are off whatever else is mounted.
     const none = probeServiceAvailability(lookup({}))
-    expect(none).toMatchObject({ flare: false, flareBtw: false, flareBtwCancel: false })
+    expect(none).toMatchObject({ flare: false, flareBtw: false, flareBtwCancel: false, flareAnswerFormat: false })
     expect(advertisedMethods(none)).toEqual(ALWAYS_AVAILABLE)
 
     // The other probes stay the narrow function checks the handlers make.
@@ -379,6 +387,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: true,
       flareBtw: true,
       flareBtwCancel: true,
+      flareAnswerFormat: true,
       subagents: true,
       agents: true,
     })
@@ -395,9 +404,25 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: false,
       flareBtw: false,
       flareBtwCancel: false,
+      flareAnswerFormat: false,
       subagents: true,
       agents: false,
     })
+  })
+
+  it('gates flare/set-answer-format on the provider function beside the flare service (Wave 4B)', () => {
+    // The verb is served by the Flare provider service's `setAnswerFormat` hook: neither
+    // the flag alone nor the service alone advertises it, and a provider without the hook
+    // (an older plugin) advertises no verb it could only fail.
+    expect(advertisedMethods({ flare: true })).not.toContain('flare/set-answer-format')
+    expect(advertisedMethods({ flareAnswerFormat: true })).not.toContain('flare/set-answer-format')
+    expect(advertisedMethods({ flare: true, flareAnswerFormat: true })).toContain('flare/set-answer-format')
+    const withHook = probeServiceAvailability(name => (name === 'flare' ? { setAnswerFormat() {} } : undefined))
+    expect(withHook.flareAnswerFormat).toBe(true)
+    expect(advertisedMethods(withHook)).toContain('flare/set-answer-format')
+    const withoutHook = probeServiceAvailability(name => (name === 'flare' ? { allowSession() {} } : undefined))
+    expect(withoutHook.flareAnswerFormat).toBe(false)
+    expect(advertisedMethods(withoutHook)).not.toContain('flare/set-answer-format')
   })
 
   it('the bridge plugin advertises from the probed service availability (S08)', () => {

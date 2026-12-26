@@ -419,4 +419,33 @@ describe('dst exec argument parsing', () => {
     // A bare `--resume` is still the picker request (exec turns that into exit 2).
     expect(extractResume(['exec', '--resume'])).toEqual({ args: ['exec'], resumePicker: true })
   })
+
+  it('parses the native structured-output flags: --output-json, --output-schema and --output-lark', () => {
+    const parsed = parseCliArgs([
+      'exec', '--output-json', '--output-schema', 'schema.json', '--output-lark', 'answer.lark', 'hello',
+    ])
+    expect(parsed.positionals).toEqual(['exec', 'hello'])
+    expect(parsed.values['output-json']).toBe(true)
+    expect(parsed.values['output-schema']).toBe('schema.json')
+    expect(parsed.values['output-lark']).toBe('answer.lark')
+    // `-` is a value for `--output-schema` (read the schema from stdin), and the prompt word
+    // after it stays positional.
+    const stdinSchema = parseCliArgs(['exec', '--output-schema', '-', 'hello'])
+    expect(stdinSchema.positionals).toEqual(['exec', 'hello'])
+    expect(stdinSchema.values['output-schema']).toBe('-')
+    // Known flags stay flags even after the prompt words (`exec` keeps them parsed like
+    // `--verbose`/`--yes`), while an unknown flag-shaped word stays prompt text.
+    const afterPrompt = parseCliArgs(['exec', 'explain', 'the', '--output-json', '--not-a-flag'])
+    expect(afterPrompt.positionals).toEqual(['exec', 'explain', 'the', '--not-a-flag'])
+    expect(afterPrompt.values['output-json']).toBe(true)
+    // `--output-schema` after the prompt keeps its value attached like any VALUE_FLAG.
+    const schemaAfterPrompt = parseCliArgs(['exec', 'explain', '--output-schema', 's.json'])
+    expect(schemaAfterPrompt.positionals).toEqual(['exec', 'explain'])
+    expect(schemaAfterPrompt.values['output-schema']).toBe('s.json')
+    // Defaults: no structured-output flag selected.
+    const bare = parseCliArgs(['exec', 'hello'])
+    expect(bare.values['output-json']).toBe(false)
+    expect(bare.values['output-schema']).toBeUndefined()
+    expect(bare.values['output-lark']).toBeUndefined()
+  })
 })

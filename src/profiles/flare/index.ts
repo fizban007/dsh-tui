@@ -18,6 +18,7 @@ import {
   grantFlareSession, resetFlareState, type FlareWorkerRecord,
 } from './state.js'
 import { FLARE_WORKER_TOOLS, flareToolArgSummary, flareWorkerResult } from './tools.js'
+import { createFlareExecEvents } from './exec-events.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -516,6 +517,7 @@ export const flareProfile: ProfileExtension = {
   onSessionEvent(event, host) {
     applyFlareSessionEvent(event, host)
   },
+  createExecEvents: () => createFlareExecEvents(),
   onSessionReset(host) {
     resetFlareState(host)
   },

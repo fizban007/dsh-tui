@@ -83,6 +83,22 @@ export function apply(ctx, config) {
     allowSession(sessionId) {
       allowUnsafe(sessionId);
     },
+    /**
+     * Set a session's native answer format (`{ kind: 'none' }` clears it): the trunk
+     * adapter then attaches the matching `answer_constraint` and `[OUTPUT FORMAT]` user-delta
+     * instruction to that session's turns (`dst exec --output-json/--output-schema/--output-lark`).
+     */
+    setAnswerFormat(sessionId, format) {
+      return adapter.setAnswerFormat(sessionId, format);
+    },
+    /** The native answer format a session has, or `undefined` when unconstrained. */
+    answerFormat(sessionId) {
+      return adapter.answerFormat(sessionId);
+    },
+    /** Drop a session's answer format once the session closes. */
+    clearAnswerFormat(sessionId) {
+      adapter.clearAnswerFormat(sessionId);
+    },
     /** Publish one JSON-serializable worker progress event to local listeners. */
     emitWorkerProgress(event) {
       for (const listener of [...progressListeners]) {

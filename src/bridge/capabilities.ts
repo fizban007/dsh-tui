@@ -60,6 +60,7 @@ export type BridgeServiceName =
   | 'flare'
   | 'flareBtw'
   | 'flareBtwCancel'
+  | 'flareAnswerFormat'
   | 'subagents'
   | 'agents'
 
@@ -81,6 +82,12 @@ export interface BridgeServiceAvailability {
   flareBtw?: boolean
   /** The mounted Flare provider also exposes `cancelBtw` (the Flare agent plugin is loaded). */
   flareBtwCancel?: boolean
+  /**
+   * The mounted Flare provider also exposes `setAnswerFormat` (native structured output:
+   * `dst exec --output-json/--output-schema/--output-lark`). Probed as a callable so an
+   * older provider without the hook advertises no verb it would only fail.
+   */
+  flareAnswerFormat?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
   /**
@@ -143,6 +150,10 @@ const METHODS: readonly MethodEntry[] = [
   // Endpoint discovery and switching need the Flare provider, but no session: a fresh
   // TUI can pick a server before its first prompt.
   { method: 'flare/discover-servers', needs: 'flare' },
+  // Native structured output (`dst exec --output-json/--output-schema/--output-lark`): the
+  // provider service carries `setAnswerFormat`, so the verb is gated on that function beside
+  // the `flare` service itself.
+  { method: 'flare/set-answer-format', needs: ['flare', 'flareAnswerFormat'] },
   { method: 'flare/set-endpoint', needs: 'flare' },
 ]
 
@@ -255,6 +266,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flare: flare !== undefined,
     flareBtw: hasFunction(flare, 'runBtw'),
     flareBtwCancel: hasFunction(flare, 'cancelBtw'),
+    flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
     subagents: serviceOf('subagents') !== undefined,
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),
   }

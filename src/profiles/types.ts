@@ -165,6 +165,43 @@ export interface ProfilePickerSpec {
 }
 
 /**
+ * One structured event a profile contributes to `dst exec --output-format ndjson`.
+ *
+ * The shape is plain JSON (`type` plus snake_case fields matching the profile's own bridge
+ * payload); the core exec runner adds `version`, redacts secrets, caps fields and encodes
+ * the line, so a profile only decides what its own events mean.
+ */
+export interface ExecProfileEvent {
+  /** Event type in snake_case, e.g. `fork_started`, `worker_tool_call`, `subagent_started`. */
+  type: string
+  [key: string]: unknown
+}
+
+/**
+ * Per-run translator for one profile's live progress streams in `dst exec`.
+ *
+ * The core exec runner knows no profile's notification names or payload shapes: it asks the
+ * active profile to translate them. A translator is created once per exec run (the caller
+ * creates it with {@link ProfileExtension.createExecEvents}) so it can keep the small amount
+ * of per-run state matching a completion to the call that started it — a Flare worker's
+ * `tool/result` closing the `fork_started` its progress opened, a subagent's tool-end
+ * closing its `subagent_tool_call`.
+ */
+export interface ExecEventTranslator {
+  /**
+   * Translate one profile bridge notification. Returns the events it maps to, `[]` for a
+   * notification of this profile that emits nothing, or `undefined` when the notification
+   * is not this profile's at all.
+   */
+  notification?(method: string, params: Record<string, any>): ExecProfileEvent[] | undefined
+  /**
+   * Translate one session event the profile cares about (a worker tool result closing its
+   * fork, …). Returns `undefined` when the event produces nothing.
+   */
+  sessionEvent?(event: { type?: string; data?: Record<string, any> }): ExecProfileEvent[] | undefined
+}
+
+/**
  * What a profile's Esc handler reports back: returning an object means the key was
  * consumed (the core must not fall through to stopping the turn or quitting), with an
  * optional `flash` for the footer hint.
@@ -278,4 +315,10 @@ export interface ProfileExtension {
    * `profileState`; a profile that keeps state elsewhere clears it here.
    */
   onSessionReset?(host: ProfileNotificationHost): void
+  /**
+   * Build the per-run translator `dst exec --output-format ndjson` uses to map this
+   * profile's own progress streams into structured events. Absent for a profile with no
+   * nested progress to report.
+   */
+  createExecEvents?(): ExecEventTranslator
 }

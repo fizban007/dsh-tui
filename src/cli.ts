@@ -7,9 +7,11 @@ import { envHome, expandHome, resolveAddDirs, resolveTarget } from './config.js'
 import { VERSION } from './version.js'
 import { runProbe } from './commands/probe.js'
 import {
-  ExecUsageError, loadExecImages, parseExecPermission, parseExecTimeout, readStdinText, resolveExecPrompt, runExec,
+  ExecUsageError, assertExecAnswerFormatExclusive, assertExecOutputSchemaStdinFree, loadExecAnswerFormat,
+  loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission, parseExecTimeout,
+  readStdinText, resolveExecPrompt, runExec, writeExecJsonError,
 } from './commands/exec.js'
-import type { ExecImageBlock } from './commands/exec.js'
+import type { ExecAnswerFormat, ExecAnswerFormatFlags, ExecImageBlock, ExecOutputFormat } from './commands/exec.js'
 import { runRaw } from './commands/raw.js'
 import { runSetup, SETUP_PROFILE_NAMES } from './commands/setup.js'
 import type { SetupProfileName } from './commands/setup.js'
@@ -77,7 +79,14 @@ Exec options (dst exec):
   --timeout <duration>  cancel the turn after 30s / 2m / 5000ms / plain seconds (exit 124)
   --verbose             stream tool and reasoning progress to stderr
   --show-thinking       stream reasoning to stderr
-  --print-session-id    write "session_id: <id>" to stderr so scripts can resume it
+  --print-session-id    write "session_id: <id>" to stderr (text mode) so scripts can resume it
+  --output-format <text|json|ndjson>  stdout format: final answer (default), one JSON summary, or an NDJSON event stream
+  --json                alias for --output-format ndjson (mutually exclusive with --output-format text|json)
+  --include-deltas      ndjson: also stream reasoning_delta and text_delta events
+  --output-json         native structured output: the server constrains the answer to a JSON object
+  --output-schema <path|->  native structured output: constrain the answer to a JSON Schema object
+  --output-lark <path>  native structured output: constrain the answer to a Lark grammar
+                        (mutually exclusive; require a profile with native answer constraints, e.g. -p flare)
   Exit codes: 0 success, 1 runtime/turn/denial/incomplete, 2 usage, 124 timeout, 129/130/143 signals
 
 Flare profile options:
@@ -183,7 +192,8 @@ const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
   '--url', '--flare-url', '--only', '--ref', '--repo', '--rollback',
   '--add-dir', '--max-tokens',
-  '--prompt-file', '--image', '--permission', '--timeout',
+  '--prompt-file', '--image', '--permission', '--timeout', '--output-format',
+  '--output-schema', '--output-lark',
 ])
 
 /**
@@ -194,6 +204,7 @@ const BOOLEAN_FLAGS = new Set([
   '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
   '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force', '--check',
   '--allow-truncated', '--allow-denied', '--verbose', '--show-thinking', '--print-session-id',
+  '--include-deltas', '--output-json',
 ])
 
 /** The option table `parseArgs` parses. */
@@ -233,6 +244,11 @@ const CLI_OPTIONS = {
   'show-thinking': { type: 'boolean', default: false },
   'print-session-id': { type: 'boolean', default: false },
   'allow-denied': { type: 'boolean', default: false },
+  'output-format': { type: 'string' },
+  'include-deltas': { type: 'boolean', default: false },
+  'output-json': { type: 'boolean', default: false },
+  'output-schema': { type: 'string' },
+  'output-lark': { type: 'string' },
 } as const
 
 /**
@@ -382,6 +398,34 @@ export function parseCliArgs(argv: string[]) {
   return { values: parsed.values, positionals: [...parsed.positionals, ...prompt], resume }
 }
 
+/**
+ * Whether raw argv asked `dst exec` for structured output (`--json` or
+ * `--output-format json|ndjson`). Used before `parseArgs` has run, so a parse failure still
+ * answers with a JSON `error` object on stdout when the caller expected a JSON stream.
+ */
+function argvWantsExecJsonError(argv: readonly string[]): boolean {
+  if (!argv.includes('exec')) return false
+  if (argv.includes('--json')) return true
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index] ?? ''
+    if (token === '--output-format') {
+      const next = (argv[index + 1] ?? '').trim().toLowerCase()
+      if (next === 'json' || next === 'ndjson') return true
+    } else if (token.startsWith('--output-format=')) {
+      const value = token.slice('--output-format='.length).trim().toLowerCase()
+      if (value === 'json' || value === 'ndjson') return true
+    }
+  }
+  return false
+}
+
+/** Whether parsed exec values select structured stdout (`--json` or `--output-format json|ndjson`). */
+function valuesWantExecJsonErrors(values: { json?: boolean; 'output-format'?: string }): boolean {
+  if (values.json === true) return true
+  const raw = typeof values['output-format'] === 'string' ? values['output-format'].trim().toLowerCase() : ''
+  return raw === 'json' || raw === 'ndjson'
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
   // with an uncaught stack trace is unusable, so report the first line of the problem
@@ -391,6 +435,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     parsed = parseCliArgs(argv)
   } catch (error) {
     const first = (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? ''
+    if (argvWantsExecJsonError(argv)) writeExecJsonError(first, 2, 'usage')
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
@@ -411,6 +456,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
     && command !== 'setup' && command !== 'update') {
     console.error(`unknown command "${command}"\n\n${USAGE}`)
+    return 2
+  }
+  // When `dst exec` asked for a structured stream, every failure — including the argument
+  // and input checks below — still writes a `{ type: 'error', ... }` object to stdout, in
+  // addition to its stderr message and the deterministic exit code.
+  const execJsonErrors = command === 'exec' && valuesWantExecJsonErrors(values)
+  const usageFail = (message: string): number => {
+    console.error(message)
+    if (execJsonErrors) writeExecJsonError(message, 2, 'usage')
     return 2
   }
   if (command === 'setup') {
@@ -450,14 +504,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     })
   }
   if (values.url !== undefined && values.url.trim().length === 0) {
-    console.error('--url needs a value: dst --url http://host:port')
-    return 2
+    return usageFail('--url needs a value: dst --url http://host:port')
   }
   // The value is written into the overlay patch and shown by `/diag` and `probe`,
   // so a password embedded in the URL is rejected rather than echoed.
   if (values.url !== undefined && urlHasCredentials(values.url.trim())) {
-    console.error('--url must not embed credentials (scheme://user:pass@host): pass them through the target environment instead')
-    return 2
+    return usageFail('--url must not embed credentials (scheme://user:pass@host): pass them through the target environment instead')
   }
   // Flag validation before anything spawns `dsh`: a mistyped grant, budget or directory is a
   // usage error (exit 2), never a half-launched run in a different sandbox or budget.
@@ -465,16 +517,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   try {
     addDirs = resolveAddDirs(values['add-dir'] ?? [])
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    return 2
+    return usageFail(error instanceof Error ? error.message : String(error))
   }
   let maxTokens: number | undefined
   if (values['max-tokens'] !== undefined) {
     try {
       maxTokens = parseMaxTokens(values['max-tokens'])
     } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error))
-      return 2
+      return usageFail(error instanceof Error ? error.message : String(error))
     }
   }
   let cwd: string | undefined
@@ -484,8 +534,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values.repo === undefined ? {} : { repo: values.repo }),
     }, command)
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    return 2
+    return usageFail(error instanceof Error ? error.message : String(error))
   }
   let target
   try {
@@ -498,8 +547,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values['dsh-home'] === undefined ? {} : { dshHome: values['dsh-home'] }),
     })
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    return 2
+    return usageFail(error instanceof Error ? error.message : String(error))
   }
   const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
   const configOverrides = configOverridesFromFlags(values)
@@ -537,34 +585,62 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     })
   }
   if (command === 'exec') {
-    // Every input problem is a usage error raised BEFORE `dsh` spawns: a prompt that cannot
-    // be resolved, an unreadable/oversized/non-image `--image`, a bad `--timeout`.
+    // Every input problem is a usage error raised BEFORE `dsh` spawns: a conflicting or
+    // unknown `--output-format`, a prompt that cannot be resolved, an unreadable/oversized/
+    // non-image `--image`, a bad `--timeout`.
+    let outputFormat: ExecOutputFormat
+    let includeDeltas = false
+    try {
+      outputFormat = parseExecOutputFormat(
+        typeof values['output-format'] === 'string' ? values['output-format'] : undefined,
+        values.json === true,
+      )
+      includeDeltas = parseExecIncludeDeltas(outputFormat, values['include-deltas'] === true)
+    } catch (error) {
+      if (!(error instanceof ExecUsageError)) throw error
+      return usageFail(error.message)
+    }
     if (resume.resumePicker && resume.resumeId === undefined) {
-      console.error('exec --resume needs a session id: dst exec --resume <id> [prompt...]')
-      return 2
+      return usageFail('exec --resume needs a session id: dst exec --resume <id> [prompt...]')
     }
     if (values.continue === true && resume.resumeId !== undefined) {
-      console.error('choose either -c/--continue or --resume <id>')
-      return 2
+      return usageFail('choose either -c/--continue or --resume <id>')
     }
     let prompt: string
     let images: ExecImageBlock[]
     let timeoutMs: number | undefined
     let permission: string | undefined
+    let answerFormat: ExecAnswerFormat | undefined
+    const words = positionals.slice(1)
+    const promptFile = typeof values['prompt-file'] === 'string' ? values['prompt-file'] : undefined
+    const stdinTty = process.stdin.isTTY === true
+    const formatFlags: ExecAnswerFormatFlags = {
+      ...(typeof values['output-schema'] === 'string' ? { outputSchema: values['output-schema'] } : {}),
+      ...(typeof values['output-lark'] === 'string' ? { outputLark: values['output-lark'] } : {}),
+      ...(values['output-json'] === true ? { outputJson: true } : {}),
+    }
     try {
+      // The structured-output flags are checked before the prompt reads stdin: a conflicting
+      // flag or `--output-schema -` beside a stdin prompt must fail without draining the pipe.
+      assertExecAnswerFormatExclusive(formatFlags)
+      assertExecOutputSchemaStdinFree(formatFlags, {
+        words,
+        ...(promptFile === undefined ? {} : { promptFile }),
+        stdinTty,
+      })
       prompt = await resolveExecPrompt({
-        words: positionals.slice(1),
-        ...(values['prompt-file'] === undefined ? {} : { promptFile: values['prompt-file'] }),
-        stdinTty: process.stdin.isTTY === true,
+        words,
+        ...(promptFile === undefined ? {} : { promptFile }),
+        stdinTty,
         readStdin: () => readStdinText(),
       })
       images = loadExecImages(values.image ?? [])
       if (values.timeout !== undefined) timeoutMs = parseExecTimeout(values.timeout)
       if (values.permission !== undefined) permission = parseExecPermission(values.permission)
+      answerFormat = await loadExecAnswerFormat({ flags: formatFlags })
     } catch (error) {
       if (!(error instanceof ExecUsageError)) throw error
-      console.error(error.message)
-      return 2
+      return usageFail(error.message)
     }
     return runExec({
       target,
@@ -572,6 +648,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
       prompt,
+      outputFormat,
+      ...(answerFormat === undefined ? {} : { answerFormat }),
+      ...(includeDeltas ? { includeDeltas: true } : {}),
       ...(images.length === 0 ? {} : { images }),
       ...(resume.resumeId === undefined ? {} : { resumeId: resume.resumeId }),
       ...(values.continue === true ? { continueLatest: true } : {}),

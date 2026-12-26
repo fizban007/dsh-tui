@@ -5,6 +5,8 @@ import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contr
 import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
 import { connect } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
+import { resolveProfile } from '../profiles/resolve.js'
+import type { ExecEventTranslator, ExecProfileEvent } from '../profiles/types.js'
 import type { ConfigOverrides, ResolvedTarget } from '../types.js'
 import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
 
@@ -39,6 +41,11 @@ import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
  *   `--allow-denied` was given. Flare worker safety denials — reported in tool results or
  *   worker-progress notices as `unsafe action denied` — are detected the same way, without
  *   importing anything from a profile;
+ * - native structured outputs: `--output-json`, `--output-schema <path|->` and `--output-lark
+ *   <path>` (mutually exclusive, validated before `dsh` spawns) are applied before prompt 1
+ *   through the capability-gated `flare/set-answer-format` bridge verb; a bridge that does not
+ *   advertise it (the dst profile, `--stock`, a vanilla server) fails closed with exit 2
+ *   instead of running unconstrained;
  * - `SIGINT`/`SIGTERM`/`SIGHUP` cancel the turn with a bounded grace period and exit 130 /
  *   143 / 129; `--timeout <duration>` cancels and exits 124; `--allow-truncated` matches
  *   `dst raw` (exit 0 only for a complete finish reason unless opted in).
@@ -260,6 +267,152 @@ export function parseExecPermission(raw: string): string {
   return preset
 }
 
+// ---- native structured output (`--output-json` / `--output-schema` / `--output-lark`) ----------- //
+
+/**
+ * Cap on one `--output-schema` / `--output-lark` input (256 KiB). A schema or grammar is a
+ * small declaration; an oversized input is a usage error raised before `dsh` spawns, never
+ * something sent to the server to fail the turn.
+ */
+export const MAX_EXEC_ANSWER_FORMAT_BYTES = 256 * 1024
+
+/**
+ * The bridge verb that carries a native answer format to the Flare provider
+ * (`flare/set-answer-format`, capability-gated on `flare` + `flareAnswerFormat`). A profile
+ * whose bridge does not advertise it cannot honour `--output-json`/`--output-schema`/
+ * `--output-lark`, so `runExec` fails closed with exit 2 instead of running unconstrained.
+ */
+export const FLARE_ANSWER_FORMAT_METHOD = 'flare/set-answer-format'
+
+/** One native structured-answer format, in the shape `flare/set-answer-format` accepts. */
+export type ExecAnswerFormat =
+  | { kind: 'json_object' }
+  | { kind: 'json_schema'; schema: string }
+  | { kind: 'lark'; grammar: string }
+
+/** The CLI flags that select one native answer format (at most one may be given). */
+export interface ExecAnswerFormatFlags {
+  /** `--output-schema <path|->`: a JSON Schema object file, or `-` to read stdin. */
+  outputSchema?: string
+  /** `--output-lark <path>`: a Lark grammar file. */
+  outputLark?: string
+  /** `--output-json`: the server's JSON-object mode (no schema). */
+  outputJson?: boolean
+}
+
+/** The prompt-source facts that decide whether stdin is already spoken for. */
+export interface ExecPromptSource {
+  words: readonly string[]
+  promptFile?: string
+  stdinTty: boolean
+}
+
+/**
+ * Whether the prompt will be read from stdin: an explicit standalone `-`, or piped stdin with
+ * no positional words and no `--prompt-file`. `--output-schema -` would compete for the same
+ * stream, so `main` refuses that combination before reading either.
+ */
+export function promptReadsStdin(source: ExecPromptSource): boolean {
+  if (source.promptFile !== undefined) return false
+  if (source.words[0] === '-') return true
+  return source.words.length === 0 && !source.stdinTty
+}
+
+/** Refuse more than one of `--output-json`, `--output-schema`, `--output-lark`. */
+export function assertExecAnswerFormatExclusive(flags: ExecAnswerFormatFlags): void {
+  const chosen: string[] = []
+  if (flags.outputJson === true) chosen.push('--output-json')
+  if (flags.outputSchema !== undefined) chosen.push('--output-schema')
+  if (flags.outputLark !== undefined) chosen.push('--output-lark')
+  if (chosen.length > 1) {
+    throw new ExecUsageError(`choose only one of --output-json, --output-schema <path|-> or --output-lark <path> (got ${chosen.join(' and ')})`)
+  }
+}
+
+/**
+ * Refuse `--output-schema -` when the prompt itself reads stdin.
+ *
+ * Both would drain the same stream, and whichever read first would starve the other — a
+ * usage error before either is consumed is the only unambiguous answer.
+ */
+export function assertExecOutputSchemaStdinFree(flags: ExecAnswerFormatFlags, source: ExecPromptSource): void {
+  if (flags.outputSchema !== '-' || !promptReadsStdin(source)) return
+  throw new ExecUsageError('--output-schema - reads stdin: give the prompt as words or with --prompt-file <path>')
+}
+
+/** Read a schema/grammar file with the shared size and emptiness checks. */
+function readAnswerFormatFile(flag: string, filePath: string, readFile: (filePath: string) => string): string {
+  const shown = JSON.stringify(filePath)
+  let text: string
+  try {
+    text = readFile(filePath)
+  } catch (error) {
+    throw new ExecUsageError(`${flag} ${shown}: ${errorMessage(error)}`)
+  }
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes > MAX_EXEC_ANSWER_FORMAT_BYTES) {
+    throw new ExecUsageError(`${flag} ${shown} is ${bytes} bytes (limit ${MAX_EXEC_ANSWER_FORMAT_BYTES})`)
+  }
+  if (text.trim().length === 0) throw new ExecUsageError(`${flag} ${shown} is empty`)
+  return text
+}
+
+export interface ExecAnswerFormatInput {
+  flags: ExecAnswerFormatFlags
+  /** Reads a schema/grammar file; injectable for tests. */
+  readFile?: (filePath: string) => string
+  /** Reads stdin, used only by `--output-schema -`; injectable for tests. */
+  readStdin?: () => Promise<string>
+}
+
+/**
+ * Resolve the native answer format from the three mutually exclusive flags.
+ *
+ * Everything that can fail is a usage error (exit 2) raised before `dsh` spawns:
+ * more than one flag, an unreadable or oversized file, an empty schema/grammar, invalid
+ * JSON, or a `--output-schema` whose text is not a JSON object (a schema that is not an
+ * object could never constrain the server's grammar). Returns `undefined` when none of the
+ * flags was given.
+ */
+export async function loadExecAnswerFormat(input: ExecAnswerFormatInput): Promise<ExecAnswerFormat | undefined> {
+  const { flags } = input
+  assertExecAnswerFormatExclusive(flags)
+  if (flags.outputJson === true) return { kind: 'json_object' }
+  const readFile = input.readFile ?? ((filePath: string): string => readFileSync(filePath, 'utf8'))
+  if (flags.outputSchema !== undefined) {
+    let text: string
+    if (flags.outputSchema === '-') {
+      try {
+        text = await (input.readStdin ?? (() => readStdinText()))()
+      } catch (error) {
+        throw new ExecUsageError(`--output-schema -: cannot read stdin: ${errorMessage(error)}`)
+      }
+      const bytes = Buffer.byteLength(text, 'utf8')
+      if (bytes > MAX_EXEC_ANSWER_FORMAT_BYTES) {
+        throw new ExecUsageError(`--output-schema - is ${bytes} bytes (limit ${MAX_EXEC_ANSWER_FORMAT_BYTES})`)
+      }
+      if (text.trim().length === 0) throw new ExecUsageError('--output-schema - is empty')
+    } else {
+      text = readAnswerFormatFile('--output-schema', flags.outputSchema, readFile)
+    }
+    const schema = text.trim()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(schema)
+    } catch (error) {
+      throw new ExecUsageError(`--output-schema must be valid JSON: ${errorMessage(error)}`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ExecUsageError('--output-schema must be a JSON object (a JSON Schema)')
+    }
+    return { kind: 'json_schema', schema }
+  }
+  if (flags.outputLark !== undefined) {
+    return { kind: 'lark', grammar: readAnswerFormatFile('--output-lark', flags.outputLark, readFile) }
+  }
+  return undefined
+}
+
 // ---- connection errors ------------------------------------------------------------------------- //
 
 /** JSON-RPC "method not found" (`-32601`) or a message that names an unknown method. */
@@ -281,6 +434,220 @@ function signalExitCode(signal: NodeJS.Signals): number {
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => { setTimeout(resolve, ms) })
+}
+
+// ---- output formats & structured records --------------------------------------------------------- //
+
+/** What `dst exec` writes to stdout: the final answer, one JSON summary, or an NDJSON stream. */
+export type ExecOutputFormat = 'text' | 'json' | 'ndjson'
+
+const EXEC_OUTPUT_FORMATS: readonly ExecOutputFormat[] = ['text', 'json', 'ndjson']
+
+/** Version stamped on every `dst` v1 structured record (NDJSON events, `result`, `error`). */
+export const EXEC_EVENT_VERSION = 1
+/** Cap on one non-`final` string field of a structured record (8 KiB, matching `dsh-headless`). */
+export const MAX_EXEC_FIELD_BYTES = 8 * 1024
+/** Cap on one whole non-`final` NDJSON line (32 KiB, matching `dsh-headless`). */
+export const MAX_EXEC_LINE_BYTES = 32 * 1024
+/** Cap on the nesting depth of a structured record; deeper values are marked truncated. */
+export const MAX_EXEC_DEPTH = 64
+
+/**
+ * Resolve `--output-format <text|json|ndjson>` together with the `--json` alias.
+ *
+ * `--json` selects `ndjson` (the streaming form scripts pipe through `jq`); giving it beside
+ * `--output-format text` or `--output-format json` is a conflict (exit 2) rather than one
+ * flag silently winning. Unknown formats are usage errors too.
+ */
+export function parseExecOutputFormat(raw: string | undefined, jsonAlias: boolean): ExecOutputFormat {
+  if (raw === undefined) return jsonAlias ? 'ndjson' : 'text'
+  const format = raw.trim().toLowerCase()
+  if (!EXEC_OUTPUT_FORMATS.includes(format as ExecOutputFormat)) {
+    throw new ExecUsageError(`--output-format needs text, json or ndjson (got ${JSON.stringify(String(raw))})`)
+  }
+  if (jsonAlias && format !== 'ndjson') {
+    throw new ExecUsageError(`--json selects ndjson output: choose either --json or --output-format ${format}`)
+  }
+  return format as ExecOutputFormat
+}
+
+/** Validate `--include-deltas`: only the NDJSON stream carries token deltas. */
+export function parseExecIncludeDeltas(format: ExecOutputFormat, includeDeltas: boolean): boolean {
+  if (!includeDeltas) return false
+  if (format !== 'ndjson') {
+    throw new ExecUsageError('--include-deltas needs --output-format ndjson (or --json)')
+  }
+  return true
+}
+
+/** The structured `error` record (`{ type: 'error', version: 1, message, code, exitCode }`). */
+export interface ExecJsonError {
+  type: 'error'
+  version: number
+  message: string
+  code: string
+  exitCode: number
+}
+
+/**
+ * Build the structured error object a `json`/`ndjson` run writes to stdout on failure.
+ *
+ * The message is redacted (secrets from `env`) and capped like any non-final field, so a
+ * failure never leaks a credential into a JSON stream or grows past the field cap.
+ */
+export function execErrorRecord(
+  message: string,
+  exitCode: number,
+  code: string = 'error',
+  env: NodeJS.ProcessEnv = process.env,
+): ExecJsonError {
+  const secrets = effectiveSecretValues({}, env)
+  return {
+    type: 'error',
+    version: EXEC_EVENT_VERSION,
+    message: truncateExecString(redactSecrets(String(message ?? ''), secrets), MAX_EXEC_FIELD_BYTES).text,
+    code,
+    exitCode,
+  }
+}
+
+/**
+ * Write one structured `error` object to stdout: used by `main` for a usage error raised
+ * before `runExec` (bad flag, missing prompt/image, unreadable file) when `--json` or
+ * `--output-format json|ndjson` asked for structured output.
+ */
+export function writeExecJsonError(
+  message: string,
+  exitCode: number,
+  code: string = 'error',
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  process.stdout.write(`${JSON.stringify(execErrorRecord(message, exitCode, code, env))}\n`)
+}
+
+/**
+ * Cut `text` to at most `maxBytes` UTF-8 bytes on a code-point boundary, ending with `…`
+ * when it had to give way. Never splits a multi-byte character, so the capped string stays
+ * valid JSON/UTF-8.
+ */
+export function truncateExecString(text: string, maxBytes: number = MAX_EXEC_FIELD_BYTES): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false }
+  if (maxBytes < 4) return { text: '', truncated: true }
+  const budget = maxBytes - Buffer.byteLength('…', 'utf8')
+  let bytes = 0
+  let cut = ''
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (bytes + size > budget) break
+    cut += ch
+    bytes += size
+  }
+  return { text: `${cut}…`, truncated: true }
+}
+
+interface SanitizedValue {
+  value: unknown
+  truncated: boolean
+}
+
+/** Redact every string inside `value`, cap it at 8 KiB, and cut recursion at depth 64. */
+function sanitizeExecValue(value: unknown, secrets: readonly string[], depth: number): SanitizedValue {
+  if (typeof value === 'string') {
+    const bounded = truncateExecString(redactSecrets(value, secrets), MAX_EXEC_FIELD_BYTES)
+    return { value: bounded.text, truncated: bounded.truncated }
+  }
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return { value, truncated: false }
+  if (typeof value === 'bigint') return { value: value.toString(), truncated: false }
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    return { value: undefined, truncated: false }
+  }
+  if (depth >= MAX_EXEC_DEPTH) return { value: '[truncated: depth]', truncated: true }
+  if (Array.isArray(value)) {
+    let truncated = false
+    const out: unknown[] = []
+    for (const item of value) {
+      const clean = sanitizeExecValue(item, secrets, depth + 1)
+      if (clean.truncated) truncated = true
+      if (clean.value !== undefined) out.push(clean.value)
+    }
+    return { value: out, truncated }
+  }
+  let truncated = false
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    const clean = sanitizeExecValue(item, secrets, depth + 1)
+    if (clean.truncated) truncated = true
+    if (clean.value !== undefined) out[key] = clean.value
+  }
+  return { value: out, truncated }
+}
+
+/** Hard shrink used only when a record still exceeds the 32 KiB line cap after field caps. */
+function shrinkForLine(value: unknown, depth: number): unknown {
+  if (typeof value === 'string') return truncateExecString(value, 512).text
+  if (value === null || typeof value !== 'object') return value
+  if (depth >= 8) return '[truncated: depth]'
+  if (Array.isArray(value)) return value.slice(0, 8).map(item => shrinkForLine(item, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = shrinkForLine(item, depth + 1)
+  return out
+}
+
+/**
+ * Encode one non-`final` NDJSON record: `type` then `version: 1`, every string redacted and
+ * capped at 8 KiB, depth capped at 64, and the whole line capped at 32 KiB. A record that
+ * had to be bounded anywhere carries `truncated: true`.
+ */
+export function encodeExecEventLine(record: { type?: unknown; [key: string]: unknown }, secrets: readonly string[]): string {
+  const { type, ...rest } = record
+  const eventType = typeof type === 'string' && type.length > 0 ? type : 'event'
+  const sanitized = sanitizeExecValue(rest, secrets, 1)
+  const fields = (sanitized.value ?? {}) as Record<string, unknown>
+  const ordered: Record<string, unknown> = { type: eventType, version: EXEC_EVENT_VERSION, ...fields }
+  if (sanitized.truncated) ordered.truncated = true
+  let line = JSON.stringify(ordered)
+  if (Buffer.byteLength(line, 'utf8') <= MAX_EXEC_LINE_BYTES) return line
+  // Over the whole-line cap even with every field bounded: shrink hard, mark truncated.
+  const reduced: Record<string, unknown> = { type: eventType, version: EXEC_EVENT_VERSION }
+  for (const [key, item] of Object.entries(fields)) reduced[key] = shrinkForLine(item, 0)
+  reduced.truncated = true
+  line = JSON.stringify(reduced)
+  if (Buffer.byteLength(line, 'utf8') <= MAX_EXEC_LINE_BYTES) return line
+  return JSON.stringify({ type: eventType, version: EXEC_EVENT_VERSION, truncated: true })
+}
+
+/**
+ * Encode the terminal `final` record: its `text` is the complete lossless answer (never
+ * redacted, never capped); every other field is redacted and capped like any event.
+ */
+export function encodeExecFinalLine(record: { type: 'final'; [key: string]: unknown }, secrets: readonly string[]): string {
+  const { type: _type, text, ...rest } = record
+  const sanitized = sanitizeExecValue(rest, secrets, 1)
+  const fields = (sanitized.value ?? {}) as Record<string, unknown>
+  const ordered: Record<string, unknown> = { type: 'final', version: EXEC_EVENT_VERSION, ...fields }
+  if (sanitized.truncated) ordered.truncated = true
+  if (typeof text === 'string') ordered.text = text
+  return JSON.stringify(ordered)
+}
+
+function numberField(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/** Normalize a per-step `usage` object to the known token counters (absent when none). */
+function stepUsage(raw: unknown): Record<string, number> | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const usage = raw as Record<string, unknown>
+  const out: Record<string, number> = {}
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'totalTokens'] as const) {
+    const value = usage[key]
+    if (typeof value === 'number' && Number.isFinite(value)) out[key] = value
+  }
+  return Object.keys(out).length === 0 ? undefined : out
+}
+
+function accumulateUsage(totals: Record<string, number>, step: Record<string, number>): void {
+  for (const [key, value] of Object.entries(step)) totals[key] = (totals[key] ?? 0) + value
 }
 
 // ---- runExec ------------------------------------------------------------------------------------ //
@@ -315,10 +682,20 @@ export interface ExecOptions {
   verbose?: boolean
   /** `--show-thinking`: stream reasoning deltas to stderr. */
   showThinking?: boolean
-  /** `--print-session-id`: write `session_id: <id>` to stderr. */
+  /** `--print-session-id`: write `session_id: <id>` to stderr (text mode). */
   printSessionId?: boolean
   /** `--timeout` in milliseconds; the turn is cancelled with exit 124 when it elapses. */
   timeoutMs?: number
+  /** `--output-format`: `text` (default), `json` (one summary object) or `ndjson` (events). */
+  outputFormat?: ExecOutputFormat
+  /** `--include-deltas`: NDJSON also streams `reasoning_delta` / `text_delta` events. */
+  includeDeltas?: boolean
+  /**
+   * `--output-json` / `--output-schema` / `--output-lark`: a native answer format applied
+   * through the capability-gated `flare/set-answer-format` bridge verb before prompt 1. A
+   * bridge that does not advertise the verb fails closed (exit 2).
+   */
+  answerFormat?: ExecAnswerFormat
   /** Test seam: replaces `connect()` with a scripted fake connection. */
   connect?: typeof connect
   /** Test seam: replaces the stdout writer. */
@@ -332,6 +709,34 @@ interface ExecTurnState {
   sawAssistantMessage: boolean
   lastReason: string | undefined
   completed: { finishReason?: string; finalResponse?: string } | undefined
+}
+
+/** The outcome of one run, before the stdout epilogue turns it into text / JSON / NDJSON. */
+export type ExecStatus = 'ok' | 'denied' | 'truncated' | 'timeout' | 'aborted' | 'error'
+
+interface ExecOutcome {
+  exitCode: number
+  status: ExecStatus
+  /** Whether a turn ran: `json` emits a `result` (not `error`) and `ndjson` a `final`. */
+  hadTurn: boolean
+  sessionId: string | undefined
+  profile: string
+  provider: string | null
+  model: string | null
+  effort: string | null
+  cwd: string
+  resumed: boolean
+  finishReason: string | undefined
+  /** The final assistant answer, verbatim (lossless; never redacted or capped). */
+  text: string
+  usage: Record<string, number>
+  toolCalls: number
+  deniedApprovals: number
+  durationMs: number
+  /** Why a non-zero exit happened (redacted by the record encoders). */
+  error: string | undefined
+  /** Short machine-readable error kind for the `error` record's `code`. */
+  errorCode: string
 }
 
 function reasonKind(reason: unknown): string | undefined {
@@ -357,18 +762,148 @@ function toolResultText(data: Record<string, any>): string {
   return parts.join(' ')
 }
 
+/** Per-run state shared by the inner runner and the stdout epilogue. */
+interface RunExecScope {
+  format: ExecOutputFormat
+  includeDeltas: boolean
+  writeOut: (text: string) => void
+  say: (line: string) => void
+  emitEvent: (record: ExecProfileEvent | { type: string; [key: string]: unknown }) => void
+  secrets: () => readonly string[]
+  setSecrets: (values: readonly string[]) => void
+  startedAt: number
+}
+
 /**
  * Run one headless turn and return the process exit code.
  *
  * Exit codes: `0` complete success, `1` runtime / turn / denial / incomplete error, `124`
  * timeout, `129` SIGHUP, `130` SIGINT, `143` SIGTERM. (Usage and input errors are `2` and
  * are raised by `main` before this ever runs.)
+ *
+ * Stdout by `outputFormat`: `text` writes only the final assistant answer (trailing newline
+ * when non-empty); `json` writes one `{ type: 'result', … }` summary object (or one
+ * `{ type: 'error', … }` object when the run failed before a turn); `ndjson` writes the
+ * bounded v1 event stream (`session`, events, `final`, and `error` on any non-zero exit).
  */
 export async function runExec(options: ExecOptions): Promise<number> {
-  let secrets = effectiveSecretValues(options.target.env)
-  const say = (line: string): void => { console.error(redactSecrets(line, secrets)) }
+  const format: ExecOutputFormat = options.outputFormat ?? 'text'
+  const includeDeltas = options.includeDeltas === true
   const writeOut = options.writeOut ?? ((text: string): void => { process.stdout.write(text) })
+  let secrets: readonly string[] = effectiveSecretValues(options.target.env)
+  const say = (line: string): void => { console.error(redactSecrets(line, secrets)) }
+  const scope: RunExecScope = {
+    format,
+    includeDeltas,
+    writeOut,
+    say,
+    emitEvent(record) {
+      if (format !== 'ndjson') return
+      writeOut(`${encodeExecEventLine(record, secrets)}\n`)
+    },
+    secrets: () => secrets,
+    setSecrets(values) { secrets = values },
+    startedAt: Date.now(),
+  }
+
+  const outcome = await runExecInner(options, scope)
+
+  if (format === 'text') {
+    if (outcome.text.length > 0) writeOut(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
+    return outcome.exitCode
+  }
+
+  if (format === 'json') {
+    if (outcome.hadTurn) {
+      // One summary object: `text` is the lossless answer; `error` (when present) is
+      // redacted and bounded like any other structured field.
+      const record: Record<string, unknown> = {
+        type: 'result',
+        version: EXEC_EVENT_VERSION,
+        sessionId: outcome.sessionId ?? null,
+        profile: outcome.profile,
+        provider: outcome.provider,
+        model: outcome.model,
+        effort: outcome.effort,
+        cwd: outcome.cwd,
+        resumed: outcome.resumed,
+        status: outcome.status,
+        finishReason: outcome.finishReason ?? null,
+        text: outcome.text,
+        usage: outcome.usage,
+        toolCalls: outcome.toolCalls,
+        deniedApprovals: outcome.deniedApprovals,
+        durationMs: outcome.durationMs,
+      }
+      if (outcome.error !== undefined) {
+        record.error = truncateExecString(redactSecrets(outcome.error, secrets), MAX_EXEC_FIELD_BYTES).text
+      }
+      writeOut(`${JSON.stringify(record)}\n`)
+    } else {
+      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...options.target.env }))}\n`)
+    }
+    return outcome.exitCode
+  }
+
+  // ndjson: terminal `final` bookend (lossless text), then `error` whenever the exit is not 0.
+  if (outcome.hadTurn) {
+    const finalRecord: Record<string, unknown> = {
+      type: 'final',
+      sessionId: outcome.sessionId ?? null,
+      profile: outcome.profile,
+      provider: outcome.provider,
+      model: outcome.model,
+      effort: outcome.effort,
+      cwd: outcome.cwd,
+      resumed: outcome.resumed,
+      status: outcome.status,
+      finishReason: outcome.finishReason ?? null,
+      text: outcome.text,
+      usage: outcome.usage,
+      toolCalls: outcome.toolCalls,
+      deniedApprovals: outcome.deniedApprovals,
+      durationMs: outcome.durationMs,
+    }
+    if (outcome.error !== undefined) finalRecord.error = outcome.error
+    writeOut(`${encodeExecFinalLine(finalRecord as { type: 'final'; [key: string]: unknown }, secrets)}\n`)
+  }
+  if (outcome.exitCode !== 0) {
+    writeOut(`${encodeExecEventLine({
+      type: 'error',
+      message: outcome.error ?? 'exec failed',
+      code: outcome.errorCode,
+      exitCode: outcome.exitCode,
+    }, secrets)}\n`)
+  }
+  return outcome.exitCode
+}
+
+async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<ExecOutcome> {
+  const { format, includeDeltas, say, emitEvent } = scope
+  const ndjson = format === 'ndjson'
+  const textMode = format === 'text'
   const connectFn = options.connect ?? connect
+  const baseOutcome = (patch: Partial<ExecOutcome>): ExecOutcome => ({
+    exitCode: 1,
+    status: 'error',
+    hadTurn: false,
+    sessionId: undefined,
+    profile: options.target.profile,
+    provider: null,
+    model: null,
+    effort: null,
+    cwd: options.target.cwd,
+    resumed: false,
+    finishReason: undefined,
+    text: '',
+    usage: {},
+    toolCalls: 0,
+    deniedApprovals: 0,
+    durationMs: Math.max(0, Date.now() - scope.startedAt),
+    error: undefined,
+    errorCode: 'error',
+    ...patch,
+  })
 
   let connection: Connection
   try {
@@ -381,13 +916,50 @@ export async function runExec(options: ExecOptions): Promise<number> {
       ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
     })
   } catch (error) {
-    say(`exec failed: ${errorMessage(error)}`)
-    return 1
+    const message = `exec failed: ${errorMessage(error)}`
+    say(message)
+    return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'connect' })
   }
-  secrets = effectiveSecretValues(connection.target.env)
+  scope.setSecrets(effectiveSecretValues(connection.target.env))
   const client = connection.client
+  const route = connection.route ?? { provider: '', model: '' }
   const verbose = options.verbose === true
   const showThinking = options.showThinking === true || verbose
+
+  // ---- native answer format availability ---------------------------------------------------- //
+  // A structured answer needs native server-side constraints, carried by the capability-gated
+  // `flare/set-answer-format` verb. A profile whose bridge does not advertise it (the dst
+  // profile, `--stock`, a vanilla server) cannot honour the request: fail closed with exit 2
+  // BEFORE a session is created or resumed, instead of running unconstrained and handing the
+  // caller free-form prose for a schema it asked to enforce.
+  if (options.answerFormat !== undefined) {
+    const advertised = (connection.capabilities as { dshTui?: { methods?: unknown } } | undefined)?.dshTui?.methods
+    const methods = Array.isArray(advertised) ? advertised.filter((m): m is string => typeof m === 'string') : []
+    if (!methods.includes(FLARE_ANSWER_FORMAT_METHOD)) {
+      const message = 'exec: --output-json / --output-schema / --output-lark require a profile supporting native answer constraints (for example, -p flare)'
+      say(message)
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'answer_format' })
+    }
+  }
+
+  // Profile-owned NDJSON events (Flare worker forks, DST subagents): the core exec runner
+  // knows no profile's notification names, so the active profile — resolved capability-first
+  // exactly as the TUI resolves it — supplies a per-run translator.
+  let translator: ExecEventTranslator | undefined
+  if (ndjson) {
+    const methods = (connection.capabilities as { dshTui?: { methods?: string[] } } | undefined)?.dshTui?.methods ?? []
+    const profile = resolveProfile({
+      bridgeMethods: methods,
+      ...(connection.rows === undefined ? {} : { rows: connection.rows }),
+      profile: options.target.profile,
+    })
+    translator = profile.createExecEvents?.()
+  }
+  const emitTranslated = (events: ExecProfileEvent[] | undefined): void => {
+    if (events === undefined) return
+    for (const event of events) emitEvent(event)
+  }
 
   /** One buffered thinking stream: complete lines are written as they arrive. */
   let reasoningPartial = ''
@@ -424,6 +996,9 @@ export async function runExec(options: ExecOptions): Promise<number> {
   let timedOut = false
   let deniedApprovals = 0
   let deniedWorkerActions = 0
+  let toolCalls = 0
+  const usageTotals: Record<string, number> = {}
+  let sawUsage = false
   const seenDeniedResults = new Set<string>()
   /**
    * The first tool result that reports `unsafe action denied` per tool/result identity: the
@@ -436,6 +1011,7 @@ export async function runExec(options: ExecOptions): Promise<number> {
     seenDeniedResults.add(key)
     deniedWorkerActions += 1
     say(`exec: ${preview(detail, 160)}`)
+    emitEvent({ type: 'warning', source: 'worker_denial', message: detail })
   }
 
   const settledTurn = Promise.withResolvers<void>()
@@ -464,16 +1040,18 @@ export async function runExec(options: ExecOptions): Promise<number> {
     try {
       listing = await client.request('session/list', { cwd: connection.target.cwd, limit: 1 })
     } catch (error) {
-      say(`exec failed: cannot list sessions: ${errorMessage(error)}`)
+      const message = `exec failed: cannot list sessions: ${errorMessage(error)}`
+      say(message)
       await closeQuietly(connection)
-      return 1
+      return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'session_list' })
     }
     const latest = Array.isArray(listing?.sessions) ? listing.sessions[0] as Record<string, any> | undefined : undefined
     const id = latest !== undefined && typeof latest.sessionId === 'string' && latest.sessionId.length > 0 ? latest.sessionId : undefined
     if (id === undefined) {
-      say(`exec: no previous session for ${connection.target.cwd}`)
+      const message = `exec: no previous session for ${connection.target.cwd}`
+      say(message)
       await closeQuietly(connection)
-      return 1
+      return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'no_session' })
     }
     sessionId = id
     resumed = true
@@ -484,7 +1062,17 @@ export async function runExec(options: ExecOptions): Promise<number> {
     sessionId = randomUUID()
   }
 
-  const startSession = async (): Promise<number | undefined> => {
+  const startedFields = (): Partial<ExecOutcome> => ({
+    sessionId,
+    profile: options.target.profile,
+    provider: route.provider ?? null,
+    model: route.model ?? null,
+    effort: route.reasoningEffort ?? null,
+    cwd: connection.target.cwd,
+    resumed,
+  })
+
+  const startSession = async (): Promise<{ code: number; error: string; errorCode: string } | undefined> => {
     if (resumed) {
       try {
         await client.request('session/resume', {
@@ -494,11 +1082,13 @@ export async function runExec(options: ExecOptions): Promise<number> {
         return undefined
       } catch (error) {
         if (options.permission !== undefined && isUnknownMethodError(error)) {
-          say(`exec: --permission on a resumed session needs session/resume permissionMode support: ${errorMessage(error)}`)
-        } else {
-          say(`exec failed: cannot resume session ${String(sessionId)}: ${errorMessage(error)}`)
+          const message = `exec: --permission on a resumed session needs session/resume permissionMode support: ${errorMessage(error)}`
+          say(message)
+          return { code: 1, error: message, errorCode: 'resume' }
         }
-        return 1
+        const message = `exec failed: cannot resume session ${String(sessionId)}: ${errorMessage(error)}`
+        say(message)
+        return { code: 1, error: message, errorCode: 'resume' }
       }
     }
     if (options.permission === undefined) return undefined
@@ -506,33 +1096,63 @@ export async function runExec(options: ExecOptions): Promise<number> {
       await client.request(BRIDGE_METHODS.sessionSetPermission, { sessionId, preset: options.permission })
       return undefined
     } catch (error) {
-      if (isUnknownMethodError(error)) {
-        say(`exec: --permission needs the dsh-tui bridge (this server does not implement session/set-permission): ${errorMessage(error)}`)
-      } else {
-        say(`exec failed: cannot apply --permission ${JSON.stringify(options.permission)}: ${errorMessage(error)}`)
-      }
-      return 1
+      const message = isUnknownMethodError(error)
+        ? `exec: --permission needs the dsh-tui bridge (this server does not implement session/set-permission): ${errorMessage(error)}`
+        : `exec failed: cannot apply --permission ${JSON.stringify(options.permission)}: ${errorMessage(error)}`
+      say(message)
+      return { code: 1, error: message, errorCode: 'permission' }
     }
   }
-  const startCode = await startSession()
-  if (startCode !== undefined) {
+  const startFailure = await startSession()
+  if (startFailure !== undefined) {
     await closeQuietly(connection)
-    return 1
+    return baseOutcome({ exitCode: startFailure.code, status: 'error', ...startedFields(), error: startFailure.error, errorCode: startFailure.errorCode })
   }
 
-  if (options.printSessionId === true) say(`session_id: ${sessionId}`)
+  // Apply the native answer format before prompt 1: the capability was checked right after
+  // connecting, so this verb is advertised and the provider stores the format for the session
+  // (it rides every following turn's `StartTurn` as `answer_constraint` plus a `[OUTPUT
+  // FORMAT]` user-delta instruction, and is dropped when the session closes).
+  if (options.answerFormat !== undefined) {
+    try {
+      await client.request(FLARE_ANSWER_FORMAT_METHOD, { sessionId, format: options.answerFormat })
+    } catch (error) {
+      const message = `exec failed: cannot apply the answer format (${options.answerFormat.kind}): ${errorMessage(error)}`
+      say(message)
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode: 'answer_format' })
+    }
+  }
+
+  if (textMode && options.printSessionId === true) say(`session_id: ${sessionId}`)
+
+  // Opening bookend of the NDJSON stream, once the session is known.
+  emitEvent({
+    type: 'session',
+    sessionId: String(sessionId),
+    profile: options.target.profile,
+    provider: route.provider ?? null,
+    model: route.model ?? null,
+    effort: route.reasoningEffort ?? null,
+    cwd: connection.target.cwd,
+    resumed,
+  })
 
   // ---- notification handling --------------------------------------------------------------- //
   client.onNotification((method, params) => {
     const p = (params ?? {}) as Record<string, any>
     if (p.sessionId !== sessionId) return
+    // Profile-owned progress streams translate first (the core names none of them).
+    emitTranslated(translator?.notification?.(method, p))
     if (method === BRIDGE_STREAM_NOTIFICATION) {
       const chunk = (p.chunk ?? {}) as Record<string, any>
       if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
         sawStreamReasoning = true
         if (showThinking) writeReasoning(chunk.text)
+        if (ndjson && includeDeltas) emitEvent({ type: 'reasoning_delta', text: chunk.text })
       } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
         turnState.streamedText += chunk.text
+        if (ndjson && includeDeltas) emitEvent({ type: 'text_delta', text: chunk.text })
       }
       return
     }
@@ -551,6 +1171,17 @@ export async function runExec(options: ExecOptions): Promise<number> {
       const event = (p.event ?? {}) as Record<string, any>
       const data = (event.data ?? {}) as Record<string, any>
       switch (event.type) {
+        case 'turn/start': {
+          const turn = numberField(data.turn)
+          emitEvent({ type: 'turn_started', ...(turn === undefined ? {} : { turn }) })
+          break
+        }
+        case 'step/start': {
+          const turn = numberField(data.turn)
+          const step = numberField(data.step ?? data.round)
+          emitEvent({ type: 'step_started', ...(turn === undefined ? {} : { turn }), ...(step === undefined ? {} : { step }) })
+          break
+        }
         case 'assistant/message': {
           const blocks = Array.isArray(data.message?.content) ? data.message.content as Array<Record<string, any>> : []
           turnState.sawAssistantMessage = true
@@ -558,11 +1189,21 @@ export async function runExec(options: ExecOptions): Promise<number> {
             .filter(block => block?.type === 'text')
             .map(block => String(block.text ?? ''))
             .join('')
+          const reasoning = blocks
+            .filter(block => block?.type === 'reasoning')
+            .map(block => String(block.thinking ?? block.text ?? ''))
+            .join('')
+          const step = stepUsage(data.usage)
+          if (step !== undefined) {
+            accumulateUsage(usageTotals, step)
+            sawUsage = true
+          }
+          if (ndjson) {
+            if (reasoning.trim().length > 0) emitEvent({ type: 'thinking', text: reasoning })
+            if (turnState.lastText.length > 0) emitEvent({ type: 'text', text: turnState.lastText })
+            emitEvent({ type: 'step_completed', ...(step === undefined ? {} : { usage: step }) })
+          }
           if (showThinking) {
-            const reasoning = blocks
-              .filter(block => block?.type === 'reasoning')
-              .map(block => String(block.thinking ?? block.text ?? ''))
-              .join('')
             // Only when the bridge's stream deltas did not already carry this reasoning.
             if (reasoning.trim().length > 0 && !sawStreamReasoning) {
               writeReasoning(reasoning.endsWith('\n') ? reasoning : `${reasoning}\n`)
@@ -574,12 +1215,28 @@ export async function runExec(options: ExecOptions): Promise<number> {
           }
           break
         }
-        case 'tool/call':
+        case 'tool/call': {
+          toolCalls += 1
+          emitEvent({
+            type: 'tool_call',
+            callId: String(data.callId ?? ''),
+            name: String(data.name ?? 'tool'),
+            arguments: String(data.arguments ?? ''),
+          })
           if (verbose) say(`exec: tool ${String(data.name ?? '?')} ${preview(String(data.arguments ?? ''), 120)}`)
           break
+        }
         case 'tool/result': {
           const text = toolResultText(data)
           const failed = data.error !== undefined || data.message?.isError === true
+          const message = (data.message ?? {}) as Record<string, any>
+          emitEvent({
+            type: 'tool_result',
+            callId: String(message.toolCallId ?? data.callId ?? ''),
+            name: String(data.name ?? message.name ?? 'tool'),
+            isError: failed,
+            output: text,
+          })
           if (verbose) say(`exec: result ${failed ? 'error' : 'ok'} ${String(data.name ?? 'tool')} ${preview(text, 120)}`)
           if (UNSAFE_ACTION_DENIED.test(text)) {
             const key = `result:${String(data.callId ?? data.callID ?? data.id ?? '')}:${preview(text, 60)}`
@@ -587,15 +1244,28 @@ export async function runExec(options: ExecOptions): Promise<number> {
           }
           break
         }
-        case 'turn/end':
+        case 'turn/end': {
           turnState.lastReason = reasonKind(data.reason)
+          const turn = numberField(data.turn)
+          emitEvent({
+            type: 'turn_completed',
+            ...(turn === undefined ? {} : { turn }),
+            ...(turnState.lastReason === undefined ? {} : { reason: turnState.lastReason }),
+          })
           if (verbose) {
             say(`exec: turn ${data.turn === undefined ? '' : String(data.turn)} ended (${turnState.lastReason ?? 'unknown'})`.replace('  ', ' '))
           }
           break
+        }
+        case 'error': {
+          const message = data.message ?? data.error?.message ?? data.reason ?? 'session error'
+          emitEvent({ type: 'warning', source: 'session', message: typeof message === 'string' ? message : JSON.stringify(message) })
+          break
+        }
         default:
           break
       }
+      emitTranslated(translator?.sessionEvent?.(event))
       return
     }
     if (method === 'session.query.completed') {
@@ -629,14 +1299,21 @@ export async function runExec(options: ExecOptions): Promise<number> {
       }
       deniedApprovals += 1
       const name = typeof p.toolName === 'string' && p.toolName.length > 0 ? p.toolName : 'action'
-      const reason = typeof p.reason === 'string' ? preview(p.reason, 140) : ''
+      const rawReason = typeof p.reason === 'string' ? p.reason : undefined
+      const reason = rawReason === undefined ? '' : preview(rawReason, 140)
       say(`exec: approval denied: ${name}${reason.length === 0 ? '' : ` — ${reason}`}`)
+      emitEvent({
+        type: 'approval_denied',
+        toolName: name,
+        ...(rawReason === undefined || rawReason.length === 0 ? {} : { reason: rawReason }),
+      })
       return { outcome: 'rejected' }
     }
     if (method === 'user-question/ask') {
       const questions = Array.isArray(p.questions) ? p.questions as Array<Record<string, any>> : []
       const question = typeof questions[0]?.question === 'string' ? questions[0].question : ''
       say(`exec: user question cancelled: ${preview(question, 140) || 'no question text'}`)
+      emitEvent({ type: 'warning', source: 'user_question', message: question.length > 0 ? question : 'user question cancelled' })
       return { cancelled: true }
     }
     throw new Error(`unhandled server request ${method}`)
@@ -664,8 +1341,18 @@ export async function runExec(options: ExecOptions): Promise<number> {
     }, options.timeoutMs)
   }
 
+  const outcomeFields = (): Partial<ExecOutcome> => ({
+    ...startedFields(),
+    toolCalls,
+    deniedApprovals: deniedApprovals + deniedWorkerActions,
+    usage: sawUsage ? { ...usageTotals } : {},
+    durationMs: Math.max(0, Date.now() - scope.startedAt),
+  })
+
   try {
+    let querySent = false
     try {
+      querySent = true
       await client.request('session/query', {
         sessionId,
         contentBlocks: [{ type: 'text', text: options.prompt }, ...(options.images ?? [])],
@@ -676,20 +1363,28 @@ export async function runExec(options: ExecOptions): Promise<number> {
       if (interruptedSignal !== undefined) {
         const signal = interruptedSignal
         await finishCancel(cancelRequest, connection)
-        return signalExitCode(signal)
+        return baseOutcome({
+          exitCode: signalExitCode(signal), status: 'aborted', hadTurn: querySent,
+          ...outcomeFields(), error: `exec: turn cancelled (${signal})`, errorCode: 'aborted',
+        })
       }
       if (timedOut) {
         await finishCancel(cancelRequest, connection)
-        return 124
+        return baseOutcome({
+          exitCode: 124, status: 'timeout', hadTurn: querySent,
+          ...outcomeFields(), error: 'exec: timed out — the turn was cancelled', errorCode: 'timeout',
+        })
       }
       if (childExited !== undefined) {
-        say(`exec failed: dsh child exited (${childExited}) before the turn completed`)
-        return 1
+        const message = `exec failed: dsh child exited (${childExited}) before the turn completed`
+        say(message)
+        return baseOutcome({ exitCode: 1, status: 'error', hadTurn: querySent, ...outcomeFields(), error: message, errorCode: 'child_exit' })
       }
-      say(`exec failed: ${errorMessage(error)}`)
+      const message = `exec failed: ${errorMessage(error)}`
+      say(message)
       const detail = connection.diagnostics().slice(0, 8).join('\n')
       if (verbose && detail.length > 0) say(`diagnostics:\n${detail}`)
-      return 1
+      return baseOutcome({ exitCode: 1, status: 'error', hadTurn: querySent, ...outcomeFields(), error: message, errorCode: 'query' })
     }
     // Prefer `session/wait`: it settles the root agent AND its managed subagents and rejects
     // an unrecovered agent failure. A server without it (older or third-party) falls back to
@@ -710,48 +1405,71 @@ export async function runExec(options: ExecOptions): Promise<number> {
     flushReasoning()
 
     if (interruptedSignal !== undefined) {
-      say(`exec: turn cancelled (${interruptedSignal})`)
       const signal = interruptedSignal
+      say(`exec: turn cancelled (${signal})`)
       await finishCancel(cancelRequest, connection)
-      return signalExitCode(signal)
+      return baseOutcome({
+        exitCode: signalExitCode(signal), status: 'aborted', hadTurn: true,
+        ...outcomeFields(), error: `exec: turn cancelled (${signal})`, errorCode: 'aborted',
+      })
     }
     if (timedOut) {
       say('exec: timed out — the turn was cancelled')
       await finishCancel(cancelRequest, connection)
-      return 124
+      return baseOutcome({
+        exitCode: 124, status: 'timeout', hadTurn: true,
+        ...outcomeFields(), error: 'exec: timed out — the turn was cancelled', errorCode: 'timeout',
+      })
     }
     if (childExited !== undefined) {
-      say(`exec failed: dsh child exited (${childExited}) before the turn completed`)
-      return 1
+      const message = `exec failed: dsh child exited (${childExited}) before the turn completed`
+      say(message)
+      return baseOutcome({ exitCode: 1, status: 'error', hadTurn: true, ...outcomeFields(), error: message, errorCode: 'child_exit' })
     }
     if (waitFailure !== undefined) {
-      say(`exec failed: ${waitFailure.message}`)
-      return 1
+      const message = `exec failed: ${waitFailure.message}`
+      say(message)
+      return baseOutcome({ exitCode: 1, status: 'error', hadTurn: true, ...outcomeFields(), error: message, errorCode: 'agent_error' })
     }
 
     const finalText = turnState.completed?.finalResponse !== undefined
       ? turnState.completed.finalResponse
       : (turnState.sawAssistantMessage ? turnState.lastText : turnState.streamedText)
     const finishReason = turnState.completed?.finishReason ?? turnState.lastReason
-    if (finalText.length > 0) writeOut(finalText.endsWith('\n') ? finalText : `${finalText}\n`)
+    const finished = (): Partial<ExecOutcome> => ({
+      ...outcomeFields(),
+      hadTurn: true,
+      text: finalText,
+      finishReason,
+    })
 
     const denied = deniedApprovals + deniedWorkerActions
     if (denied > 0 && options.allowDenied !== true) {
       if (verbose) say(`exec: ${denied} action(s) were denied during the turn`)
-      say('unsafe action denied (pass --yes or --allow-unsafe to allow automatically)')
-      return 1
+      const message = 'unsafe action denied (pass --yes or --allow-unsafe to allow automatically)'
+      say(message)
+      return baseOutcome({ exitCode: 1, status: 'denied', ...finished(), error: message, errorCode: 'denied' })
     }
     const allowTruncated = options.allowTruncated === true
-    if (rawFinishIsComplete(finishReason)) return 0
-    if (allowTruncated && rawFinishIsTruncated(finishReason)) return 0
-    if (rawFinishIsTruncated(finishReason)) {
-      say(`exec: the answer was truncated (finish=${String(finishReason)}) — pass --allow-truncated to treat it as success`)
-    } else if (finishReason === undefined || finishReason.length === 0) {
-      say('exec: the turn ended without a finish reason — the answer may be incomplete')
-    } else {
-      say(`exec: the turn ended incomplete (finish=${finishReason})`)
+    if (rawFinishIsComplete(finishReason)) {
+      return baseOutcome({ exitCode: 0, status: 'ok', ...finished(), errorCode: 'ok' })
     }
-    return 1
+    if (allowTruncated && rawFinishIsTruncated(finishReason)) {
+      return baseOutcome({ exitCode: 0, status: 'truncated', ...finished(), errorCode: 'truncated' })
+    }
+    let message: string
+    if (rawFinishIsTruncated(finishReason)) {
+      message = `exec: the answer was truncated (finish=${String(finishReason)}) — pass --allow-truncated to treat it as success`
+      say(message)
+      return baseOutcome({ exitCode: 1, status: 'truncated', ...finished(), error: message, errorCode: 'truncated' })
+    }
+    if (finishReason === undefined || finishReason.length === 0) {
+      message = 'exec: the turn ended without a finish reason — the answer may be incomplete'
+    } else {
+      message = `exec: the turn ended incomplete (finish=${finishReason})`
+    }
+    say(message)
+    return baseOutcome({ exitCode: 1, status: 'error', ...finished(), error: message, errorCode: 'incomplete' })
   } finally {
     process.off('SIGINT', onSigint)
     process.off('SIGTERM', onSigterm)

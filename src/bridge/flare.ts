@@ -32,6 +32,7 @@ export const FLARE_METHODS = [
   'flare/btw',
   'flare/btw-cancel',
   'flare/discover-servers',
+  'flare/set-answer-format',
   'flare/set-endpoint',
 ] as const
 
@@ -50,6 +51,7 @@ export async function flareRequest(host: FlareBridgeHost, method: string, params
     case 'flare/btw': return await runBtw(host, params)
     case 'flare/btw-cancel': return await cancelBtw(host, params)
     case 'flare/discover-servers': return await discoverServers(host, params)
+    case 'flare/set-answer-format': return await setAnswerFormat(host, params)
     case 'flare/set-endpoint': return await setEndpoint(host, params)
     default: throw new Error(`unhandled flare method ${method}`)
   }
@@ -142,6 +144,114 @@ export async function discoverServers(host: FlareBridgeHost, params: any): Promi
     currentUrl: typeof result?.currentUrl === 'string' ? result.currentUrl : '',
     configuredBaseUrl,
     servers: Array.isArray(result?.servers) ? result.servers : [],
+  }
+}
+
+/**
+ * One native structured-answer format (`flare/set-answer-format`), mirroring flare-code's
+ * `AnswerFormat`: `none` clears the session's format, `json_object` and `json_schema` set a
+ * JSON constraint, `lark` sets a grammar constraint.
+ */
+export type FlareAnswerFormat =
+  | { kind: 'none' }
+  | { kind: 'json_object' }
+  | { kind: 'json_schema'; schema: string }
+  | { kind: 'lark'; grammar: string }
+
+/**
+ * Read and validate the `format` payload of a `flare/set-answer-format` request.
+ *
+ * The bridge boundary is the one place a malformed format is refused, so the Flare adapter
+ * only ever stores a well-formed shape: `json_schema` must carry a non-empty schema string
+ * that parses as a JSON object (anything else could never constrain the server's
+ * grammar), `lark` a non-empty grammar string, and neither form nor the empty kinds may
+ * carry extra keys. Every failure is a `TypeError`, answered as an invalid-params error.
+ */
+export function parseFlareAnswerFormat(raw: unknown): FlareAnswerFormat {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('format must be an object')
+  }
+  const record = raw as Record<string, unknown>
+  const kind = record.kind
+  const keys = Object.keys(record)
+  if (kind === 'none' || kind === 'json_object') {
+    for (const key of keys) {
+      if (key !== 'kind') throw new TypeError(`format "${kind}" carries no field other than kind (got ${key})`)
+    }
+    return { kind }
+  }
+  if (kind === 'json_schema') {
+    for (const key of keys) {
+      if (key !== 'kind' && key !== 'schema') throw new TypeError(`format "json_schema" carries only kind and schema (got ${key})`)
+    }
+    const schema = record.schema
+    if (typeof schema !== 'string' || schema.trim().length === 0) {
+      throw new TypeError('format "json_schema" requires a non-empty schema string')
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(schema)
+    } catch {
+      throw new TypeError('format "json_schema" schema must be valid JSON')
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new TypeError('format "json_schema" schema must be a JSON object')
+    }
+    return { kind: 'json_schema', schema }
+  }
+  if (kind === 'lark') {
+    for (const key of keys) {
+      if (key !== 'kind' && key !== 'grammar') throw new TypeError(`format "lark" carries only kind and grammar (got ${key})`)
+    }
+    const grammar = record.grammar
+    if (typeof grammar !== 'string' || grammar.trim().length === 0) {
+      throw new TypeError('format "lark" requires a non-empty grammar string')
+    }
+    return { kind: 'lark', grammar }
+  }
+  throw new TypeError(`unknown answer format kind ${JSON.stringify(kind)}`)
+}
+
+/**
+ * `flare/set-answer-format`: set one session's native answer format before its first prompt.
+ *
+ * Headless runs (`dst exec --output-json/--output-schema/--output-lark`) call this after
+ * connecting, before `session/query`: the Flare provider stores the format per session and
+ * the adapter then attaches the matching `answer_constraint` and `[OUTPUT FORMAT]`
+ * instruction to that session's trunk turns. Needs no provisioned session — the format is
+ * keyed by session id and read when the first turn runs.
+ */
+export async function setAnswerFormat(host: FlareBridgeHost, params: any): Promise<any> {
+  const sessionId = params?.sessionId
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new TypeError('sessionId must be a non-empty string')
+  }
+  const format = parseFlareAnswerFormat(params?.format)
+  const flare = host.flare()
+  if (flare === undefined || typeof flare.setAnswerFormat !== 'function') {
+    throw new Error('flare/set-answer-format needs the flare provider in this profile')
+  }
+  const applied = flare.setAnswerFormat(sessionId, format)
+  const normalized = applied !== null && typeof applied === 'object' && typeof applied.kind === 'string'
+    ? applied
+    : format
+  return { format: normalized }
+}
+
+/**
+ * Drop the Flare-side per-session state a closed session held (its native answer format),
+ * so a long-lived bridge process cannot accumulate it across sessions. Best effort: a
+ * profile without the Flare provider, or a provider without the cleanup hook, is a no-op.
+ */
+export function clearFlareSessionState(host: FlareBridgeHost, sessionId: string): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return
+  try {
+    const flare = host.flare()
+    if (flare !== undefined && typeof flare.clearAnswerFormat === 'function') {
+      flare.clearAnswerFormat(sessionId)
+    }
+  } catch {
+    /* session cleanup must never fail a close */
   }
 }
 

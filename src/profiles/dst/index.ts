@@ -19,6 +19,7 @@ import {
   renderTodoResult, todoListLines,
 } from './render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
+import { createDstExecEvents } from './exec-events.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -110,6 +111,7 @@ export const dstProfile: ProfileExtension = {
     if (host.state.profileState !== undefined) host.set({ profileState: undefined })
   },
   onNotification: (method, params, host) => applyDstNotification(method, params, host),
+  createExecEvents: () => createDstExecEvents(),
   async onEscape(state, controller) {
     if (runningBtw(state) === undefined) return undefined
     const cancelled = await cancelDstBtw(controller.profileHost)
