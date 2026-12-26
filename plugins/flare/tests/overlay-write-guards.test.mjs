@@ -1047,14 +1047,14 @@ async function stageWorkerIndex(repo, workspace) {
   return workerIndex;
 }
 
-test('single apply keeps a git index the editor staged in while the worker ran (U12)', async () => {
+test('a worker staged index over an editor-staged repository fails fast and keeps the live index (U12)', async () => {
   const repo = await makeRepo();
   const git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
   try {
     await initTwoFileRepo(repo);
     const workspace = makeWorkspace(repo);
     await workspace.write('a', 'worker a\n');
-    const workerIndex = await stageWorkerIndex(repo, workspace);
+    await stageWorkerIndex(repo, workspace);
 
     // The editor stages `b` in the live repository while the worker is still running, then
     // keeps editing `b` in the worktree (unstaged). The worker's overlay holds its own
@@ -1065,21 +1065,22 @@ test('single apply keeps a git index the editor staged in while the worker ran (
 
     const applied = await workspace.applyToRepo();
 
-    // The repository's own staging survived: `git show :b` is the editor's staged blob, not
-    // the `old b` blob the applied worker index used to revert it to (Round-5 U12).
-    assert.equal(git(['show', ':b']), 'staged only\n');
+    // Fail-fast: the editor's staging, worktree and history are untouched, and the worker's
+    // overlay is retained for recovery instead of landing half its work.
+    assert.equal(git(['show', ':b']), 'staged only\n', 'the editor staging survives');
     assert.equal(git(['show', ':a']), 'old a\n', 'the worker index was not copied over the live index');
-    assert.ok(applied.modified_paths.includes('a'), 'the worker content edit still landed');
-    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'worker a\n');
+    assert.deepEqual(applied.modified_paths, [], 'nothing landed in the edited checkout');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'old a\n', 'the worktree is untouched');
+    assert.equal(await fs.readFile(path.join(repo, 'b'), 'utf8'), 'later draft\n', 'the editor draft is untouched');
 
-    // The staging conflict is reported, and the worker's own index is preserved beside the
-    // live one so the staging it held is not lost either.
     const staging = applied.conflicts.find(conflict => conflict.rel === '.git/index');
     assert.ok(staging !== undefined, JSON.stringify(applied.conflicts));
     assert.equal(staging.kind, 'structural');
-    assert.match(staging.reason, /staging conflict .*git index changed while this worker ran; kept the repository's index/);
-    assert.deepEqual(staging.candidates, ['.git/index.conflict']);
-    assert.deepEqual(await fs.readFile(path.join(repo, '.git', 'index.conflict')), await fs.readFile(workerIndex));
+    assert.match(staging.reason, /staging conflict — the repository git index changed while this worker ran; kept the live checkout untouched/);
+    assert.deepEqual(staging.candidates, [], 'fail-fast writes no conflict candidate');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
+    assert.equal(await fs.stat(path.join(repo, '.git', 'index.conflict')).then(() => true, () => false), false,
+      'no candidate file is written');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

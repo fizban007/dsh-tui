@@ -671,7 +671,7 @@ test('a linked worktree gitdir is bind-mounted read-only inside the overlay shel
   }
 });
 
-test('a diverged branch keeps the user commit and saves the worker commit to a recovery ref (v0.6.4 H07)', async (t) => {
+test('a diverged branch fails fast and keeps the user commit untouched (v0.7.0 Pass 4A)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-refs-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
   try {
@@ -704,11 +704,14 @@ test('a diverged branch keeps the user commit and saves the worker commit to a r
     const conflict = applied.conflicts.find(entry => entry.rel === `.git/refs/heads/${branch}`);
     assert.ok(conflict !== undefined, `a structural conflict names the diverged ref: ${JSON.stringify(applied.conflicts)}`);
     assert.equal(conflict.kind, 'structural');
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'))
-      ?? /refs\/flare-conflicts\/\S+/.exec(conflict.reason)?.[0];
-    assert.ok(recovery !== undefined, `the recovery ref is reported: ${conflict.reason}`);
-    assert.match(conflict.reason, new RegExp(`${branch}`), 'the conflict names the diverged ref');
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the worker commit is reachable via the recovery ref');
+    assert.match(conflict.reason, /ref conflict — refs\/heads\/\S+ moved after this worker opened/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.deepEqual(applied.modified_paths, [], 'nothing was landed in the diverged checkout');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree is untouched');
+    assert.equal(await fs.readFile(path.join(repo, 'draft.txt'), 'utf8'), 'draft\n', 'the user draft is untouched');
+    assert.ok(workerOid !== undefined);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -791,12 +794,12 @@ async function pathExists(target) {
   }
 }
 
-test('applyToRepo respects a .git/index.lock held by another git process (v0.6.4 H08)', async () => {
+test('a held .git/index.lock fails the apply fast with zero writes (v0.7.0 Pass 4A)', async () => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-lock-')));
   try {
     await initIndexRepo(repo);
     const workspace = makeWorkspace(repo);
-    const workerIndex = await stageOverlayIndex(repo, workspace);
+    await stageOverlayIndex(repo, workspace);
     const indexDest = path.join(repo, '.git', 'index');
     const lockPath = path.join(repo, '.git', 'index.lock');
     const liveBefore = await fs.readFile(indexDest);
@@ -810,12 +813,10 @@ test('applyToRepo respects a .git/index.lock held by another git process (v0.6.4
     assert.ok(conflict !== undefined, `a staging conflict is reported: ${JSON.stringify(applied.conflicts)}`);
     assert.equal(conflict.kind, 'structural');
     assert.match(conflict.reason, /\.git\/index\.lock is held by another git process/);
-    assert.deepEqual(conflict.candidates, ['.git/index.conflict']);
-    assert.deepEqual(
-      await fs.readFile(path.join(repo, '.git', 'index.conflict')),
-      await fs.readFile(workerIndex),
-      "the worker's staged index is preserved as the conflict candidate",
-    );
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no conflict candidate');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
+    assert.deepEqual(applied.modified_paths, [], 'nothing landed while the lock is held');
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.conflict')), false, 'no candidate file is written');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -839,12 +840,12 @@ test('a clean staged index lands through .git/index.lock and leaves no lock behi
   }
 });
 
-test('a concurrent staging is detected under the lock and the live index stays intact (v0.6.4 H08)', async () => {
+test('a concurrent staging fails fast and leaves the live index and worktree untouched (v0.7.0 Pass 4A)', async () => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-race-')));
   try {
     const git = await initIndexRepo(repo);
     const workspace = makeWorkspace(repo);
-    const workerIndex = await stageOverlayIndex(repo, workspace);
+    await stageOverlayIndex(repo, workspace);
 
     // The user stages `b` in the live repository while the worker is still running, then
     // keeps editing `b` unstaged.
@@ -860,42 +861,12 @@ test('a concurrent staging is detected under the lock and the live index stays i
     assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray lock file is left behind');
     const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
     assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.deepEqual(conflict.candidates, ['.git/index.conflict']);
-    assert.deepEqual(
-      await fs.readFile(path.join(repo, '.git', 'index.conflict')),
-      await fs.readFile(workerIndex),
-      "the worker's index is preserved as the candidate",
-    );
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('an exhausted .git/index.conflict.1..100 falls back to a unique random candidate (v0.6.4 L03)', async () => {
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-suffix-')));
-  try {
-    const git = await initIndexRepo(repo);
-    const workspace = makeWorkspace(repo);
-    const workerIndex = await stageOverlayIndex(repo, workspace);
-    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
-    git(repo, ['add', 'b']);
-    await fs.writeFile(path.join(repo, '.git', 'index.conflict'), 'taken\n');
-    for (let attempt = 1; attempt <= 100; attempt += 1) {
-      await fs.writeFile(path.join(repo, '.git', `index.conflict.${attempt}`), 'taken\n');
-    }
-
-    const applied = await workspace.applyToRepo();
-
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
-    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.equal(conflict.candidates.length, 1, 'the worker index is preserved under a unique candidate');
-    assert.match(conflict.candidates[0], /^\.git\/index\.conflict\.[0-9a-f]{12}$/);
-    assert.deepEqual(
-      await fs.readFile(path.join(repo, conflict.candidates[0])),
-      await fs.readFile(workerIndex),
-      'the unique candidate carries the worker index bytes',
-    );
-    assert.equal(await fs.readFile(path.join(repo, '.git', 'index.conflict'), 'utf8'), 'taken\n', 'numbered slots stay untouched');
+    assert.match(conflict.reason, /staging conflict — the repository git index changed while this worker ran; kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no conflict candidate');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
+    assert.deepEqual(applied.modified_paths, [], 'nothing landed in the edited checkout');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'old a\n', 'the worker worktree edit never landed');
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.conflict')), false, 'no candidate file is written');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -938,48 +909,7 @@ test('applyToRepo reports unpreserved when a conflicted index cannot be preserve
   }
 });
 
-test('index conflict cleanup never unlinks a foreign lock acquired during candidate preservation (v0.6.5 N04)', async () => {
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-n04-')));
-  try {
-    const git = await initIndexRepo(repo);
-    const workspace = makeWorkspace(repo);
-    const workerIndex = await stageOverlayIndex(repo, workspace);
-    const lockPath = path.join(repo, '.git', 'index.lock');
-    // The user stages `b` while the worker runs: the apply takes the conflict branch.
-    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
-    git(repo, ['add', 'b']);
-    const liveBefore = await fs.readFile(path.join(repo, '.git', 'index'));
-
-    // Between the conflict's own lock release and the candidate write, another Git writer
-    // acquires `.git/index.lock`: the `finally` cleanup must not unlink it.
-    const original = workspace.preserveIndexCandidate.bind(workspace);
-    let foreignLockWritten = false;
-    workspace.preserveIndexCandidate = async (workerBytes) => {
-      await fs.writeFile(lockPath, 'foreign-lock', { flag: 'wx', mode: 0o600 });
-      foreignLockWritten = true;
-      return original(workerBytes);
-    };
-
-    const applied = await workspace.applyToRepo();
-
-    assert.equal(foreignLockWritten, true, 'the foreign lock was planted during candidate preservation');
-    assert.equal(await fs.readFile(lockPath, 'utf8'), 'foreign-lock',
-      'the later writer\'s lock is still there with its exact bytes');
-    assert.deepEqual(await fs.readFile(path.join(repo, '.git', 'index')), liveBefore,
-      'the live index is untouched');
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
-    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.deepEqual(
-      await fs.readFile(path.join(repo, '.git', 'index.conflict')),
-      await fs.readFile(workerIndex),
-      'the worker index is still preserved as the candidate',
-    );
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('a detached worker HEAD commit is pinned to a recovery ref on a HEAD conflict (v0.6.5 N17)', async (t) => {
+test('a detached worker HEAD conflict fails fast and leaves the live checkout untouched (v0.7.0 Pass 4A)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-head-n17-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
   try {
@@ -1013,15 +943,12 @@ test('a detached worker HEAD commit is pinned to a recovery ref on a HEAD confli
     const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
     assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
     assert.equal(conflict.kind, 'structural');
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'))
-      ?? /refs\/flare-conflicts\/\S+/.exec(conflict.reason)?.[0];
-    assert.ok(recovery !== undefined, `the recovery ref is reported: ${conflict.reason}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid,
-      'the worker detached commit is reachable through the recovery ref');
-
-    await workspace.dispose();
-    const fsck = execFileSync('git', ['fsck', '--unreachable', '--no-reflogs'], { cwd: repo, encoding: 'utf8' });
-    assert.equal(fsck.includes(workerOid), false, `the worker commit must not be unreachable after disposal: ${fsck}`);
+    assert.match(conflict.reason, /checkout conflict — HEAD moved after this worker opened/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.deepEqual(applied.modified_paths, []);
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree is untouched');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -1100,20 +1027,20 @@ test('a concurrent empty commit on the baseline branch conflicts with a worker H
     const applied = await workspace.applyToRepo();
     assert.equal(git(repo, ['symbolic-ref', '--short', 'HEAD']).trim(), branch, 'HEAD stays on the user branch');
     assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), userTip, 'the user empty commit is kept');
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
+    const conflict = applied.conflicts.find(entry => entry.rel === `.git/refs/heads/${branch}`);
+    assert.ok(conflict !== undefined, `a structural conflict names the moved branch ref: ${JSON.stringify(applied.conflicts)}`);
     assert.equal(conflict.kind, 'structural');
-    assert.match(conflict.reason, new RegExp(`refs/heads/${branch} moved after this worker opened`));
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the detached worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, undefined, 'a successful pin leaves nothing unpreserved');
+    assert.match(conflict.reason, new RegExp(`ref conflict — refs/heads/${branch} moved after this worker opened`));
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree is untouched');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
 
-test('a held .git/HEAD.lock keeps the live HEAD untouched and pins the worker commit (v0.6.5 N05)', async (t) => {
+test('a held .git/HEAD.lock fails the HEAD update and keeps the live HEAD untouched (v0.7.0 Pass 4A)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-head-lock-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
   try {
@@ -1148,10 +1075,11 @@ test('a held .git/HEAD.lock keeps the live HEAD untouched and pins the worker co
     assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), baseOid, 'the live commit stays at the base');
     const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
     assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    assert.match(conflict.reason, /\.git\/HEAD\.lock is held by another git process/);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the detached worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
+    assert.match(conflict.reason, /HEAD could not be updated/);
+    assert.match(conflict.reason, /HEAD\.lock/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.ok(workerOid !== undefined);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -1506,7 +1434,7 @@ test('a diverged branch deletion keeps the moved live ref and conflicts (v0.6.5 
   }
 });
 
-test('a live checkout switch keeps the user checkout untouched and pins the worker commit (v0.6.5 N19)', async (t) => {
+test('a live checkout switch fails fast and keeps the user checkout untouched (v0.7.0 Pass 4A)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-checkout-switch-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
   try {
@@ -1540,13 +1468,11 @@ test('a live checkout switch keeps the user checkout untouched and pins the work
     const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
     assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
     assert.equal(conflict.kind, 'structural');
-    assert.match(conflict.reason, /checkout switch — HEAD moved after this worker opened \(from ref: refs\/heads\/\S+ to ref: refs\/heads\/other\)/);
-    assert.match(conflict.reason, /kept the live checkout untouched and saved the worker's commit as refs\/flare-conflicts\//);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, undefined, 'a pinned commit leaves nothing unpreserved');
-    await workspace.dispose();
+    assert.match(conflict.reason, /checkout conflict — HEAD moved after this worker opened \(from ref: refs\/heads\/\S+ to ref: refs\/heads\/other\)/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.ok(workerOid !== undefined);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
@@ -1577,115 +1503,6 @@ test('a live checkout switch with only staged worker work is unpreserved and nam
     assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
     assert.deepEqual(conflict.candidates, [], 'no commit was made, so nothing is pinned');
     assert.equal(applied.unpreserved, true, 'staged-only work keeps the overlay for recovery');
-    await workspace.dispose();
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('a checkout switch retains the workspace when the worker committed but left an uncommitted file (v0.6.6 G07)', async (t) => {
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g07-edit-')));
-  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
-  try {
-    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
-    git(repo, ['init', '-q']);
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-qm', 'init']);
-    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
-
-    const workspace = makeWorkspace(repo);
-    if (!(await requireOverlayShell(t, workspace))) return;
-    // The worker commits `a` AND creates an untracked `b` the pinned commit does not hold:
-    // pinning the commit alone would lose `b` when the overlay is disposed.
-    const worker = await workspace.shell(
-      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo b-new > b && echo "OID:$(git rev-parse HEAD)"',
-      '.', 30,
-    );
-    assert.equal(worker.isError, false, worker.content);
-    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
-    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
-
-    git(repo, ['checkout', '-q', '-b', 'other']);
-    const applied = await workspace.applyToRepo();
-    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, true, 'uncommitted b keeps the overlay for recovery');
-    assert.match(conflict.reason, /retained the workspace for uncommitted work beyond the pinned commit/);
-    assert.equal(await fs.stat(path.join(workspace.upper, 'b')).then(() => true, () => false), true, 'b survives in the retained overlay');
-    await workspace.dispose();
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('a checkout switch retains the workspace when the worker staged extra work after committing (v0.6.6 G07)', async (t) => {
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g07-staged-')));
-  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
-  try {
-    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
-    git(repo, ['init', '-q']);
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-qm', 'init']);
-    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
-
-    const workspace = makeWorkspace(repo);
-    if (!(await requireOverlayShell(t, workspace))) return;
-    // Committed `a`, then staged `b` without committing it: the upper index holds `b`.
-    const worker = await workspace.shell(
-      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo b-new > b && git add b && echo "OID:$(git rev-parse HEAD)"',
-      '.', 30,
-    );
-    assert.equal(worker.isError, false, worker.content);
-    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
-    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
-
-    git(repo, ['checkout', '-q', '-b', 'other']);
-    const applied = await workspace.applyToRepo();
-    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, true, 'staged b beyond the commit keeps the overlay for recovery');
-    await workspace.dispose();
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('a clean committed worker is pinned and disposed without retention (v0.6.6 G07 control)', async (t) => {
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g07-clean-')));
-  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
-  try {
-    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
-    git(repo, ['init', '-q']);
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-qm', 'init']);
-    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
-
-    const workspace = makeWorkspace(repo);
-    if (!(await requireOverlayShell(t, workspace))) return;
-    const worker = await workspace.shell(
-      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
-      '.', 30,
-    );
-    assert.equal(worker.isError, false, worker.content);
-    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
-    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
-
-    git(repo, ['checkout', '-q', '-b', 'other']);
-    const applied = await workspace.applyToRepo();
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, undefined, 'a fully committed worker needs no overlay retention');
     await workspace.dispose();
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
@@ -1763,7 +1580,7 @@ test('a worker deletion of a branch checked out in another worktree conflicts an
   }
 });
 
-test('a worker branch switch onto a branch another worktree holds conflicts and pins the commit (v0.6.6 G08)', async (t) => {
+test('a worker branch switch onto a branch another worktree holds fails fast (v0.7.0 Pass 4A)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-switch-')));
   const sibling = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g08-switch-sibling-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
@@ -1791,9 +1608,10 @@ test('a worker branch switch onto a branch another worktree holds conflicts and 
     const refConflict = applied.conflicts.find(entry => entry.rel === '.git/refs/heads/other');
     assert.ok(refConflict !== undefined, `the branch update conflicts: ${JSON.stringify(applied.conflicts)}`);
     assert.match(refConflict.reason, /checked out in another worktree/);
-    assert.ok(refConflict.candidates.length > 0, 'the worker commit is pinned to a recovery ref');
-    assert.equal(git(repo, ['rev-parse', refConflict.candidates[0]]).trim(), workerCommit,
-      'the recovery ref names the worker commit');
+    assert.match(refConflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(refConflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the retained overlay keeps the worker commit');
+    assert.match(workerCommit, /^[0-9a-f]{40}$/);
     assert.equal(git(repo, ['rev-parse', 'refs/heads/other']).trim(), baseOther, 'the occupied branch tip is untouched');
     assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'the main checkout never attaches to the occupied branch');
     assert.equal(git(sibling, ['rev-parse', 'HEAD']).trim(), baseOther, 'the sibling worktree still points at its branch tip');
@@ -1831,8 +1649,9 @@ test('a conflicting branch rename keeps the source branch and the live HEAD (v0.
       const applied = await workspace.applyToRepo();
       assert.ok(applied.conflicts.some(entry => entry.rel === '.git/refs/heads/fresh'),
         `the conflicting fresh branch is reported: ${JSON.stringify(applied.conflicts)}`);
-      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/HEAD'),
-        `HEAD stays where it was: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(applied.conflicts.some(entry => entry.rel === '.git/HEAD'), false,
+        'fail-fast never touches HEAD');
+      assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
       assert.equal(git(repo, ['rev-parse', `refs/heads/${mainBranch}`]).trim(), baseOid, 'the source branch is not deleted');
       assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'HEAD stays on the source branch');
       assert.equal(git(repo, ['rev-parse', 'refs/heads/fresh']).trim(), userFresh, 'the live fresh branch is untouched');
@@ -1862,8 +1681,9 @@ test('a conflicting branch rename keeps the source branch and the live HEAD (v0.
       git(repo, ['checkout', '-q', '-']);
 
       const applied = await workspace.applyToRepo();
-      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/refs/heads/old'),
-        `the rename source is kept when its destination conflicted: ${JSON.stringify(applied.conflicts)}`);
+      assert.ok(applied.conflicts.some(entry => entry.rel === '.git/refs/heads/fresh'),
+        `the conflicting rename destination is reported: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
       assert.equal(git(repo, ['rev-parse', 'refs/heads/old']).trim(), oldOid, 'old stays at its commit');
       assert.equal(git(repo, ['rev-parse', 'refs/heads/fresh']).trim(), userFresh, 'the live fresh branch is untouched');
     } finally {
@@ -1900,9 +1720,12 @@ test('HEAD never attaches to a branch that disappeared before apply (v0.6.6 A05)
     git(repo, ['branch', '-D', 'other']);
 
     const applied = await workspace.applyToRepo();
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/refs/heads/other');
     assert.ok(conflict !== undefined, `HEAD attachment to a vanished branch conflicts: ${JSON.stringify(applied.conflicts)}`);
-    assert.match(conflict.reason, /refs\/heads\/other/);
+    assert.match(conflict.reason, /ref conflict — the branch refs\/heads\/other this worker switched HEAD to is missing/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
     assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), `refs/heads/${mainBranch}`, 'HEAD stays on the live branch');
     assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/other']), false, 'the deleted branch is not resurrected');
   } finally {
@@ -1938,67 +1761,11 @@ test('a branch with a non-ASCII name is created and attached through check-ref-f
   }
 });
 
-test('a checkout switch landing after the early guard is caught under the apply lock (v0.6.6 G10 barrier 1)', async (t) => {
-  // The early `checkoutIdentityConflict` guard runs before `.git/index.lock` is taken. A
-  // `git checkout other` that lands between that guard and the lock is caught by the
-  // re-read under the lock: the whole apply settles as a checkout switch with zero writes.
+test('a lockless HEAD switch under the apply lock fails fast with zero writes (v0.7.0 Pass 4A)', async (t) => {
+  // The pre-flight runs under `.git/index.lock`, so a concurrent `git checkout` is blocked;
+  // a lockless `git symbolic-ref HEAD` still slips through. The pre-flight must see the
+  // moved HEAD and settle as a checkout conflict with the live checkout untouched.
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g10-barrier1-')));
-  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
-  try {
-    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
-    git(repo, ['init', '-q']);
-    git(repo, ['add', '-A']);
-    git(repo, ['commit', '-qm', 'init']);
-    const branch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
-    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
-
-    const workspace = makeWorkspace(repo);
-    if (!(await requireOverlayShell(t, workspace))) return;
-    const worker = await workspace.shell(
-      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
-      '.', 30,
-    );
-    assert.equal(worker.isError, false, worker.content);
-    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
-    assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
-
-    const originalGuard = workspace.checkoutIdentityConflict.bind(workspace);
-    let switched = false;
-    workspace.checkoutIdentityConflict = async (changes) => {
-      const result = await originalGuard(changes);
-      if (!switched) {
-        switched = true;
-        git(repo, ['checkout', '-q', '-b', 'other']);
-      }
-      return result;
-    };
-
-    const applied = await workspace.applyToRepo();
-    assert.equal(switched, true, 'the concurrent switch ran after the early guard');
-    assert.equal(git(repo, ['symbolic-ref', '--short', 'HEAD']).trim(), 'other', 'the user branch stays active');
-    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
-    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), baseOid, 'the user branch tip is untouched');
-    assert.equal(git(repo, ['rev-parse', `refs/heads/${branch}`]).trim(), baseOid, 'the worker branch ref is never advanced');
-    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree file is untouched');
-    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(conflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    assert.equal(applied.unpreserved, undefined, 'a pinned commit leaves nothing unpreserved');
-    assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray index lock is left behind');
-    await workspace.dispose();
-  } finally {
-    await fs.rm(repo, { recursive: true, force: true });
-  }
-});
-
-test('a lockless HEAD switch at the ref barrier never publishes the worker index (v0.6.6 G10 barrier 2)', async (t) => {
-  // The apply holds `.git/index.lock` across the walk and the ref step, so a concurrent
-  // `git checkout` is blocked; a lockless `git symbolic-ref HEAD` still slips through. The
-  // ref step must see the moved HEAD and refuse the ref/HEAD delta, and the deferred index
-  // publication must not overwrite the user's index.
-  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-g10-barrier2-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
   try {
     await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
@@ -2012,41 +1779,74 @@ test('a lockless HEAD switch at the ref barrier never publishes the worker index
     const workspace = makeWorkspace(repo);
     if (!(await requireOverlayShell(t, workspace))) return;
     const worker = await workspace.shell(
-      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && git checkout -q -b work && echo "OID:$(git rev-parse HEAD)"',
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
       '.', 30,
     );
     assert.equal(worker.isError, false, worker.content);
     const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
     assert.ok(workerOid !== undefined && workerOid !== baseOid, `worker commit captured: ${worker.content}`);
 
-    const originalApplyRefs = workspace.applyGitRefs.bind(workspace);
-    let switchedAtBarrier = false;
-    workspace.applyGitRefs = async (collected, conflictList) => {
-      if (!switchedAtBarrier) {
-        switchedAtBarrier = true;
+    const originalPreflight = workspace.preflightGitApply.bind(workspace);
+    let switched = false;
+    workspace.preflightGitApply = async (upperGit) => {
+      if (!switched) {
+        switched = true;
         git(repo, ['symbolic-ref', 'HEAD', 'refs/heads/other']);
       }
-      return await originalApplyRefs(collected, conflictList);
+      return await originalPreflight(upperGit);
     };
 
     const applied = await workspace.applyToRepo();
-    assert.equal(switchedAtBarrier, true, 'the user switch ran at the ref barrier');
-    assert.equal(git(repo, ['symbolic-ref', 'HEAD']).trim(), 'refs/heads/other', 'live HEAD stays on the user branch');
-    assert.equal(git(repo, ['diff', '--cached', '--name-only']), '', 'the user branch has zero staged changes');
-    assert.equal(git(repo, ['show', ':a']), 'a=old\n', 'the live index still holds the original blob');
-    assert.equal(git(repo, ['rev-parse', `refs/heads/${branch}`]).trim(), baseOid, 'the baseline branch ref is never advanced');
-    assert.equal(git(repo, ['rev-parse', 'refs/heads/other']).trim(), baseOid, 'the user branch is untouched');
-    const headConflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
-    assert.ok(headConflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
-    const recovery = headConflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'));
-    assert.ok(recovery !== undefined, `the worker commit is pinned: ${JSON.stringify(headConflict)}`);
-    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the recovery ref names the worker commit');
-    const indexConflict = applied.conflicts.find(entry => entry.rel === '.git/index');
-    assert.ok(indexConflict !== undefined, `the unpublished worker index is reported: ${JSON.stringify(applied.conflicts)}`);
-    assert.match(indexConflict.reason, /HEAD moved before this worker's index could be published/);
-    assert.deepEqual(indexConflict.candidates, ['.git/index.conflict'], 'the worker index is preserved beside the live one');
+    assert.equal(switched, true, 'the concurrent switch ran under the apply lock');
+    assert.equal(git(repo, ['symbolic-ref', '--short', 'HEAD']).trim(), 'other', 'the user branch stays active');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the user checkout has zero staged or unstaged changes');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), baseOid, 'the user branch tip is untouched');
+    assert.equal(git(repo, ['rev-parse', `refs/heads/${branch}`]).trim(), baseOid, 'the worker branch ref is never advanced');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n', 'the worktree file is untouched');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, `a structural conflict names .git/HEAD: ${JSON.stringify(applied.conflicts)}`);
+    assert.match(conflict.reason, /checkout conflict — HEAD moved after this worker opened/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
+    assert.deepEqual(applied.modified_paths, []);
     assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray index lock is left behind');
-    await workspace.dispose();
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a malformed worker HEAD fails fast before any live ref changes (v0.7.0 Pass 4A)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-bad-head-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const branch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const baseOid = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    // A malformed non-symbolic HEAD in the upper layer (not `ref: ...` and not a commit OID).
+    await fs.writeFile(path.join(workspace.upper, '.git', 'HEAD'), 'not-a-valid-head\n');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, `a malformed HEAD conflicts: ${JSON.stringify(applied.conflicts)}`);
+    assert.match(conflict.reason, /malformed HEAD/);
+    assert.deepEqual(conflict.candidates, [], 'fail-fast writes no recovery ref');
+    assert.equal(applied.unpreserved, true, 'the fail-fast conflict retains the overlay');
+    assert.equal(git(repo, ['symbolic-ref', '--short', 'HEAD']).trim(), branch, 'the live HEAD stays on its branch');
+    assert.equal(git(repo, ['rev-parse', `refs/heads/${branch}`]).trim(), baseOid, 'the baseline ref is never advanced');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the live worktree and index are untouched');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a=old\n');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
