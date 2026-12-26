@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
-import { basename } from 'node:path'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, resolve as resolvePath } from 'node:path'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
-import { connect } from '../dsh/connection.js'
+import { connect, connectAbortedError } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
 import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
 import type { ExecEventTranslator, ExecProfileEvent } from '../profiles/types.js'
@@ -240,9 +240,16 @@ export async function resolveExecPrompt(input: ExecPromptInput): Promise<string>
 }
 
 /**
+ * Largest `--timeout` Node's timer can hold: signed 32-bit milliseconds (~24.85 days). A
+ * bigger delay overflows the timer field and fires after 1 ms, so `--timeout 600h` used to
+ * exit 124 at once (v0.6.4 L04); values above the ceiling are a usage error instead.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 2_147_483_647
+
+/**
  * Parse a `--timeout` duration into milliseconds: `5000ms`, `30s`, `2m`, `1h`, or a plain
- * number of seconds (GNU `timeout`'s convention). Zero, negative and unparseable values are
- * usage errors raised before `dsh` spawns.
+ * number of seconds (GNU `timeout`'s convention). Zero, negative, unparseable and
+ * timer-overflowing values are usage errors raised before `dsh` spawns.
  */
 export function parseExecTimeout(raw: string): number {
   const trimmed = String(raw ?? '').trim().toLowerCase()
@@ -256,6 +263,11 @@ export function parseExecTimeout(raw: string): number {
   const ms = Math.round(value * factor)
   if (!Number.isFinite(ms) || ms <= 0) {
     throw new ExecUsageError(`--timeout needs a positive duration (got ${JSON.stringify(String(raw ?? ''))})`)
+  }
+  if (ms > MAX_EXEC_TIMEOUT_MS) {
+    throw new ExecUsageError(
+      `--timeout ${JSON.stringify(String(raw ?? ''))} is ${ms} ms, above the ${MAX_EXEC_TIMEOUT_MS} ms (about 24.8 days) Node timer limit`,
+    )
   }
   return ms
 }
@@ -424,6 +436,24 @@ export function isUnknownMethodError(error: unknown): boolean {
     ? String((error as { message: string }).message)
     : errorMessage(error)
   return /unknown .*(method|verb)|method not found|unknown method|not supported method|unsupported method/i.test(message)
+}
+
+/**
+ * Canonical form of a workspace directory for comparison: the resolved realpath when the
+ * directory is accessible, `path.resolve` otherwise (so a not-yet-created directory still
+ * compares by its lexical path instead of failing the comparison).
+ */
+function canonicalDirectory(dir: string): string {
+  try {
+    return realpathSync(dir)
+  } catch {
+    return resolvePath(dir)
+  }
+}
+
+/** Whether two directories name the same place once symlinks are resolved. */
+function sameDirectory(left: string, right: string): boolean {
+  return canonicalDirectory(left) === canonicalDirectory(right)
 }
 
 function signalExitCode(signal: NodeJS.Signals): number {
@@ -691,6 +721,14 @@ export interface ExecOptions {
   resumeId?: string
   /** `-c` / `--continue`: resume the most recent session for the target cwd. */
   continueLatest?: boolean
+  /**
+   * True when `--cwd` / `--repo` was passed explicitly on the command line (not the default
+   * `process.cwd()`). A resumed session keeps the directory it was created in, so an explicit
+   * directory that disagrees with the session's live working directory is moved through
+   * `session/working-directory/set` and re-verified, or the run fails closed — never writing
+   * to one checkout while reporting another.
+   */
+  explicitCwd?: boolean
   /** `--permission <preset>`: applied before prompt 1 on fresh and resumed sessions alike. */
   permission?: string
   /** `--yes`: auto-approve SDK `approval/request`s with `allowed-once`. */
@@ -929,42 +967,25 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     ...patch,
   })
 
-  let connection: Connection
-  try {
-    connection = await connectFn({
-      target: options.target,
-      mode: options.mode,
-      ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
-      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
-      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
-      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-    })
-  } catch (error) {
-    const message = `exec failed: ${errorMessage(error)}`
-    say(message)
-    return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'connect' })
-  }
-  scope.setSecrets(effectiveSecretValues(connection.target.env))
-  const client = connection.client
-  const route = connection.route ?? { provider: '', model: '' }
-  const verbose = options.verbose === true
-  const showThinking = options.showThinking === true || verbose
-
-  // ---- signals & timeout (registered before ANY session setup) ------------------------------ //
-  // `connect()` detaches its temporary startup handlers the moment `initialize` answers, and
-  // Node does not run `process.on('exit')` on an uncaught SIGINT/SIGTERM/SIGHUP. Registering
-  // ours here — before the answer-format probe, `session/list`, `session/resume`,
-  // `session/set-permission`, `flare/set-answer-format` and the prompt — means a signal in any
-  // of those awaits aborts the in-flight setup request and closes the connection (stopping the
-  // dsh child and removing its /tmp/dsh-tui-* overlay) instead of stranding both.
+  // ---- signals, timeout & setup abort (armed BEFORE `connect()`) ---------------------------- //
+  // Node does not run `process.on('exit')` on an uncaught SIGINT/SIGTERM/SIGHUP, and a slow
+  // `dsh --dump-config` + spawn + initialize must still honour `--timeout` (v0.6.4 M04): the
+  // handlers and the absolute deadline are live from here, before the connection starts, so a
+  // signal or expiry during boot aborts `connect()` through `signal` and returns the normal
+  // aborted (129/130/143) or timeout (124) outcome — which `runExec` turns into the structured
+  // `error` record when `--json`/`--output-format ndjson` was asked for.
   let interruptedSignal: NodeJS.Signals | undefined
   let timedOut = false
   let sessionId: string | undefined
   const currentSessionId = (): string => sessionId ?? ''
+  let connection: Connection
+  let connected = false
   let cancelRequest: Promise<unknown> | undefined
   const cancelTurn = (): void => {
-    if (cancelRequest !== undefined) return
-    cancelRequest = client.request(BRIDGE_METHODS.sessionCancel, { sessionId: currentSessionId() }, { signal: AbortSignal.timeout(1500) })
+    // Before `connect()` resolves there is no client to cancel on: aborting `setupAbort` is
+    // what stops the boot, and `connect()`'s own abort listener kills the child and overlay.
+    if (cancelRequest !== undefined || !connected) return
+    cancelRequest = connection.client.request(BRIDGE_METHODS.sessionCancel, { sessionId: currentSessionId() }, { signal: AbortSignal.timeout(1500) })
       .catch(() => {
         try { connection.child?.kill?.('SIGTERM') } catch { /* already gone */ }
       })
@@ -976,8 +997,18 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     turnSettled = true
     settledTurn.resolve()
   }
-  /** Cancels the in-flight session-setup RPCs when a signal or the timeout lands pre-query. */
+  /** Cancels the in-flight `connect()` and the session-setup RPCs when a signal or the timeout lands. */
   const setupAbort = new AbortController()
+  // A rejection raced against `connect()` so an abort never waits on a caller stub that
+  // ignores its signal; `connect()` itself rejects with the same `connectAbortedError()`.
+  let rejectSetup: ((error: Error) => void) | undefined
+  const setupAbortPromise = new Promise<never>((_, reject) => { rejectSetup = reject })
+  // Nothing may await this promise once `connect()` already won the race: keep a late
+  // rejection from surfacing as an unhandled one.
+  void setupAbortPromise.catch(() => {})
+  const onSetupAbort = (): void => { rejectSetup?.(connectAbortedError()) }
+  if (setupAbort.signal.aborted) onSetupAbort()
+  else setupAbort.signal.addEventListener('abort', onSetupAbort, { once: true })
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interruptedSignal !== undefined || timedOut) return
     interruptedSignal = signal
@@ -994,31 +1025,34 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   let timeoutTimer: NodeJS.Timeout | undefined
   if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
     timeoutTimer = setTimeout(() => {
+      if (interruptedSignal !== undefined || timedOut) return
       timedOut = true
       setupAbort.abort()
       cancelTurn()
       finishTurn()
     }, options.timeoutMs)
   }
-  /** Remove this run's signal listeners and timeout timer (every exit path calls this). */
+  /** Remove this run's signal listeners, timeout timer and setup-abort listener (every exit path calls this). */
   const detachSignals = (): void => {
     process.off('SIGINT', onSigint)
     process.off('SIGTERM', onSigterm)
     process.off('SIGHUP', onSighup)
+    setupAbort.signal.removeEventListener('abort', onSetupAbort)
     if (timeoutTimer !== undefined) {
       clearTimeout(timeoutTimer)
       timeoutTimer = undefined
     }
   }
   /**
-   * Outcome for a run interrupted by a signal or the timeout while session setup was still
-   * running: detach the handlers, cancel (bounded) and close the connection, and return the
-   * deterministic exit code (129/130/143 or 124). `undefined` when neither happened.
+   * Outcome for a run interrupted by a signal or the timeout while `connect()` or session
+   * setup was still running: detach the handlers, cancel (bounded) and close the connection,
+   * and return the deterministic exit code (129/130/143 or 124). `undefined` when neither
+   * happened.
    */
   const abortedSetupOutcome = async (): Promise<ExecOutcome | undefined> => {
     if (interruptedSignal === undefined && !timedOut) return undefined
     detachSignals()
-    await finishCancel(cancelRequest, connection)
+    if (connected) await finishCancel(cancelRequest, connection)
     if (interruptedSignal !== undefined) {
       const signal = interruptedSignal
       const message = `exec: turn cancelled (${signal})`
@@ -1037,6 +1071,38 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       error: message, errorCode: 'timeout',
     })
   }
+
+  try {
+    const connecting = connectFn({
+      target: options.target,
+      mode: options.mode,
+      ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
+      ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
+      ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
+      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      signal: setupAbort.signal,
+    })
+    // If the abort wins the race but the connection still resolves later (a caller stub that
+    // ignores its signal), close it instead of leaking a child the run already abandoned.
+    void connecting.then(
+      late => { if (interruptedSignal !== undefined || timedOut) void closeQuietly(late) },
+      () => {},
+    )
+    connection = await Promise.race([connecting, setupAbortPromise])
+  } catch (error) {
+    const aborted = await abortedSetupOutcome()
+    if (aborted !== undefined) return aborted
+    detachSignals()
+    const message = `exec failed: ${errorMessage(error)}`
+    say(message)
+    return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'connect' })
+  }
+  connected = true
+  scope.setSecrets(effectiveSecretValues(connection.target.env))
+  const client = connection.client
+  const route = connection.route ?? { provider: '', model: '' }
+  const verbose = options.verbose === true
+  const showThinking = options.showThinking === true || verbose
 
   // ---- native answer format availability ---------------------------------------------------- //
   // A structured answer needs native server-side constraints, carried by the capability-gated
@@ -1174,15 +1240,79 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     sessionId = randomUUID()
   }
 
+  /**
+   * The directory the run actually writes in. For a fresh session that is the target cwd; for
+   * a resumed session it is the live working directory `session/working-directory/get`
+   * reports (verified against `--cwd`/`--repo` when one was passed), so the `session`, `final`
+   * and `result` records never claim a directory the agent is not working in (v0.6.4 H04).
+   */
+  let effectiveCwd = connection.target.cwd
   const startedFields = (): Partial<ExecOutcome> => ({
     sessionId,
     profile: options.target.profile,
     provider: route.provider ?? null,
     model: route.model ?? null,
     effort: route.reasoningEffort ?? null,
-    cwd: connection.target.cwd,
+    cwd: effectiveCwd,
     resumed,
   })
+
+  /** The resumed session's live working directory, or `undefined` when the server cannot say. */
+  const readSessionCwd = async (): Promise<string | undefined> => {
+    try {
+      const dir = await client.request('session/working-directory/get', { sessionId }, { signal: setupAbort.signal }) as { cwd?: unknown }
+      return typeof dir?.cwd === 'string' && dir.cwd.length > 0 ? dir.cwd : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Reconcile a resumed session's real working directory with the requested one.
+   *
+   * - No explicit `--cwd`/`--repo`: report whatever directory the session actually uses.
+   * - Explicit directory that already matches: report it, nothing to move.
+   * - Explicit directory that disagrees (or cannot be read): move the session with
+   *   `session/working-directory/set` and re-read; when the verb is unsupported, fails, or
+   *   the session still sits elsewhere, fail closed — exit 1 with both directories named and
+   *   no `session/query` sent — instead of writing in one checkout while reporting another.
+   */
+  const verifyResumedCwd = async (): Promise<ExecOutcome | undefined> => {
+    const targetCwd = connection.target.cwd
+    const actual = await readSessionCwd()
+    const afterRead = await abortedSetupOutcome()
+    if (afterRead !== undefined) return afterRead
+    if (options.explicitCwd !== true) {
+      if (actual !== undefined) effectiveCwd = actual
+      return undefined
+    }
+    if (actual !== undefined && sameDirectory(actual, targetCwd)) {
+      effectiveCwd = actual
+      return undefined
+    }
+    let switched: string | undefined
+    try {
+      const result = await client.request('session/working-directory/set', { sessionId, path: targetCwd }, { signal: setupAbort.signal }) as { cwd?: unknown }
+      if (typeof result?.cwd === 'string' && result.cwd.length > 0) switched = result.cwd
+    } catch { /* unsupported or refused: verified (and failed closed) below */ }
+    const afterSet = await abortedSetupOutcome()
+    if (afterSet !== undefined) return afterSet
+    const verified = switched ?? await readSessionCwd()
+    const afterVerify = await abortedSetupOutcome()
+    if (afterVerify !== undefined) return afterVerify
+    if (verified !== undefined && sameDirectory(verified, targetCwd)) {
+      effectiveCwd = verified
+      return undefined
+    }
+    const located = verified ?? actual
+    const message = located === undefined
+      ? `exec: cannot verify the working directory of resumed session ${String(sessionId)} against ${targetCwd}`
+      : `exec: resumed session ${String(sessionId)} is in ${located}, not ${targetCwd} (session/working-directory/set is unsupported or refused)`
+    say(message)
+    detachSignals()
+    await closeQuietly(connection)
+    return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode: 'cwd' })
+  }
 
   const startSession = async (): Promise<ExecOutcome | undefined> => {
     const failWith = async (message: string, errorCode: string): Promise<ExecOutcome> => {
@@ -1211,8 +1341,9 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
         return await failWith(message, 'resume')
       }
       // A resumed session already carries `--permission` through `permissionMode` above; it
-      // never calls `session/set-permission`.
-      return undefined
+      // never calls `session/set-permission`. Its working directory is verified before
+      // anything is dispatched so a conflicting `--cwd`/`--repo` fails closed.
+      return await verifyResumedCwd()
     }
     if (options.permission === undefined) return undefined
     try {
@@ -1265,7 +1396,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     provider: route.provider ?? null,
     model: route.model ?? null,
     effort: route.reasoningEffort ?? null,
-    cwd: connection.target.cwd,
+    cwd: effectiveCwd,
     resumed,
   })
 
@@ -1472,9 +1603,9 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     throw new Error(`unhandled server request ${method}`)
   })
 
-  // (signal handlers and the timeout timer were registered right after `connect()`, before
-  // session setup: a signal in that window still cancels the setup request and closes the
-  // connection instead of orphaning the dsh child and its overlay.)
+  // (signal handlers and the timeout timer were armed before `connect()` — they cover the
+  // boot, session setup and the turn itself; `abortedSetupOutcome` stops the run whenever one
+  // of them lands before the prompt reaches the server.)
 
   const outcomeFields = (): Partial<ExecOutcome> => ({
     ...startedFields(),
@@ -1493,10 +1624,13 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     let querySent = false
     try {
       querySent = true
+      // The query carries the setup signal (v0.6.4 M05): a server that acknowledges
+      // `session/cancel` but never resolves the query must not pin `--timeout` open — the
+      // abort rejects this await and the timeout/aborted outcome below closes the run.
       await client.request('session/query', {
         sessionId,
         contentBlocks: [{ type: 'text', text: options.prompt }, ...(options.images ?? [])],
-      })
+      }, { signal: setupAbort.signal })
     } catch (error) {
       // A cancel or close triggered by a signal / timeout rejects the in-flight query: the
       // signal's exit code (or 124) is the answer, not a generic runtime failure.

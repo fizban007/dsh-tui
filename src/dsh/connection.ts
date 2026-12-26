@@ -184,9 +184,16 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     process.removeListener('SIGTERM', onStartupSigterm)
     process.removeListener('SIGHUP', onStartupSighup)
   }
-  process.once('SIGINT', onStartupSigint)
-  process.once('SIGTERM', onStartupSigterm)
-  process.once('SIGHUP', onStartupSighup)
+  // A caller that supplies a signal owns cancellation (`dst exec`'s `--timeout` and signal
+  // handlers, the CLI boot handler): installing a second `process.exit()` handler here
+  // would steal the signal from it and kill the process before the caller can emit its
+  // structured aborted/timeout record (v0.6.4 M04). The abort listener below kills the
+  // child, removes the overlay and rejects with `connectAbortedError()` instead.
+  if (callerSignal === undefined) {
+    process.once('SIGINT', onStartupSigint)
+    process.once('SIGTERM', onStartupSigterm)
+    process.once('SIGHUP', onStartupSighup)
+  }
 
   // Our overlay goes last so its disabled rows, inserts and CLI-flag config overrides
   // win over the profile and over any user-configured `--patch` files.

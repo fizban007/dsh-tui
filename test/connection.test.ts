@@ -166,4 +166,31 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
       fx.restore()
     }
   })
+
+  it('leaves signal handling to the caller when a signal is supplied (v0.6.4 M04)', async () => {
+    const fx = makeFixture()
+    try {
+      const before = {
+        int: process.listenerCount('SIGINT'),
+        term: process.listenerCount('SIGTERM'),
+        hup: process.listenerCount('SIGHUP'),
+      }
+      const controller = new AbortController()
+      const pending = connect({ target: fx.target, mode: 'stock', signal: controller.signal })
+      pending.catch(() => {})
+      for (let attempt = 0; attempt < 800 && !existsSync(fx.pidFile); attempt += 1) {
+        await new Promise(resolve => { setTimeout(resolve, 5) })
+      }
+      expect(existsSync(fx.pidFile)).toBe(true)
+      // No temporary `process.exit()` handler was installed: the caller (`dst exec`, the CLI
+      // boot handler) owns cancellation and emits its own structured outcome.
+      expect(process.listenerCount('SIGINT')).toBe(before.int)
+      expect(process.listenerCount('SIGTERM')).toBe(before.term)
+      expect(process.listenerCount('SIGHUP')).toBe(before.hup)
+      controller.abort()
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    } finally {
+      fx.restore()
+    }
+  })
 })

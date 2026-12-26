@@ -143,15 +143,26 @@ export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOver
 }
 
 /**
- * Parse a `--max-tokens <n>` value: a positive safe integer, the same rule the SDK server
- * enforces on `initialize` (`maxTokens must be a positive safe integer`). Rejecting it here
- * turns a typo into exit 2 before `dsh` is spawned instead of a protocol error mid-handshake.
+ * Largest `--max-tokens` accepted: `max_output_tokens` is a uint32 on the Helios wire, so
+ * `4294967296` wraps to `0` there and the server silently applies its own default
+ * (v0.6.4 L05).
+ */
+export const MAX_MAX_TOKENS = 0xffffffff
+
+/**
+ * Parse a `--max-tokens <n>` value: a positive safe integer up to {@link MAX_MAX_TOKENS},
+ * the same rule the SDK server enforces on `initialize` (`maxTokens must be a positive safe
+ * integer`). Rejecting it here turns a typo into exit 2 before `dsh` is spawned instead of a
+ * protocol error mid-handshake.
  */
 export function parseMaxTokens(raw: string): number {
   const trimmed = String(raw ?? '').trim()
   const value = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`--max-tokens needs a positive integer (got ${JSON.stringify(String(raw ?? ''))})`)
+  }
+  if (value > MAX_MAX_TOKENS) {
+    throw new Error(`--max-tokens must be at most ${MAX_MAX_TOKENS} (uint32; got ${value})`)
   }
   return value
 }
@@ -688,6 +699,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(images.length === 0 ? {} : { images }),
       ...(resume.resumeId === undefined ? {} : { resumeId: resume.resumeId }),
       ...(values.continue === true ? { continueLatest: true } : {}),
+      // `--cwd` / `--repo` was passed: a resumed session must be verified (or moved) to it.
+      ...(cwd === undefined ? {} : { explicitCwd: true }),
       ...(permission === undefined ? {} : { permission }),
       yes: values.yes === true,
       ...(values['allow-denied'] === true ? { allowDenied: true } : {}),

@@ -79,6 +79,7 @@ describe('dst exec CLI wiring', () => {
     const options = captured.exec[0]!
     expect(options.prompt).toBe('fix the bug')
     expect(options.target.cwd).toBe(realpathSync(work))
+    expect(options.explicitCwd).toBe(true)
     expect(options.resumeId).toBe('abc123')
     expect(options.permission).toBe('read-only')
     expect(options.timeoutMs).toBe(30_000)
@@ -119,6 +120,22 @@ describe('dst exec CLI wiring', () => {
     expect(options.continueLatest).toBe(true)
     expect(options.prompt).toBe('next prompt')
     expect('resumeId' in options).toBe(false)
+    expect(options.explicitCwd).toBe(true)
+  })
+
+  it('marks explicitCwd only when --cwd or --repo was passed (H04)', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const defaulted = await main(['exec', 'hello'])
+    expect(defaulted).toBe(0)
+    // No --cwd/--repo: the target defaulted to process.cwd(), so a resumed session keeps its
+    // own directory and reports it instead of being moved.
+    expect('explicitCwd' in captured.exec.at(-1)!).toBe(false)
+
+    const withCwd = await main(['exec', '--cwd', work, '--resume', 'abc123', 'hello'])
+    expect(withCwd).toBe(0)
+    expect(captured.exec.at(-1)!.explicitCwd).toBe(true)
+    expect(captured.exec.at(-1)!.target.cwd).toBe(realpathSync(work))
   })
 
   it('exits 2 on every invalid exec input before runExec is reached', async () => {

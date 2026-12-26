@@ -28,6 +28,28 @@ const MAX_LOOP_BREAKS_PER_TURN = 2;
  */
 export const MAX_ANSWER_FORMAT_BYTES = 256 * 1024;
 /**
+ * Ceiling on `max_output_tokens`: the Helios wire field is uint32, so a value above
+ * 0xFFFFFFFF wraps to 0 there and the server silently applies its own default
+ * (v0.6.4 L05). `--max-tokens` rejects it at the CLI too; this is the last gate before
+ * the field is serialized on either StartTurn path.
+ */
+export const MAX_OUTPUT_TOKENS = 0xFFFFFFFF;
+
+/**
+ * Validate a caller's `maxTokens` option before it is serialized as `max_output_tokens`.
+ * Only a positive integer inside the uint32 range reaches the wire.
+ */
+export function validateMaxOutputTokens(maxTokens) {
+  if (typeof maxTokens !== 'number' || !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > MAX_OUTPUT_TOKENS) {
+    throw new LlmError(
+      `llm-flare: maxTokens must be a positive integer up to ${MAX_OUTPUT_TOKENS} (got ${JSON.stringify(maxTokens)})`,
+      'INVALID_MAX_TOKENS',
+    );
+  }
+  return maxTokens;
+}
+
+/**
  * How long a cached `GetCapabilities` answer stays fresh: the budget followers and the
  * model metadata read it from here, and a fresh read is one coalesced RPC (v0.6.2 P5).
  */
@@ -1049,7 +1071,7 @@ export class FlareAdapter extends LlmAdapter {
       }
     }
     if (options.reasoningEffort !== undefined) start.reasoning_effort = String(options.reasoningEffort);
-    if (options.maxTokens !== undefined) start.max_output_tokens = options.maxTokens;
+    if (options.maxTokens !== undefined) start.max_output_tokens = validateMaxOutputTokens(options.maxTokens);
     if (typeof options.temperature === 'number') start.sampling = { temperature: options.temperature };
     if (activeFormat !== undefined) {
       // A constrained answer cannot resume a previous final message (`continue_final_message`
@@ -1225,7 +1247,7 @@ export class FlareAdapter extends LlmAdapter {
       };
       if (strict) finalStart.tool_choice = allowedToolChoice([], false);
       if (options.reasoningEffort !== undefined) finalStart.reasoning_effort = String(options.reasoningEffort);
-      if (options.maxTokens !== undefined) finalStart.max_output_tokens = options.maxTokens;
+      if (options.maxTokens !== undefined) finalStart.max_output_tokens = validateMaxOutputTokens(options.maxTokens);
       if (typeof options.temperature === 'number') finalStart.sampling = { temperature: options.temperature };
       const second = await collectTurn(finalStart);
       if (second.blocks.length === 0) throw new LlmError('Flare returned an empty response', 'EMPTY_RESPONSE');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Config, inject, name } from '../index.js';
-import { FlareAdapter } from '../src/adapter.js';
+import { FlareAdapter, MAX_OUTPUT_TOKENS, validateMaxOutputTokens } from '../src/adapter.js';
 import {
   VOLATILE_WRITE,
   applyParallelBudget,
@@ -544,5 +544,28 @@ test('an incremental tool result keeps the tool name full-history mapping gives 
   assert.equal(rebuiltDelta.id, 'call-9');
   assert.equal(rebuiltDelta.name, 'grep');
   rebuild.adapter.close();
+  adapter.close();
+});
+
+test('maxTokens outside the uint32 wire range is rejected before any StartTurn (v0.6.4 L05)', async () => {
+  const { adapter, starts } = strictCatalogAdapter({ strict_tools: true, speculative_grammar_delivery: true, supports_vision: false });
+  assert.equal(MAX_OUTPUT_TOKENS, 4_294_967_295, 'the ceiling is the uint32 max max_output_tokens can carry');
+  assert.equal(validateMaxOutputTokens(MAX_OUTPUT_TOKENS), 4_294_967_295);
+
+  await drain(adapter.generate({ ...MAIN_TURN_INPUT, maxTokens: 4096 }));
+  assert.equal(starts[0].max_output_tokens, 4096);
+  await drain(adapter.generate({ ...MAIN_TURN_INPUT, maxTokens: MAX_OUTPUT_TOKENS }));
+  assert.equal(starts[1].max_output_tokens, 4_294_967_295, 'the ceiling itself is serialized verbatim');
+
+  // 4294967296 wraps to 0 on the Helios uint32 wire, so it never reaches a StartTurn.
+  for (const bad of [4_294_967_296, 6_000_000_000, Number.MAX_SAFE_INTEGER, 0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '4096', null]) {
+    await assert.rejects(
+      drain(adapter.generate({ ...MAIN_TURN_INPUT, maxTokens: bad })),
+      error => error.code === 'INVALID_MAX_TOKENS'
+        && error.message.includes('maxTokens must be a positive integer up to 4294967295'),
+      `maxTokens=${String(bad)}`,
+    );
+  }
+  assert.equal(starts.length, 2, 'no StartTurn carried a rejected max_output_tokens');
   adapter.close();
 });

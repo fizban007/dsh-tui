@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  configOverridesFromFlags, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
+  MAX_MAX_TOKENS, configOverridesFromFlags, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
 } from '../src/cli.js'
 
 describe('--resume argument parsing', () => {
@@ -307,6 +307,16 @@ describe('--add-dir, --max-tokens and --repo flags (Wave 4A)', () => {
     }
   })
 
+  it('caps --max-tokens at the uint32 ceiling (v0.6.4 L05)', () => {
+    // The Helios `max_output_tokens` wire field is uint32: 4294967296 would wrap to 0.
+    expect(MAX_MAX_TOKENS).toBe(4_294_967_295)
+    expect(parseMaxTokens(String(MAX_MAX_TOKENS))).toBe(4_294_967_295)
+    expect(parseMaxTokens('4096')).toBe(4096)
+    for (const over of ['4294967296', '6000000000', '9007199254740991']) {
+      expect(() => parseMaxTokens(over), over).toThrow(/--max-tokens must be at most 4294967295 \(uint32; got \d+\)/)
+    }
+  })
+
   it('keeps --repo and --cwd values attached to their flags', () => {
     const parsed = parseCliArgs(['probe', '--repo', '/work', '--profile', 'flare'])
     expect(parsed.values.repo).toBe('/work')
@@ -326,6 +336,10 @@ describe('--add-dir, --max-tokens and --repo flags (Wave 4A)', () => {
     const dashed = await run(['--max-tokens', '-3', 'probe'])
     expect(dashed.code).toBe(2)
     expect(dashed.err).toContain('--max-tokens')
+    // Above the uint32 wire ceiling: exit 2 before `dsh` spawns (v0.6.4 L05).
+    const over = await run(['--max-tokens', '4294967296', 'probe'])
+    expect(over.code).toBe(2)
+    expect(over.err).toContain('--max-tokens must be at most 4294967295')
   })
 
   it('exits 2 for a missing or non-directory --add-dir before anything spawns', async () => {

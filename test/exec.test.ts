@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ExecUsageError, FLARE_ANSWER_FORMAT_METHOD, MAX_EXEC_ANSWER_FORMAT_BYTES, MAX_EXEC_FIELD_BYTES, MAX_EXEC_IMAGE_BYTES,
-  MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, MAX_EXEC_LINE_BYTES, MAX_EXEC_DEPTH, assertExecAnswerFormatExclusive,
+  MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, MAX_EXEC_LINE_BYTES, MAX_EXEC_DEPTH, MAX_EXEC_TIMEOUT_MS, assertExecAnswerFormatExclusive,
   assertExecOutputSchemaStdinFree, detectImageMimeType, encodeExecEventLine, encodeExecFinalLine, execErrorRecord,
   loadExecAnswerFormat, loadExecImage, loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission,
   parseExecTimeout, promptReadsStdin, resolveExecPrompt, runExec,
@@ -1580,5 +1580,222 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
     const lines = parseLines(result.out)
     expect(lines.filter(line => line.type === 'worker_thinking').map(line => line.active)).toEqual([true, false, true])
     expect(lines.filter(line => line.type === 'worker_reasoning')).toHaveLength(1)
+  })
+})
+
+// ---- resumed working-directory verification (v0.6.4 H04) --------------------------------------- //
+
+describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
+  /** A fake connection whose resumed session starts in `/checkout-a`, with a scripted target cwd. */
+  function resumedFake(overrides: Record<string, (params: any) => unknown> = {}, options: { cwd?: string; sessionId?: string } = {}) {
+    const sessionId = options.sessionId ?? 'sess-a'
+    let fake!: Fake
+    fake = makeFakeConnection({
+      'session/resume': () => ({}),
+      'session/working-directory/get': () => ({ cwd: '/checkout-a' }),
+      'session/query': () => ({ kind: 'prompt' }),
+      'session/wait': () => {
+        const e = events(fake, () => sessionId)
+        e.assistant('done')
+        e.turnEnd('completed')
+        return {}
+      },
+      ...overrides,
+    }, { target: { cwd: options.cwd ?? '/checkout-a' } })
+    return fake
+  }
+
+  it('fails closed without session/query when an explicit --cwd conflicts and set is unsupported', async () => {
+    const handlers = {
+      'session/working-directory/set': () => {
+        throw Object.assign(new Error('unknown method session/working-directory/set'), { code: -32601 })
+      },
+    }
+    const textFake = resumedFake(handlers, { cwd: '/checkout-b' })
+    let closed = false
+    const connection = textFake.connection as unknown as { close: () => Promise<void> }
+    const originalClose = connection.close
+    connection.close = async () => { closed = true; await originalClose() }
+    const result = await captureRun(() => runExec({
+      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => textFake.connection,
+    }))
+    expect(result.code).toBe(1)
+    expect(result.err).toContain('/checkout-a')
+    expect(result.err).toContain('/checkout-b')
+    expect(result.out).toBe('')
+    expect(textFake.calls.some(([method]) => method === 'session/query')).toBe(false)
+    expect(closed).toBe(true)
+    expect(textFake.calls.some(([method]) => method === 'session/working-directory/set')).toBe(true)
+
+    // The same failure in json mode emits a structured error object on stdout.
+    const jsonFake = resumedFake(handlers, { cwd: '/checkout-b' })
+    const json = await captureRun(() => runExec({
+      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => jsonFake.connection,
+    }))
+    expect(json.code).toBe(1)
+    const record = JSON.parse(json.out.trim()) as Record<string, any>
+    expect(record.type).toBe('error')
+    expect(record.exitCode).toBe(1)
+    expect(record.code).toBe('cwd')
+    expect(record.message).toContain('/checkout-a')
+    expect(record.message).toContain('/checkout-b')
+    expect(jsonFake.calls.some(([method]) => method === 'session/query')).toBe(false)
+  })
+
+  it('moves and verifies the resumed session when set succeeds, reporting the new cwd', async () => {
+    let live = '/checkout-a'
+    let setParams: unknown
+    const fake = resumedFake({
+      'session/working-directory/get': () => ({ cwd: live }),
+      'session/working-directory/set': (params: any) => {
+        setParams = params
+        live = params.path
+        return { cwd: params.path }
+      },
+    }, { cwd: '/checkout-b' })
+    const result = await captureRun(() => runExec({
+      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    expect(result.out).toBe('done\n')
+    expect(setParams).toEqual({ sessionId: 'sess-a', path: '/checkout-b' })
+    expect(fake.calls.some(([method]) => method === 'session/query')).toBe(true)
+
+    // The json result reports the verified directory, never the stale one.
+    let live2 = '/checkout-a'
+    const fake2 = resumedFake({
+      'session/working-directory/get': () => ({ cwd: live2 }),
+      'session/working-directory/set': (params: any) => { live2 = params.path; return { cwd: params.path } },
+    }, { cwd: '/checkout-b' })
+    const json = await captureRun(() => runExec({
+      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => fake2.connection,
+    }))
+    expect(json.code).toBe(0)
+    expect((JSON.parse(json.out.trim()) as Record<string, any>).cwd).toBe('/checkout-b')
+  })
+
+  it('reports the verified session directory when no explicit --cwd was passed', async () => {
+    const fake = resumedFake({}, { cwd: '/launched-from-b' })
+    const json = await captureRun(() => runExec({
+      target: target('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'json',
+      resumeId: 'sess-a', connect: async () => fake.connection,
+    }))
+    expect(json.code).toBe(0)
+    const record = JSON.parse(json.out.trim()) as Record<string, any>
+    expect(record.type).toBe('result')
+    expect(record.cwd).toBe('/checkout-a')
+    expect(record.resumed).toBe(true)
+    // Launched from another directory with no explicit --cwd: nothing to switch, just report truth.
+    expect(fake.calls.some(([method]) => method === 'session/working-directory/set')).toBe(false)
+
+    const ndjsonFake = resumedFake({}, { cwd: '/launched-from-b' })
+    const ndjson = await captureRun(() => runExec({
+      target: target('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'ndjson',
+      resumeId: 'sess-a', connect: async () => ndjsonFake.connection,
+    }))
+    expect(ndjson.code).toBe(0)
+    const lines = ndjson.out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+    expect(lines.find(line => line.type === 'session')?.cwd).toBe('/checkout-a')
+    expect(lines.find(line => line.type === 'final')?.cwd).toBe('/checkout-a')
+    expect(ndjsonFake.calls.some(([method]) => method === 'session/working-directory/set')).toBe(false)
+  })
+
+  it('treats a matching explicit --cwd as verified without a set call', async () => {
+    const fake = resumedFake({ 'session/working-directory/get': () => ({ cwd: '/checkout-b' }) }, { cwd: '/checkout-b/' })
+    const result = await captureRun(() => runExec({
+      target: target('/checkout-b/'), mode: 'bridge', prompt: 'write a file',
+      resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    expect(result.out).toBe('done\n')
+    expect(fake.calls.some(([method]) => method === 'session/working-directory/set')).toBe(false)
+  })
+})
+
+// ---- boot deadline, signals and query abort (v0.6.4 M04/M05/L04) ------------------------------- //
+
+describe('dst exec boot deadline, signals and query abort (v0.6.4 M04/M05/L04)', () => {
+  const jsonLines = (out: string): Array<Record<string, any>> =>
+    out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+
+  it('caps --timeout below the signed 32-bit timer ceiling', () => {
+    expect(MAX_EXEC_TIMEOUT_MS).toBe(2_147_483_647)
+    expect(parseExecTimeout('596h')).toBe(2_145_600_000)
+    expect(parseExecTimeout('2147483647ms')).toBe(MAX_EXEC_TIMEOUT_MS)
+    // 600h overflows Node's timer field (fires in 1 ms) and used to exit 124 at once.
+    expect(() => parseExecTimeout('600h')).toThrow(ExecUsageError)
+    expect(() => parseExecTimeout('600h')).toThrow(/Node timer limit/)
+    expect(() => parseExecTimeout('2147483648ms')).toThrow(ExecUsageError)
+  })
+
+  it('arms --timeout before connect() and emits a structured timeout error when boot hangs', async () => {
+    for (const outputFormat of ['json', 'ndjson'] as const) {
+      let connectSignal: AbortSignal | undefined
+      const started = Date.now()
+      const result = await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'hello', timeoutMs: 60, outputFormat,
+        connect: (options) => {
+          connectSignal = options.signal
+          return new Promise<Connection>((_, reject) => {
+            options.signal?.addEventListener('abort', () => { reject(new Error('connect was aborted')) }, { once: true })
+          })
+        },
+      }))
+      expect(Date.now() - started, outputFormat).toBeLessThan(2000)
+      expect(connectSignal?.aborted, outputFormat).toBe(true)
+      expect(result.code, outputFormat).toBe(124)
+      expect(jsonLines(result.out), outputFormat).toEqual([expect.objectContaining({
+        type: 'error', version: 1, code: 'timeout', exitCode: 124,
+        message: expect.stringContaining('exec: timed out'),
+      })])
+    }
+  })
+
+  it('aborts a pending connect() on SIGTERM and emits structured json instead of exiting the process', async () => {
+    const baseline = new Set(process.listeners('SIGTERM'))
+    let connectSignal: AbortSignal | undefined
+    const running = captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
+      connect: (options) => {
+        connectSignal = options.signal
+        return new Promise<Connection>((_, reject) => {
+          options.signal?.addEventListener('abort', () => { reject(new Error('connect was aborted')) }, { once: true })
+        })
+      },
+    }))
+    await vi.waitFor(() => { expect(connectSignal).toBeDefined() })
+    for (const listener of process.listeners('SIGTERM')) {
+      if (!baseline.has(listener)) (listener as () => void)()
+    }
+    const result = await running
+    expect(connectSignal?.aborted).toBe(true)
+    expect(result.code).toBe(143)
+    expect(result.err).toContain('exec: turn cancelled (SIGTERM)')
+    expect(jsonLines(result.out)).toEqual([expect.objectContaining({
+      type: 'error', version: 1, code: 'aborted', exitCode: 143,
+      message: 'exec: turn cancelled (SIGTERM)',
+    })])
+  })
+
+  it('times out a session/query that never resolves after session/cancel acknowledges it', async () => {
+    const fake = fakeFor({
+      'session/query': () => new Promise<never>(() => {}),
+      'session/cancel': () => ({}),
+    })
+    const started = Date.now()
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'slow', outputFormat: 'json', timeoutMs: 30,
+      connect: async () => fake.connection,
+    }))
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(result.code).toBe(124)
+    expect(fake.calls.some(([method]) => method === 'session/cancel')).toBe(true)
+    const record = JSON.parse(result.out.trim()) as Record<string, any>
+    expect(record).toMatchObject({ type: 'result', version: 1, status: 'timeout', text: '' })
+    expect(record.error).toContain('exec: timed out')
   })
 })

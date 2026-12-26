@@ -189,10 +189,23 @@ export function makeFakeConnection(
     client: {
       onNotification(handler: (method: string, params: unknown) => void) { onNotification = handler },
       onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { onRequest = handler },
-      request(method: string, params: unknown) {
+      request(method: string, params: unknown, options?: { signal?: AbortSignal }) {
         calls.push([method, params])
         const handler = handlers[method]
-        return Promise.resolve(handler === undefined ? {} : handler(params))
+        const result = Promise.resolve(handler === undefined ? {} : handler(params))
+        // Mirror `JsonRpcClient.request`: a caller signal rejects the pending request on abort
+        // instead of leaving a never-settling handler pinned (v0.6.4 M05).
+        const signal = options?.signal
+        if (signal === undefined) return result
+        if (signal.aborted) return Promise.reject(new Error('aborted'))
+        return new Promise<unknown>((resolve, reject) => {
+          const onAbort = (): void => { reject(new Error('aborted')) }
+          signal.addEventListener('abort', onAbort, { once: true })
+          result.then(
+            (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+            (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error) },
+          )
+        })
       },
     },
   } as unknown as Connection

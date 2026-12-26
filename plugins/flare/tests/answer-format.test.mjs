@@ -195,6 +195,20 @@ test('lark with strict tools defers the grammar to one tools-disabled finalizati
   adapter.close();
 });
 
+test('maxTokens rides both the primary and the deferred-lark finalization StartTurns (v0.6.4 L05)', async () => {
+  const grammar = 'start: "{" "ok" ":" boolean "}"\n';
+  const { adapter, starts } = formatAdapter([
+    textTurn('unconstrained draft', 'cont-1'),
+    textTurn('{"ok":true}', 'cont-2'),
+  ], STRICT_CAPS);
+  adapter.setAnswerFormat('sess-af', { kind: 'lark', grammar });
+  await collect(adapter.generate({ ...BASE_INPUT, maxTokens: 8192 }));
+  assert.equal(starts.length, 2, 'primary turn plus constrained finalization');
+  assert.equal(starts[0].max_output_tokens, 8192);
+  assert.equal(starts[1].max_output_tokens, 8192);
+  adapter.close();
+});
+
 test('a truncated unconstrained draft is not finalized: its max-tokens finish surfaces (kahawai audit M1)', async () => {
   const grammar = 'start: "{" "ok" ":" boolean "}"\n';
   for (const rawFinish of ['length', 'max_tokens']) {
