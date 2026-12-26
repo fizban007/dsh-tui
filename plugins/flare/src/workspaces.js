@@ -2050,6 +2050,49 @@ function zeroGitOid(oid) {
   return '0'.repeat(oid.length);
 }
 
+/**
+ * The Git blob object id of `bytes` for a repository whose object ids are `oidLength` hex
+ * characters (40 = SHA-1, 64 = SHA-256) — `H("blob <size>\0" + bytes)` (v0.6.6 G07).
+ *
+ * Computed in Node so a binary or large upper-layer file is compared against the worker's
+ * committed tree without ever decoding `git cat-file` output as UTF-8.
+ * @param {Buffer} bytes
+ * @param {number} oidLength
+ * @returns {string}
+ */
+function gitBlobOid(bytes, oidLength) {
+  const algorithm = oidLength === 64 ? 'sha256' : 'sha1';
+  return createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+/**
+ * Every blob entry of a commit's tree recursively: `rel → { mode, oid }` (v0.6.6 G07).
+ *
+ * `git ls-tree -z -r` output is NUL-delimited and its paths are unquoted verbatim, so a
+ * path with spaces or non-ASCII bytes survives intact. Submodule (commit) entries are
+ * skipped — a worktree comparison only asks about files and symlinks. Returns `undefined`
+ * when the command failed (a missing object, a killed child) so callers fail closed.
+ * @param {string} repoRoot
+ * @param {string} commitOid
+ * @returns {Promise<Map<string, { mode: string, oid: string }> | undefined>}
+ */
+async function readGitCommitTree(repoRoot, commitOid) {
+  const result = await runGitCommand(repoRoot, ['ls-tree', '-z', '-r', commitOid]);
+  if (result.code !== 0) return undefined;
+  const entries = new Map();
+  for (const record of result.stdout.split('\0')) {
+    if (record.length === 0) continue;
+    const tab = record.indexOf('\t');
+    if (tab <= 0) continue;
+    const [mode, type, oid] = record.slice(0, tab).split(' ');
+    if (type !== 'blob' || mode === undefined || oid === undefined) continue;
+    const normalized = normalizeGitOid(oid);
+    if (normalized === undefined) continue;
+    entries.set(record.slice(tab + 1), { mode, oid: normalized });
+  }
+  return entries;
+}
+
 /** Git metadata files under `.git` that Git itself maintains and a raw copy must never overwrite. */
 const MUTABLE_GIT_FILES = new Set([
   '.git/HEAD',
@@ -2355,20 +2398,25 @@ function gitChildEnv() {
 
 /**
  * Run one fail-closed Git command in the repository and report its exit status.
+ *
+ * `envOverrides` are merged on top of the scrubbed child environment (after the scrubbing,
+ * so an override such as `GIT_INDEX_FILE` for the upper-layer index wins; v0.6.6 G07).
  * @param {string} repoRoot
  * @param {string[]} args
+ * @param {Record<string, string>} [envOverrides]
  * @returns {Promise<{ code: number | null, stdout: string, stderr: string }>}
  */
-function runGitCommand(repoRoot, args) {
+function runGitCommand(repoRoot, args, envOverrides = undefined) {
   return new Promise((resolve) => {
     let child;
+    const env = envOverrides === undefined ? gitChildEnv() : { ...gitChildEnv(), ...envOverrides };
     try {
       child = spawn('git', [
         '-c', 'core.excludesFile=/dev/null',
         '-c', 'core.fsmonitor=false',
         '-c', 'core.hooksPath=/dev/null',
         ...args,
-      ], { cwd: repoRoot, env: gitChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      ], { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
       resolve({ code: null, stdout: '', stderr: String(error?.message ?? error) });
       return;
@@ -4791,6 +4839,27 @@ export class OverlayWorkspace {
         await fsp.rm(lockPath, { force: true }).catch(() => {});
       }
     };
+    // Defense in depth (v0.6.6 G10): even when the caller did not pre-hold `.git/index.lock`,
+    // the worker's staged index must never land on a checkout that moved off its baseline.
+    if (this.gitHeadBase !== undefined) {
+      let liveHeadRaw;
+      try {
+        liveHeadRaw = fs.readFileSync(path.join(this.repoRoot, '.git', 'HEAD'), 'utf8').trim();
+      } catch {
+        liveHeadRaw = undefined;
+      }
+      if (liveHeadRaw !== this.gitHeadBase) {
+        await releaseLock();
+        const candidate = await this.preserveIndexCandidate(workerBytes);
+        conflicts.push({
+          rel: '.git/index',
+          kind: 'structural',
+          reason: `staging conflict — the checkout HEAD moved before this worker's index could be published; kept the repository's index${candidate === undefined ? '' : ` and preserved this worker's index as ${candidate}`}`,
+          candidates: candidate === undefined ? [] : [candidate],
+        });
+        return workerBytes !== undefined && candidate === undefined;
+      }
+    }
     try {
       if (workerBytes === undefined) {
         // The upper index is not a regular file (a symlink or special entry): fall back to
@@ -4905,7 +4974,10 @@ export class OverlayWorkspace {
    *
    * @param {{ looseRefs?: Map<string, string>, deletedLooseRefs?: Set<string>, hasUpperPacked?: boolean, packedDeleted?: boolean, packedRefs?: Map<string, string>, refs?: Map<string, string>, deletedRefs?: Set<string>, head: string | undefined }} collected
    * @param {Array<{ rel: string, kind: string, reason: string, candidates: string[] }>} conflicts
-   * @returns {Promise<boolean>} true when some ref or `HEAD` change could not be preserved
+   * @returns {Promise<{ unpreserved: boolean, headConflicted: boolean, appliedHead: string | undefined }>}
+   *   `unpreserved` is true when some ref or `HEAD` change could not be preserved; the ready
+   *   `appliedHead` text and `headConflicted` flag let the caller decide whether the worker's
+   *   staged index may still be published (v0.6.6 G10).
    */
   async applyGitRefs(collected, conflicts) {
     let unpreserved = false;
@@ -4929,6 +5001,60 @@ export class OverlayWorkspace {
     const effectiveWorkerRefs = delta.effectiveWorkerRefs;
     const headRaw = collected.head;
     const headChanged = headRaw !== undefined && headRaw !== this.gitHeadBase;
+    /** True when `HEAD` could not be landed cleanly (stale ownership, invalid target or conflict). */
+    let headConflicted = false;
+    /** Read the live `.git/HEAD` text (trimmed), or `undefined` when unreadable. */
+    const readLiveHeadText = () => {
+      try {
+        return fs.readFileSync(path.join(this.repoRoot, '.git', 'HEAD'), 'utf8').trim();
+      } catch {
+        return undefined;
+      }
+    };
+    /**
+     * Pin every distinct worker commit this delta carries under a recovery ref, returning the
+     * refs written and whether any pin failed (v0.6.6 G10).
+     * @returns {Promise<{ recoveryRefs: string[], pinFailed: boolean }>}
+     */
+    const pinWorkerCommits = async () => {
+      const commits = new Set();
+      for (const [refName, rawOid] of delta.updates) {
+        const oid = normalizeGitOid(rawOid);
+        if (oid !== undefined && baseRefs.get(refName) !== oid) commits.add(oid);
+      }
+      const detached = normalizeGitOid(headRaw);
+      if (detached !== undefined && detached !== this.gitHeadOidBase) commits.add(detached);
+      const recoveryRefs = [];
+      let pinFailed = false;
+      for (const oid of [...commits].sort()) {
+        const recovery = await this.saveConflictRecoveryRef('HEAD', oid);
+        if (recovery === undefined) pinFailed = true;
+        else recoveryRefs.push(recovery);
+      }
+      return { recoveryRefs, pinFailed };
+    };
+    // Checkout ownership must still hold before ANY ref or HEAD update (v0.6.6 G10): a
+    // lockless `git symbolic-ref HEAD` (or a switch that landed between the caller's guard
+    // and this point) means the checkout now belongs to another branch. Refuse the whole
+    // ref delta and pin the worker's commits so nothing it committed becomes unreachable.
+    if (this.gitHeadBase !== undefined) {
+      const liveHeadNow = readLiveHeadText();
+      if (liveHeadNow !== this.gitHeadBase) {
+        await this.copyUpperGitObjects();
+        const { recoveryRefs, pinFailed } = await pinWorkerCommits();
+        if (pinFailed) unpreserved = true;
+        const saved = recoveryRefs.length === 0
+          ? ''
+          : ` and saved the worker's commit${recoveryRefs.length === 1 ? '' : 's'} as ${recoveryRefs.join(', ')}`;
+        conflicts.push({
+          rel: '.git/HEAD',
+          kind: 'structural',
+          reason: `ref conflict — HEAD moved after this worker opened (from ${this.gitHeadBase} to ${liveHeadNow ?? 'unreadable'}); kept the live HEAD and left every ref untouched${saved}`,
+          candidates: recoveryRefs,
+        });
+        return { unpreserved, headConflicted: true, appliedHead: liveHeadNow };
+      }
+    }
     // Validate the worker's symbolic HEAD target BEFORE any ref update or deletion lands
     // (v0.6.6 L01): an invalid branch name must never leave a partially applied ref state.
     if (headChanged) {
@@ -4942,7 +5068,7 @@ export class OverlayWorkspace {
             reason: `ref conflict — this worker wrote an invalid symbolic HEAD (${headRaw}); kept the live HEAD and left every ref untouched`,
             candidates: [],
           });
-          return unpreserved;
+          return { unpreserved, headConflicted: true, appliedHead: readLiveHeadText() };
         }
       } else if (normalizeGitOid(headRaw) === undefined) {
         // A malformed non-symbolic HEAD (neither `ref: ...` nor a commit OID) also fails
@@ -4953,7 +5079,7 @@ export class OverlayWorkspace {
           reason: `ref conflict — this worker wrote a malformed HEAD (${headRaw}); kept the live HEAD and left every ref untouched`,
           candidates: [],
         });
-        return unpreserved;
+        return { unpreserved, headConflicted: true, appliedHead: readLiveHeadText() };
       }
     }
     /**
@@ -5024,9 +5150,11 @@ export class OverlayWorkspace {
       });
     }
     if (headChanged) {
+      const conflictsBeforeHead = conflicts.length;
       if (await this.applyHeadChange(headRaw, updatedByWorker, conflicts, effectiveWorkerRefs, failedRefs)) {
         unpreserved = true;
       }
+      if (conflicts.slice(conflictsBeforeHead).some(entry => entry.rel === '.git/HEAD')) headConflicted = true;
     }
     for (const refName of delta.deletions) {
       // The delta is derived from the effective ref state, so a ref the worker re-created
@@ -5097,7 +5225,7 @@ export class OverlayWorkspace {
         candidates: [],
       });
     }
-    return unpreserved;
+    return { unpreserved, headConflicted, appliedHead: readLiveHeadText() ?? this.gitHeadBase };
   }
 
   /**
@@ -5334,7 +5462,7 @@ export class OverlayWorkspace {
    * it created or advanced, the raw `HEAD` text it left, whether it staged into the index,
    * and whether it deleted a ref (a whiteout under `.git/refs/` or on `.git/packed-refs`).
    *
-   * @returns {Promise<{ hasMutations: boolean, refs: Map<string, string>, updates: Map<string, string>, deletions: string[], headRaw: string | undefined, detachedHeadOid: string | undefined, hasIndex: boolean }>}
+   * @returns {Promise<{ hasMutations: boolean, refs: Map<string, string>, effectiveWorkerRefs: Map<string, string>, updates: Map<string, string>, deletions: string[], headRaw: string | undefined, detachedHeadOid: string | undefined, hasIndex: boolean, hasUpperPacked: boolean, packedDeleted: boolean }>}
    */
   async inspectUpperGitMutations() {
     // The layers are collected separately and resolved through the same loose-over-packed
@@ -5429,11 +5557,14 @@ export class OverlayWorkspace {
       hasMutations: delta.updates.size > 0 || delta.deletions.length > 0 || hasUpperPacked
         || packedDeleted || headRaw !== undefined || hasIndex,
       refs: delta.effectiveWorkerRefs,
+      effectiveWorkerRefs: delta.effectiveWorkerRefs,
       updates: delta.updates,
       deletions: delta.deletions,
       headRaw,
       detachedHeadOid,
       hasIndex,
+      hasUpperPacked,
+      packedDeleted,
     };
   }
 
@@ -5482,8 +5613,8 @@ export class OverlayWorkspace {
    * A worker that only edited worktree files (no Git mutation) is unaffected: its edits
    * still land through the merge engine.
    *
-   * @param {Array<{ rel: string }>} changes this workspace's change set
-   * @returns {Promise<{ changes: Array<{ rel: string }>, modified_paths: string[], conflicts: Array<{ rel: string, kind: string, reason: string, candidates: string[] }>, unpreserved?: true } | undefined>}
+   * @param {Array<{ rel: string, kind?: string }>} changes this workspace's change set
+   * @returns {Promise<{ changes: Array<{ rel: string, kind?: string }>, modified_paths: string[], conflicts: Array<{ rel: string, kind: string, reason: string, candidates: string[] }>, unpreserved?: true } | undefined>}
    */
   async checkoutIdentityConflict(changes) {
     if (this.gitRefBaseSnapshot !== true || this.gitHeadBase === undefined) return undefined;
@@ -5512,21 +5643,101 @@ export class OverlayWorkspace {
       if (recovery === undefined) pinFailed = true;
       else recoveryRefs.push(recovery);
     }
-    // Uncommitted work with no commit pinned — staged index changes, worktree edits, or a
-    // deleted ref whose deletion was never applied — has no copy other than the overlay
-    // itself: keep the workspace alive for recovery so nothing the worker did is lost
-    // (v0.6.5 N19).
-    const hasUncommittedWork = workerCommits.size === 0 && (mutations.hasIndex || changes.length > 0);
+    /**
+     * The commit the worker's worktree and index are expected to match: its detached HEAD
+     * OID, or the effective worker tip of the branch its `.git/HEAD` names (v0.6.6 G07).
+     * `undefined` when neither resolves — the comparison below then fails closed.
+     */
+    const workerHeadOid = await (async () => {
+      if (mutations.detachedHeadOid !== undefined) return mutations.detachedHeadOid;
+      const headText = mutations.headRaw ?? this.gitHeadBase;
+      const symbolic = /^ref:\s*(\S+)$/.exec(headText ?? '');
+      if (symbolic === null) return undefined;
+      const target = symbolic[1];
+      return mutations.effectiveWorkerRefs.get(target) ?? this.gitRefsBase.get(target);
+    })();
+    /**
+     * Uncommitted work no recovery ref covers — staged index changes, worktree edits or
+     * deletions outside the pinned commit, or an extra untracked/ignored output — has no
+     * copy other than the overlay itself, so the workspace must be retained even when a
+     * commit was pinned (v0.6.6 G07). With no commits at all, any staged index entry or
+     * change-set/pending path is uncommitted work (v0.6.5 N19).
+     */
+    const pendingUpperPaths = await this.listPendingUpperPaths();
+    let hasUncommittedWork = false;
+    if (workerCommits.size === 0) {
+      hasUncommittedWork = mutations.hasIndex || changes.length > 0 || pendingUpperPaths.length > 0;
+    } else if (workerHeadOid === undefined) {
+      // A pinned commit with no resolvable HEAD tree: nothing proves the worktree matches it.
+      hasUncommittedWork = true;
+    } else {
+      // Staged index entries beyond the pinned commit: diff the UPPER index against the
+      // worker's commit (its objects were just copied into the live object store), never
+      // touching the live `.git/index`.
+      if (mutations.hasIndex) {
+        const upperIndex = path.join(this.upper, '.git', 'index');
+        const staged = await runGitCommand(
+          this.repoRoot,
+          ['diff-index', '--quiet', '--cached', workerHeadOid],
+          { GIT_INDEX_FILE: upperIndex },
+        );
+        if (staged.code !== 0) hasUncommittedWork = true;
+      }
+      if (!hasUncommittedWork) {
+        // Worktree comparison: every pending upper leaf and every deletion must match the
+        // pinned commit's tree (type, exec bit, bytes and symlink target).
+        const tree = await readGitCommitTree(this.repoRoot, workerHeadOid);
+        if (tree === undefined) {
+          hasUncommittedWork = true;
+        } else {
+          const oidLength = workerHeadOid.length;
+          for (const change of changes) {
+            if (change.kind !== 'deleted') continue;
+            // A deletion of a file the pinned commit tracks was never committed.
+            if (tree.has(change.rel)) { hasUncommittedWork = true; break; }
+          }
+          if (!hasUncommittedWork) {
+            for (const rel of pendingUpperPaths) {
+              const full = path.join(this.upper, rel);
+              const stat = await lstatOrUndefined(full);
+              if (stat === undefined || (!stat.isFile() && !stat.isSymbolicLink())) continue;
+              const entry = tree.get(rel);
+              if (entry === undefined) { hasUncommittedWork = true; break; }
+              if (stat.isSymbolicLink()) {
+                if (entry.mode !== '120000') { hasUncommittedWork = true; break; }
+                const target = await fsp.readlink(full).catch(() => undefined);
+                if (target === undefined || gitBlobOid(Buffer.from(target), oidLength) !== entry.oid) {
+                  hasUncommittedWork = true;
+                  break;
+                }
+              } else {
+                if (entry.mode !== '100644' && entry.mode !== '100755') { hasUncommittedWork = true; break; }
+                const bytes = await fsp.readFile(full).catch(() => undefined);
+                if (bytes === undefined || gitBlobOid(bytes, oidLength) !== entry.oid) {
+                  hasUncommittedWork = true;
+                  break;
+                }
+                const executable = (stat.mode & 0o111) !== 0;
+                if ((entry.mode === '100755') !== executable) { hasUncommittedWork = true; break; }
+              }
+            }
+          }
+        }
+      }
+    }
     const saved = recoveryRefs.length === 0
       ? ''
       : ` and saved the worker's commit${recoveryRefs.length === 1 ? '' : 's'} as ${recoveryRefs.join(', ')}`;
+    const retained = hasUncommittedWork
+      ? '; retained the workspace for uncommitted work beyond the pinned commit'
+      : '';
     return {
       changes,
       modified_paths: [],
       conflicts: [{
         rel: '.git/HEAD',
         kind: 'structural',
-        reason: `checkout switch — HEAD moved after this worker opened (from ${this.gitHeadBase} to ${liveHead ?? 'unreadable'}) while this worker made Git changes; kept the live checkout untouched${saved}`,
+        reason: `checkout switch — HEAD moved after this worker opened (from ${this.gitHeadBase} to ${liveHead ?? 'unreadable'}) while this worker made Git changes; kept the live checkout untouched${saved}${retained}`,
         candidates: recoveryRefs,
       }],
       ...(pinFailed || hasUncommittedWork ? { unpreserved: true } : {}),
@@ -5535,10 +5746,68 @@ export class OverlayWorkspace {
 
   async applyToRepo() {
     const changes = await this.changedFiles();
+    /**
+     * The Git mutations the upper layer carries, read before anything is written (v0.6.6
+     * G10): a worker that committed, staged or switched `HEAD` needs the checkout held for
+     * the whole apply.
+     */
+    const upperGit = await this.inspectUpperGitMutations();
     // A live checkout switch while the worker made Git changes is settled before anything
     // is written (v0.6.5 N19): worktree, index, refs and HEAD all stay untouched.
     const checkoutConflict = await this.checkoutIdentityConflict(changes);
     if (checkoutConflict !== undefined) return checkoutConflict;
+    // ---- checkout ownership across a Git-mutating apply (v0.6.6 G10) -------------------- //
+    // A Git-mutating apply holds `.git/index.lock` from before the merge engine runs until
+    // after refs and `HEAD` have landed: the lock natively blocks any concurrent `git
+    // checkout`, `git add` or `git commit`, while `git update-ref` and `git worktree list`
+    // still succeed. The worker's `.git/index` is published only after the ref/HEAD step
+    // verifies the checkout is still the one this apply started on.
+    const needsCheckoutOwnership = upperGit.hasMutations
+      && this.gitRefBaseSnapshot === true && this.gitHeadBase !== undefined;
+    const upperHasRefChanges = upperGit.updates.size > 0 || upperGit.deletions.length > 0
+      || upperGit.headRaw !== undefined || upperGit.hasUpperPacked || upperGit.packedDeleted;
+    const applyIndexLockPath = path.join(this.repoRoot, '.git', 'index.lock');
+    let applyLockHandle;
+    let applyLockOwned = false;
+    if (needsCheckoutOwnership && !this.writeEscapesRepo('.git/index') && !this.writeEscapesRepo('.git/index.lock')) {
+      try {
+        applyLockHandle = await fsp.open(applyIndexLockPath, 'wx', 0o600);
+        applyLockOwned = true;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        // Another Git process holds `.git/index.lock`: the apply cannot own the checkout
+        // (H08 keeps handling the staged index through `applyGitIndex`).
+        applyLockHandle = undefined;
+      }
+    }
+    const ownsApplyLock = applyLockOwned;
+    /** Release the apply's `.git/index.lock` (close + unlink at most once). */
+    const releaseApplyIndexLock = async () => {
+      if (applyLockHandle !== undefined) {
+        const handle = applyLockHandle;
+        applyLockHandle = undefined;
+        await handle.close().catch(() => {});
+      }
+      if (applyLockOwned) {
+        applyLockOwned = false;
+        await fsp.rm(applyIndexLockPath, { force: true }).catch(() => {});
+      }
+    };
+    try {
+    if (ownsApplyLock) {
+      // Re-check the checkout under the lock: a switch that landed between the early guard
+      // and taking the lock is settled exactly like the early guard, with zero writes.
+      let liveHeadUnderLock;
+      try {
+        liveHeadUnderLock = fs.readFileSync(path.join(this.repoRoot, '.git', 'HEAD'), 'utf8').trim();
+      } catch {
+        liveHeadUnderLock = undefined;
+      }
+      if (liveHeadUnderLock !== this.gitHeadBase) {
+        await releaseApplyIndexLock();
+        return await this.checkoutIdentityConflict(changes);
+      }
+    }
     /**
      * Every path this workspace's upper layer still holds (v0.6.4 H13): the raw walk copies
      * these after the merge engine returns, so they are reserved before the engine allocates
@@ -5569,6 +5838,47 @@ export class OverlayWorkspace {
     const conflicts = [...settled.conflicts];
     /** True when a conflicted worker index, ref or commit could not be preserved anywhere. */
     let walkUnpreserved = false;
+    /**
+     * True when `.git/index.lock` is held by another Git process so checkout ownership could
+     * not be taken and the worker's ref/HEAD changes must not be applied (v0.6.6 G10).
+     */
+    let refsSkippedForLock = false;
+    if (needsCheckoutOwnership && !ownsApplyLock && upperHasRefChanges) {
+      // Refs and HEAD are only mutated while holding the checkout's index lock: without it a
+      // concurrent `git checkout` could land between the base checks and the ref updates.
+      // Copy the immutable objects and pin every worker commit, and retain the overlay
+      // (nothing else records the ref names the worker meant to move).
+      refsSkippedForLock = true;
+      walkUnpreserved = true;
+      await this.copyUpperGitObjects();
+      const workerCommits = new Set();
+      for (const [refName, oid] of upperGit.updates) {
+        if (this.gitRefsBase.get(refName) !== oid) workerCommits.add(oid);
+      }
+      const detachedOid = normalizeGitOid(upperGit.headRaw);
+      if (detachedOid !== undefined && detachedOid !== this.gitHeadOidBase) workerCommits.add(detachedOid);
+      const recoveryRefs = [];
+      for (const oid of [...workerCommits].sort()) {
+        const recovery = await this.saveConflictRecoveryRef('HEAD', oid);
+        if (recovery !== undefined) recoveryRefs.push(recovery);
+      }
+      const touched = [
+        ...upperGit.updates.keys(),
+        ...upperGit.deletions,
+        ...(upperGit.headRaw !== undefined && upperGit.headRaw !== this.gitHeadBase ? ['.git/HEAD'] : []),
+      ];
+      const shown = touched.slice(0, 3).join(', ');
+      const more = touched.length > 3 ? `, +${touched.length - 3} more` : '';
+      const saved = recoveryRefs.length === 0
+        ? ''
+        : ` and saved the worker's commit${recoveryRefs.length === 1 ? '' : 's'} as ${recoveryRefs.join(', ')}`;
+      conflicts.push({
+        rel: '.git/HEAD',
+        kind: 'structural',
+        reason: `ref conflict — .git/index.lock is held by another git process, so checkout ownership could not be taken; kept the live refs and HEAD (${shown}${more} not applied)${saved}`,
+        candidates: recoveryRefs,
+      });
+    }
     /**
      * Repository-relative names conflict candidates written by the walk must not take: every
      * pending upper path is about to be copied by the walk, so a candidate landing on one of
@@ -5892,6 +6202,13 @@ export class OverlayWorkspace {
       conflicts.push({ rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
     };
     /**
+     * The upper `.git/index` path when publication was deferred behind the apply's own
+     * `.git/index.lock` (v0.6.6 G10): it lands only after `applyGitRefs` reports that the
+     * checkout is still the one this apply started on.
+     * @type {string | undefined}
+     */
+    let deferredUpperIndexPath;
+    /**
      * Walk the raw upper layer for what the change set leaves out: ignored outputs, build
      * caches, always-ignored trees and `.git/` internals. Entries the engine owns are
      * skipped; a directory the editor replaced with a non-directory is kept (never `rm`'d)
@@ -6119,7 +6436,13 @@ export class OverlayWorkspace {
           // The worker's staged index is validated against the repository's own under
           // `.git/index.lock` (Round-5 U12, v0.6.4 H08): a copy never overwrites a
           // `.git/index` that changed independently, and an unpreserved conflict keeps the
-          // workspace for recovery (v0.6.4 L03).
+          // workspace for recovery (v0.6.4 L03). While this apply already owns that lock,
+          // publication is deferred until the ref/HEAD step has landed on this checkout
+          // (v0.6.6 G10).
+          if (ownsApplyLock) {
+            deferredUpperIndexPath = upperPath;
+            continue;
+          }
           if (await this.applyGitIndex(dest, upperPath, conflicts)) walkUnpreserved = true;
           continue;
         }
@@ -6145,14 +6468,75 @@ export class OverlayWorkspace {
       }
     };
     await walkUpper(this.upper, '');
+    /** Outcome of the ref/HEAD step: whether `HEAD` conflicted and what it now names (G10). */
+    let refsResult = { unpreserved: false, headConflicted: false, appliedHead: this.gitHeadBase };
     // Ref/HEAD changes land AFTER the walk (v0.6.4 H07): every loose object the worker
     // committed is already in the live repository, so `git update-ref` can name it, and a
     // diverged ref keeps the live tip while the worker's commit is saved to a recovery ref.
-    if (collectedGitRefs.looseRefs.size > 0 || collectedGitRefs.deletedLooseRefs.size > 0
+    if (!refsSkippedForLock && (collectedGitRefs.looseRefs.size > 0 || collectedGitRefs.deletedLooseRefs.size > 0
       || collectedGitRefs.hasUpperPacked || collectedGitRefs.packedDeleted
-      || collectedGitRefs.head !== undefined) {
-      const refsUnpreserved = await this.applyGitRefs(collectedGitRefs, conflicts);
-      if (refsUnpreserved) walkUnpreserved = true;
+      || collectedGitRefs.head !== undefined)) {
+      // A test seam may wrap `applyGitRefs` and pass its outcome through unchanged; accept
+      // either the structured outcome or a legacy boolean.
+      const refsOutcome = /** @type {any} */ (await this.applyGitRefs(collectedGitRefs, conflicts));
+      if (refsOutcome === true || refsOutcome?.unpreserved === true) walkUnpreserved = true;
+      refsResult = refsOutcome !== null && typeof refsOutcome === 'object'
+        ? refsOutcome
+        : { unpreserved: refsOutcome === true, headConflicted: false, appliedHead: this.gitHeadBase };
+    }
+    // Deferred `.git/index` publication (v0.6.6 G10): the worker's staged index only lands
+    // through the apply's own `.git/index.lock` once the ref/HEAD step verified the checkout
+    // did not move. A `HEAD` conflict (or a lockless `symbolic-ref` switch observed at the
+    // barrier) leaves the live index untouched and preserves the worker's index beside it.
+    if (ownsApplyLock && deferredUpperIndexPath !== undefined) {
+      const expectedHead = refsResult.appliedHead ?? this.gitHeadBase;
+      let liveHeadAfter;
+      try {
+        liveHeadAfter = fs.readFileSync(path.join(this.repoRoot, '.git', 'HEAD'), 'utf8').trim();
+      } catch {
+        liveHeadAfter = undefined;
+      }
+      const headOk = refsResult.headConflicted !== true && liveHeadAfter === expectedHead;
+      const upperIndexStat = await lstatOrUndefined(deferredUpperIndexPath);
+      const workerIndexBytes = upperIndexStat?.isFile() === true
+        ? await fsp.readFile(deferredUpperIndexPath).catch(() => undefined)
+        : undefined;
+      const liveIndexStat = await lstatOrUndefined(this.gitIndexPath);
+      const liveIndexBytes = liveIndexStat?.isFile() === true
+        ? await fsp.readFile(this.gitIndexPath).catch(() => undefined)
+        : undefined;
+      const indexUnchanged = this.gitIndexBase === undefined
+        ? liveIndexBytes === undefined
+        : liveIndexBytes !== undefined && this.gitIndexBase.equals(liveIndexBytes);
+      if (workerIndexBytes !== undefined && headOk && indexUnchanged) {
+        // Both the checkout and the live index are exactly what this apply started on: land
+        // the worker's index atomically through the lock this apply already holds.
+        await applyLockHandle.writeFile(workerIndexBytes);
+        await applyLockHandle.chmod((upperIndexStat.mode & 0o777)).catch(() => {});
+        await applyLockHandle.close();
+        applyLockHandle = undefined;
+        await fsp.rename(applyIndexLockPath, this.gitIndexPath);
+        // The rename moved our lock file onto the index: it is no longer ours to unlink.
+        applyLockOwned = false;
+      } else if (workerIndexBytes === undefined && headOk && indexUnchanged) {
+        // A non-regular upper index (a symlink or special entry): plain copy, then release.
+        await applyLockHandle.close().catch(() => {});
+        applyLockHandle = undefined;
+        await copyAppliedFile(deferredUpperIndexPath, this.gitIndexPath, '.git/index', upperIndexStat);
+      } else {
+        await releaseApplyIndexLock();
+        const candidate = await this.preserveIndexCandidate(workerIndexBytes);
+        if (workerIndexBytes !== undefined && candidate === undefined) walkUnpreserved = true;
+        const why = headOk
+          ? "the repository's git index changed while this worker ran"
+          : "the checkout HEAD moved before this worker's index could be published";
+        conflicts.push({
+          rel: '.git/index',
+          kind: 'structural',
+          reason: `staging conflict — ${why}; kept the repository's index${candidate === undefined ? '' : ` and preserved this worker's index as ${candidate}`}`,
+          candidates: candidate === undefined ? [] : [candidate],
+        });
+      }
     }
     /**
      * Every conflict candidate this apply wrote — from the merge engine or the raw walk —
@@ -6199,6 +6583,10 @@ export class OverlayWorkspace {
       // (Round-4 T16/T20).
       ...(settled.unpreserved === true || walkUnpreserved ? { unpreserved: true } : {}),
     };
+    } finally {
+      // Always hand `.git/index.lock` back if this apply took it (v0.6.6 G10).
+      await releaseApplyIndexLock();
+    }
   }
 }
 
