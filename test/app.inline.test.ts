@@ -9143,3 +9143,299 @@ describe('v0.6.5 review: busy native commands and connecting command rows', () =
     }
   }, 20_000)
 })
+
+/**
+ * Synchronous keyboard and paste ownership across async pickers and the prompt queue
+ * (v0.6.6 Piece 1: G01, G02).
+ *
+ * An async picker opener (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) awaits an
+ * RPC before it can call `setPicker`, so `livePicker.current` is still empty while it loads:
+ * a key coalesced into the same stdin write used to fall straight through to the composer and
+ * run an unsent `!shell` draft. The `↑` queue-pop check read the painted `queuedPrompts`, so a
+ * coalesced `Tab` + `↑` + `Enter` walked prompt history and re-ran a historical `!shell`.
+ */
+describe('v0.6.6 Piece 1: synchronous keyboard ownership for async pickers and the queue (G01, G02)', () => {
+  /** Ink buffers a lone ESC until its escape-sequence timeout flushes it. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 80) })
+
+  let stateHome: string
+  let previousStateHome: string | undefined
+  beforeEach(() => {
+    previousStateHome = process.env.XDG_STATE_HOME
+    stateHome = mkdtempSync(join(tmpdir(), 'dsh-tui-v066-p1-'))
+    process.env.XDG_STATE_HOME = stateHome
+  })
+  afterEach(() => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
+    rmSync(stateHome, { recursive: true, force: true })
+  })
+
+  const shellResult = (): LocalShellResult => ({
+    output: '', exitCode: 0, signal: null, cancelled: false, truncated: false, durationMs: 5,
+  })
+
+  function mountInline(
+    controller: SessionController,
+    runShell?: typeof runLocalShell,
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(runShell === undefined ? {} : { runShell }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const modelCatalog = {
+    models: [
+      { provider: 'flare', id: 'local-model', name: 'Local Model', description: 'first' },
+      { provider: 'flare', id: 'other-model', name: 'Other Model', description: 'second' },
+    ],
+  }
+
+  it('never runs an unsent !shell draft when Alt+P, Down and Enter coalesce behind an async model picker (G01)', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-g01-fast-'))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      writeFileSync(join(cwd, 'marker'), 'ran')
+      return shellResult()
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stub = controller as unknown as { catalog: () => Promise<unknown> }
+    // Fast-resolving catalog: still a microtask behind the coalesced keys.
+    stub.catalog = async () => modelCatalog
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('!pwd > marker')
+    await tick()
+    // One stdin write: Alt+P starts the async picker open (no picker exists yet), Down and
+    // Enter must be consumed instead of falling through and launching the `!pwd` draft.
+    stdin.write('\x1bp\x1b[B\r')
+    await tick()
+    await tick()
+    expect(commands).toEqual([])
+    expect(existsSync(join(cwd, 'marker'))).toBe(false)
+    app.unmount()
+    await tick()
+    rmSync(cwd, { recursive: true, force: true })
+  }, 20_000)
+
+  it('consumes keys while a delayed picker RPC is pending and Escape cancels the pending open (G01)', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-g01-delayed-'))
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      writeFileSync(join(cwd, 'marker'), 'ran')
+      return shellResult()
+    }
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const deferred: { resolve?: (value: unknown) => void } = {}
+    const stub = controller as unknown as { catalog: () => Promise<unknown> }
+    stub.catalog = () => new Promise(resolve => { deferred.resolve = resolve })
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('!pwd > marker')
+    await tick()
+    // Alt+P begins the pending open; a Down and Enter in the same write never reach the
+    // composer while the RPC is unresolved.
+    stdin.write('\x1bp\x1b[B\r')
+    await tick()
+    await tick()
+    expect(commands).toEqual([])
+    expect(existsSync(join(cwd, 'marker'))).toBe(false)
+    // Escape cancels the pending open: the hung RPC is abandoned so the user is never trapped.
+    stdin.write('\x1b')
+    await escSettle()
+    deferred.resolve?.(modelCatalog)
+    await tick()
+    await tick()
+    // The stale completion is ignored: Enter now submits the composer draft to the shell
+    // rather than selecting a row in a picker that was cancelled.
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(commands).toEqual(['pwd > marker'])
+    expect(existsSync(join(cwd, 'marker'))).toBe(true)
+    rmSync(cwd, { recursive: true, force: true })
+  }, 20_000)
+
+  it('pops the live queue on Up after a coalesced Tab instead of running a historical !shell (G02)', async () => {
+    appendHistory('!pwd > recalled', 'test')
+    const commands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      commands.push(command)
+      return shellResult()
+    }
+    const { controller, sent } = fakeController(baseState([], { status: 'running', inFlight: true }))
+    const { app, stdin } = mountInline(controller, runShell)
+    await tick()
+    stdin.write('two')
+    await tick()
+    // One stdin write while a turn runs: Tab queues `two` (its painted `queuedPrompts` is
+    // still empty), ↑ pops it from the live queue instead of walking history, and Enter hands
+    // it to steer — the historical `!pwd > recalled` never runs.
+    stdin.write('\t\x1b[A\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(commands).toEqual([])
+    expect(sent).toEqual(['two'])
+  }, 20_000)
+})
+
+/**
+ * Native commands and admission-gated steering in the mounted app (v0.6.6 Piece 1: G03,
+ * Residual N13).
+ *
+ * A coalesced chunk carrying a native slash command and a follow-up prompt must queue the
+ * prompt behind the command (never steer a command) and park it when the command fails; a
+ * coalesced steer arriving before the first `session/query` is admitted by the server must
+ * wait for that admission instead of failing with `unknown session`.
+ */
+describe('v0.6.6 Piece 1: coalesced native commands and pre-admission steering in the app (G03, Residual N13)', () => {
+  function mountInlineApp(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const enableSteer = (connection: unknown): void => {
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
+  }
+  const queryTexts = (fake: ReturnType<typeof makeFakeConnection>): string[] =>
+    fake.calls.filter(call => call[0] === 'session/query')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+  const steerTexts = (fake: ReturnType<typeof makeFakeConnection>): string[] =>
+    fake.calls.filter(call => call[0] === 'session/steer')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+
+  it('queues a coalesced prompt behind a native command and parks it when the command fails (G03)', async () => {
+    const fake = makeFakeConnection({
+      'session/steer': () => ({ steered: true }),
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission bad-value'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    enableSteer(fake.connection)
+    const controller = new SessionController(fake.connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const { app, stdin } = mountInlineApp(controller)
+    await tick()
+    stdin.write('/permission bad-value')
+    await tick()
+    // Enter on the command, a bracketed paste of `two` and a second Enter in one write.
+    stdin.write('\r\x1b[200~two\x1b[201~\r')
+    await tick()
+    await tick()
+    expect(steerTexts(fake)).toEqual([])
+    expect(queryTexts(fake)).toEqual(['/permission bad-value'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+    // The command fails: `two` stays parked so it never runs under the previous preset.
+    fake.notify('session.query.completed', { sessionId, commandId: 'cmd-perm', ok: false })
+    await tick()
+    await tick()
+    expect(steerTexts(fake)).toEqual([])
+    expect(queryTexts(fake)).toEqual(['/permission bad-value'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('drains a coalesced prompt after a successful native command (G03)', async () => {
+    const fake = makeFakeConnection({
+      'session/steer': () => ({ steered: true }),
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    enableSteer(fake.connection)
+    const controller = new SessionController(fake.connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const { app, stdin } = mountInlineApp(controller)
+    await tick()
+    stdin.write('/permission read-only')
+    await tick()
+    stdin.write('\r\x1b[200~two\x1b[201~\r')
+    await tick()
+    await tick()
+    expect(steerTexts(fake)).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+    fake.notify('session.query.completed', { sessionId, commandId: 'cmd-perm' })
+    await vi.waitFor(() => {
+      expect(queryTexts(fake)).toEqual(['/permission read-only', 'two'])
+    })
+    expect(steerTexts(fake)).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('waits for first-turn admission before steering a coalesced prompt (Residual N13)', async () => {
+    let admitted = false
+    let releaseQuery: ((value: unknown) => void) | undefined
+    const firstQuery = new Promise((resolve) => {
+      releaseQuery = (value) => { admitted = true; resolve(value) }
+    })
+    const fake = makeFakeConnection({
+      'session/query': () => firstQuery,
+      'session/steer': () => {
+        if (!admitted) return Promise.reject(new Error('unknown session'))
+        return { steered: true }
+      },
+    })
+    enableSteer(fake.connection)
+    const controller = new SessionController(fake.connection)
+    const { app, stdin } = mountInlineApp(controller)
+    await tick()
+    stdin.write('one')
+    await tick()
+    stdin.write('\r\x1b[200~two\x1b[201~\r')
+    await tick()
+    await tick()
+    // The first query has not resolved yet: the steer waits for admission and nothing was
+    // sent early against an unadmitted session.
+    expect(steerTexts(fake)).toEqual([])
+    expect(queryTexts(fake)).toEqual(['one'])
+    releaseQuery?.({ kind: 'prompt', messageId: 'm1' })
+    await vi.waitFor(() => {
+      expect(steerTexts(fake)).toEqual(['two'])
+    })
+    const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+    expect(notices.some(item => (item as { text?: string }).text?.includes('steer failed') === true)).toBe(false)
+    app.unmount()
+    await tick()
+  }, 20_000)
+})

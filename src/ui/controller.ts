@@ -454,6 +454,22 @@ export class SessionController {
   /** Whether the in-flight native command failed (rejects, error completion or error event). */
   private inFlightCommandFailed = false
   /**
+   * The first `session/query` a `submit()` started on this session, while the server is still
+   * admitting it (v0.6.6 Residual N13).
+   *
+   * Created synchronously at the start of `submit()` — before a checkpoint capture is awaited
+   * — and settled `true` once `session/query` resolves (the server now knows the session and
+   * its turn) or `false` when it fails, is cancelled or is invalidated. A `steer()` that
+   * arrives in the same stdin chunk as the first `Enter` awaits this promise before sending
+   * `session/steer`: steering a session dsh has not admitted yet answers `unknown session`.
+   */
+  private pendingQueryAdmission: {
+    sessionId: string
+    gen: number
+    promise: Promise<boolean>
+    settle: (admitted: boolean) => void
+  } | undefined
+  /**
    * Completed turns in the current session: a rewind checkpoint is keyed by it.
    * Seeded from a replayed log on resume, reset by `/new`.
    */
@@ -1675,6 +1691,27 @@ export class SessionController {
     // drain a follow-up onto the turn that is starting now.
     this.lastTurnOutcome = undefined
     this.set({ inFlight: true, hint: '', live: emptyLive(), programOutcome: undefined })
+    // The native-command marker and the first-turn admission are booked synchronously,
+    // before any await (v0.6.6 G03 / Residual N13): a coalesced Enter + paste + Enter sees
+    // that a native slash command is in flight (so the follow-up queues behind it instead
+    // of running under the previous permission preset) and that this session's first
+    // `session/query` has not been admitted yet (so a steer waits for the server to know
+    // the session instead of answering `unknown session`).
+    this.inFlightCommandText = echo ? undefined : clean
+    this.inFlightCommandId = undefined
+    this.inFlightCommandFailed = false
+    const admissionDeferred = Promise.withResolvers<boolean>()
+    const pendingAdmission = {
+      sessionId: requestSessionId,
+      gen: admission,
+      promise: admissionDeferred.promise,
+      settle: (admitted: boolean): void => {
+        if (this.pendingQueryAdmission === pendingAdmission) this.pendingQueryAdmission = undefined
+        admissionDeferred.resolve(admitted)
+      },
+    }
+    this.pendingQueryAdmission?.settle(false)
+    this.pendingQueryAdmission = pendingAdmission
     await this.settleCapture()
     if (this.closing || this.childTerminated || this.state.sessionId !== requestSessionId || admission !== this.admissionGen) {
       // The session went away (or was replaced), or the prompt was cancelled while it
@@ -1682,6 +1719,15 @@ export class SessionController {
       // stopped. Settle the busy state the admission set, drop the label it recorded, and
       // keep any queued follow-up parked instead of firing it onto the cancelled turn.
       const invalidated = admission !== this.admissionGen
+      pendingAdmission.settle(false)
+      // The prompt never reached dsh: its in-flight command marker (a native slash command)
+      // and pending receipts belong to no server turn.
+      if (this.inFlightCommandText !== undefined) {
+        this.inFlightCommandText = undefined
+        this.inFlightCommandId = undefined
+        this.inFlightCommandFailed = false
+        if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      }
       if (echoId !== undefined) {
         // An invalidated prompt never reached dsh, so its optimistic echo leaves the
         // transcript — and with no server turn behind it, the `stopping` flag the cancel
@@ -1709,20 +1755,20 @@ export class SessionController {
     // that arrives before the promise resolves is still attributed to this query (review
     // B01). What it is worth is decided by the receipt itself, in `recordQueryReceipt`.
     const querySessionId = this.state.sessionId
-    // Remember a native slash command (echo: false) that is in flight (v0.6.5 N03): its
-    // lifecycle ends with `session.query.completed` and no `turn/end`, so the command's own
-    // outcome decides whether the queue behind it advances or parks.
-    this.inFlightCommandText = echo ? undefined : clean
-    this.inFlightCommandId = undefined
-    this.inFlightCommandFailed = false
+    // The native-command marker (v0.6.5 N03) was booked synchronously above; its lifecycle
+    // ends with `session.query.completed` and no `turn/end`, so the command's own outcome
+    // decides whether the queue behind it advances or parks.
     this.pendingQueryReceipts += 1
     try {
       const receipt = await this.connection.client.request('session/query', {
         sessionId: querySessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
+      // The server has admitted the session/turn: a steer that waited for admission may go.
+      pendingAdmission.settle(true)
       this.recordQueryReceipt(querySessionId, receipt)
     } catch (error) {
+      pendingAdmission.settle(false)
       const message = error instanceof Error ? error.message : String(error)
       // The query never landed: no receipt and no completion will arrive for it.
       if (querySessionId === this.state.sessionId) this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
@@ -1812,6 +1858,9 @@ export class SessionController {
     this.earlyCommandCompletions.clear()
     this.earlyFailedCommandIds.clear()
     this.earlyQueryCompletions = 0
+    // A first-turn admission still pending belongs to the session that just went away: any
+    // steer awaiting it wakes up and sees the invalidation (v0.6.6 Residual N13).
+    this.pendingQueryAdmission?.settle(false)
   }
 
   /** Whether any `session/query` completion is still awaited in this session. */
@@ -1848,6 +1897,38 @@ export class SessionController {
     }
     this.set({ inFlight: false })
     this.maybeDrainQueue()
+  }
+
+  /**
+   * Attribute a reported command failure to the in-flight native command (v0.6.6 A01).
+   *
+   * Shared by `command/done` and `session.query.completed` so both failure channels use one
+   * correlation rule:
+   * - nothing to attribute when no native command is in flight;
+   * - a `commandId` that matches the receipt's id marks the command failed, a foreign id is
+   *   ignored outright, and an id that arrives before the receipt named ours is held in
+   *   {@link earlyFailedCommandIds} for `recordQueryReceipt` to confirm (never marking the
+   *   command failed on an id that may not be its own);
+   * - an anonymous failure belongs to the command only while no `commandId` has been named
+   *   for it yet.
+   */
+  private recordCommandFailure(commandId: string | undefined): void {
+    if (this.inFlightCommandText === undefined) return
+    if (commandId !== undefined) {
+      if (this.inFlightCommandId !== undefined) {
+        if (commandId === this.inFlightCommandId) this.inFlightCommandFailed = true
+        return
+      }
+      if (this.pendingQueryReceipts > 0) {
+        this.earlyFailedCommandIds.add(commandId)
+        if (this.earlyFailedCommandIds.size > 64) {
+          const oldest = this.earlyFailedCommandIds.values().next().value
+          if (typeof oldest === 'string') this.earlyFailedCommandIds.delete(oldest)
+        }
+      }
+      return
+    }
+    if (this.inFlightCommandId === undefined) this.inFlightCommandFailed = true
   }
 
   /** Whether a `session.query.completed` payload reports that the command failed. */
@@ -1913,6 +1994,14 @@ export class SessionController {
       this.set({ hint: 'switching session' })
       return
     }
+    // A native slash command is running (v0.6.6 G03): dsh cannot steer a command, so a
+    // prompt typed meanwhile joins the ordered queue behind it instead of being sent as a
+    // steer — and it stays parked when the command fails (an invalid `/permission` value
+    // must never let the queued prompt run under the previous preset).
+    if (this.inFlightCommandText !== undefined) {
+      this.enqueuePrompt(clean)
+      return
+    }
     if (!(this.state.inFlight || this.state.status === 'running')) {
       await this.submit(clean)
       return
@@ -1933,20 +2022,48 @@ export class SessionController {
     // has (a turn started by a native command), so a follow-up never renames it (review B05).
     if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
     this.set({ hint: '' })
-    await this.settleCapture()
-    if (this.closing || this.childTerminated || this.state.sessionId !== steerSessionId || admission !== this.admissionGen) {
+    /**
+     * Drop the steer when its admission was invalidated or its session went away.
+     * Cancelled: the echo leaves the transcript and any follow-up stays parked (Round-3 R21,
+     * Round-4 T17). Closed or switched without a cancel: the echo leaves too, but the typed
+     * text is restored as an editable draft so it is never lost (v0.6.6 Residual N13).
+     */
+    const abandonSteer = (): boolean => {
+      if (!(this.closing || this.childTerminated || this.state.sessionId !== steerSessionId || admission !== this.admissionGen)) {
+        return false
+      }
       const invalidated = admission !== this.admissionGen
-      // A steer the cancel invalidated never reached dsh: its transcript echo goes too
-      // (Round-3 R21). `stopping` stays — the turn it was steering may still be running.
+      this.removeEchoItem(echoId)
+      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
       if (invalidated) {
-        this.removeEchoItem(echoId)
-        if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      } else {
+        this.set({ restoredDraft: clean })
       }
       this.untrackPendingEcho(echoId)
-      return
+      return true
     }
-    this.untrackPendingEcho(echoId)
+    await this.settleCapture()
+    if (abandonSteer()) return
+    // The session's first `session/query` may still be on its way to dsh (v0.6.6 Residual
+    // N13): steering before the server has admitted the session answers `unknown session`,
+    // so wait for the admission and re-check the world afterwards.
+    const pendingAdmission = this.pendingQueryAdmission
+    if (pendingAdmission !== undefined && pendingAdmission.sessionId === steerSessionId) {
+      await pendingAdmission.promise
+      if (abandonSteer()) return
+      if (!(this.state.inFlight || this.state.status === 'running')) {
+        // The initial turn finished (or failed) while this steer waited, so there is no
+        // turn left to steer: the echo leaves and the text is delivered either as a fresh
+        // prompt (clean completion) or as the restored draft (failed turn), never dropped.
+        this.removeEchoItem(echoId)
+        this.untrackPendingEcho(echoId)
+        if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+        if (this.lastTurnOutcome === 'completed') await this.submit(clean)
+        else this.set({ restoredDraft: clean })
+        return
+      }
+    }
     const method = this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSteer) ? BRIDGE_METHODS.sessionSteer : 'session/query'
     // A stock server has no `session/steer`: the steer falls back to a `session/query`, whose
     // own completion (by kind, see `recordQueryReceipt`) still belongs to this turn. It has
@@ -1954,18 +2071,30 @@ export class SessionController {
     // turn the queue drain just submitted.
     const asQuery = method === 'session/query'
     if (asQuery) this.pendingQueryReceipts += 1
+    // The echo stays removable until the request resolves (v0.6.6 Residual N13): a steer
+    // that fails (the turn ended first, or `unknown session`) must not leave an orphan
+    // user row behind for a prompt dsh never received.
     try {
       const receipt = await this.connection.client.request(method, {
         sessionId: this.state.sessionId,
         contentBlocks: [{ type: 'text', text: clean }],
       })
       if (asQuery) this.recordQueryReceipt(steerSessionId, receipt)
+      this.untrackPendingEcho(echoId)
     } catch (error) {
       if (asQuery && steerSessionId === this.state.sessionId) {
         this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
       }
       const message = error instanceof Error ? error.message : String(error)
+      // The steer never landed: its orphan echo leaves the transcript and the typed text is
+      // kept — queued behind a still-running turn, or handed back to the composer when the
+      // turn is already over — so a rejected steer never drops what the user typed.
+      this.removeEchoItem(echoId)
+      this.untrackPendingEcho(echoId)
+      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
       this.addNotice(`steer failed: ${message}`, 'err')
+      if (this.state.inFlight || this.state.status === 'running') this.enqueuePrompt(clean)
+      else this.set({ restoredDraft: clean })
     }
   }
 
@@ -3540,16 +3669,17 @@ export class SessionController {
     }
     if (method === 'session.query.completed') {
       if (p.sessionId === this.state.sessionId) {
-        // A failed native command must park the queued follow-ups behind it (v0.6.5 N03):
-        // the payload may name the failure directly instead of the query rejecting.
-        if (this.inFlightCommandText !== undefined && this.completionReportsFailure(p)) {
-          this.inFlightCommandFailed = true
-        }
         // Only a completion this controller is actually waiting for settles the turn: a
         // native command's correlated `commandId`, an anonymous completion for an older
         // server, or one that arrived before its receipt (review B01). A late completion
         // for an earlier turn must not clear `inFlight` on the turn the queue submitted.
         const commandId = typeof p.commandId === 'string' && p.commandId.length > 0 ? p.commandId : undefined
+        // A failed native command must park the queued follow-ups behind it (v0.6.5 N03):
+        // the completion payload may name the failure directly instead of the query
+        // rejecting. Its `commandId` is correlated through the shared failure rule BEFORE
+        // the completion is noted, so a failure reported for some other command never marks
+        // ours failed or parks the queue (v0.6.6 A01).
+        if (this.completionReportsFailure(p)) this.recordCommandFailure(commandId)
         this.noteQueryCompletion(commandId)
       }
     }
@@ -3631,35 +3761,10 @@ export class SessionController {
         const text = typeof data.text === 'string' ? data.text.trim() : ''
         const kind = typeof data.kind === 'string' ? data.kind : 'success'
         const doneCommandId = typeof data.commandId === 'string' && data.commandId.length > 0 ? data.commandId : undefined
-        // Correlate this event with the controller's in-flight native command (v0.6.5
-        // review): a `commandId` must match the one the receipt named, and an anonymous
-        // `command/done` only counts while no other command id is pending. A stale or
-        // foreign command's failure must never park this controller's queue.
-        const correlated = this.inFlightCommandText !== undefined && (
-          doneCommandId !== undefined
-            ? (this.inFlightCommandId !== undefined
-              ? doneCommandId === this.inFlightCommandId
-              : this.pendingCommandCompletions.size === 0)
-            : this.pendingCommandCompletions.size <= 1
-        )
-        // A command-reported failure marks the in-flight native command failed, so the
-        // queued follow-ups behind it stay parked (v0.6.5 N03).
-        if (kind !== 'success' && kind !== 'ok' && correlated) {
-          if (doneCommandId !== undefined && this.inFlightCommandId === undefined) {
-            // The receipt has not named our command yet, so a failure carrying an id is
-            // only a candidate: keep the id for `recordQueryReceipt` to match when the
-            // receipt arrives, and do NOT mark the in-flight command failed yet — a stale
-            // or foreign `command/done` must not park this controller's queue (v0.6.5
-            // review).
-            this.earlyFailedCommandIds.add(doneCommandId)
-            if (this.earlyFailedCommandIds.size > 64) {
-              const oldest = this.earlyFailedCommandIds.values().next().value
-              if (typeof oldest === 'string') this.earlyFailedCommandIds.delete(oldest)
-            }
-          } else {
-            this.inFlightCommandFailed = true
-          }
-        }
+        // A command-reported failure marks the in-flight native command failed through the
+        // shared correlation rule (v0.6.6 A01): a foreign or stale command's failure never
+        // parks this controller's queue.
+        if (kind !== 'success' && kind !== 'ok') this.recordCommandFailure(doneCommandId)
         if (text.length > 0) {
           if (kind === 'success' || kind === 'ok') this.addInfo(text.split('\n').map(line => [{ text: line }]))
           else this.addNotice(text, kind === 'error' || kind === 'failure' ? 'err' : 'dim')

@@ -6430,3 +6430,190 @@ describe('native command rows and command/done correlation (v0.6.5 review)', () 
     expect(parked.getSnapshot().queuedPrompts).toEqual(['prompt'])
   })
 })
+
+describe('v0.6.6 Piece 1: native-command steering, admission and completion correlation (G03, N13, A01)', () => {
+  const target = (): {
+    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({ name: 'flare', profile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {} })
+  const queryTexts = (calls: unknown[][]): string[] =>
+    calls.filter(call => call[0] === 'session/query')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+  const steerTexts = (calls: unknown[][]): string[] =>
+    calls.filter(call => call[0] === 'session/steer')
+      .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
+  const enableSteer = (connection: unknown): void => {
+    ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
+  }
+  const settleMicrotasks = async (): Promise<void> => {
+    for (let index = 0; index < 3; index += 1) await new Promise(resolve => { setImmediate(resolve) })
+  }
+
+  it('queues a steer behind an in-flight native command and parks it when the command fails (G03)', async () => {
+    const { connection, calls, notify } = fakeConnection({
+      'session/steer': () => ({ steered: true }),
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission bad-value'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    enableSteer(connection)
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const submitting = controller.submit('/permission bad-value', false)
+    // The native command is in flight synchronously: a steer arriving in the same tick is
+    // queued behind it and never sent as `session/steer`.
+    await controller.steer('two')
+    expect(steerTexts(calls)).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+    await submitting
+    await settleMicrotasks()
+    expect(queryTexts(calls)).toEqual(['/permission bad-value'])
+
+    // The command fails: the queued prompt stays parked so it never runs under the
+    // previous permission preset.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-perm', ok: false })
+    await settleMicrotasks()
+    expect(steerTexts(calls)).toEqual([])
+    expect(queryTexts(calls)).toEqual(['/permission bad-value'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+  })
+
+  it('drains a queued prompt after an in-flight native command succeeds (G03)', async () => {
+    const { connection, calls, notify } = fakeConnection({
+      'session/steer': () => ({ steered: true }),
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    enableSteer(connection)
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    const submitting = controller.submit('/permission read-only', false)
+    await controller.steer('two')
+    await submitting
+    expect(steerTexts(calls)).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['two'])
+
+    notify('session.query.completed', { sessionId, commandId: 'cmd-perm' })
+    await vi.waitFor(() => {
+      expect(queryTexts(calls)).toEqual(['/permission read-only', 'two'])
+    })
+    expect(steerTexts(calls)).toEqual([])
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('waits for the first session/query admission before steering (Residual N13)', async () => {
+    let admitted = false
+    let releaseQuery: ((value: unknown) => void) | undefined
+    const firstQuery = new Promise((resolve) => {
+      releaseQuery = (value) => { admitted = true; resolve(value) }
+    })
+    const { connection, calls } = fakeConnection({
+      'session/query': () => firstQuery,
+      'session/steer': (params: any) => {
+        if (!admitted) return Promise.reject(new Error('unknown session'))
+        return { steered: true, text: params?.contentBlocks?.[0]?.text }
+      },
+    })
+    enableSteer(connection)
+    const controller = new SessionController(connection)
+    const submitting = controller.submit('one')
+    const steering = controller.steer('two')
+    // Let every microtask run while the query is still unresolved: no steer may go out
+    // before the server has admitted the session.
+    await settleMicrotasks()
+    expect(steerTexts(calls)).toEqual([])
+    releaseQuery?.({ kind: 'prompt', messageId: 'm1' })
+    await Promise.all([submitting, steering])
+    expect(steerTexts(calls)).toEqual(['two'])
+    const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+    expect(notices.some(item => (item as { text?: string }).text?.includes('steer failed') === true)).toBe(false)
+  })
+
+  it('removes an orphan steer echo and preserves the text when session/steer rejects (Residual N13)', async () => {
+    // A still-running turn: the rejected text is queued behind it.
+    const { connection } = fakeConnection({
+      'session/steer': () => Promise.reject(new Error('unknown session')),
+    })
+    enableSteer(connection)
+    const controller = new SessionController(connection)
+    await controller.submit('one')
+    await controller.steer('two')
+    let state = controller.getSnapshot()
+    expect(state.items.some(item => item.kind === 'user' && (item as { text?: string }).text === 'two')).toBe(false)
+    expect(state.queuedPrompts).toEqual(['two'])
+    expect(state.pendingEchoIds ?? []).toEqual([])
+
+    // A turn that ends before the rejection lands restores the text as an editable draft.
+    let endingNotify: ((method: string, params: unknown) => void) | undefined
+    let endingSession = ''
+    const ending = fakeConnection({
+      'session/steer': () => {
+        endingNotify?.('session.status', { sessionId: endingSession, status: 'idle' })
+        return Promise.reject(new Error('unknown session'))
+      },
+    })
+    enableSteer(ending.connection)
+    const second = new SessionController(ending.connection)
+    endingNotify = ending.notify
+    endingSession = second.getSnapshot().sessionId
+    await second.submit('one')
+    ending.notify('session.status', { sessionId: endingSession, status: 'running' })
+    await second.steer('two')
+    const finalState = second.getSnapshot()
+    expect(finalState.items.some(item => item.kind === 'user' && (item as { text?: string }).text === 'two')).toBe(false)
+    expect(finalState.restoredDraft).toBe('two')
+    expect(finalState.queuedPrompts).toEqual([])
+  })
+
+  it('ignores a failed session.query.completed for a foreign commandId (A01)', async () => {
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only'
+          ? { kind: 'command', execution: { commandId: 'cmd-ours' } }
+          : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const controller = SessionController.pending(target() as never)
+    await controller.submit('/permission read-only', false)
+    await controller.submit('prompt')
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+
+    // A failed completion for another command id must not mark ours failed: its clean
+    // completion still drains the queued prompt.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-foreign', ok: false })
+    notify('session.query.completed', { sessionId, commandId: 'cmd-ours' })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+
+  it('ignores a failed session.query.completed for a foreign commandId arriving before the receipt (A01)', async () => {
+    let releaseReceipt: ((value: unknown) => void) | undefined
+    const receipt = new Promise((resolve) => { releaseReceipt = resolve })
+    const { connection, calls, notify } = fakeConnection({
+      'session/query': (params: any) => (
+        params?.contentBlocks?.[0]?.text === '/permission read-only' ? receipt : { kind: 'prompt', messageId: 'm1' }
+      ),
+    })
+    const controller = SessionController.pending(target() as never)
+    await controller.submit('/permission read-only', false)
+    await controller.submit('prompt')
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.attach(connection)
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only']) })
+
+    // The failed completion for another command arrives before our receipt names ours:
+    // recording it must not mark our command failed, so our own clean completion drains.
+    notify('session.query.completed', { sessionId, commandId: 'cmd-foreign', ok: false })
+    releaseReceipt?.({ kind: 'command', execution: { commandId: 'cmd-ours' } })
+    await settleMicrotasks()
+    notify('session.query.completed', { sessionId, commandId: 'cmd-ours' })
+    await vi.waitFor(() => { expect(queryTexts(calls)).toEqual(['/permission read-only', 'prompt']) })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
+  })
+})

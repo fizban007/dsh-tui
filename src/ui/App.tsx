@@ -645,6 +645,44 @@ export function App({
   const livePicker = useRef<PickerInstance | undefined>(undefined)
   const pickerGen = useRef(0)
   /**
+   * The token of an async picker load that has begun but not resolved (v0.6.6 G01).
+   *
+   * Five picker openers (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) await an
+   * RPC before they can call `setPicker`, so while that call is in flight `livePicker.current`
+   * is still empty: a key or paste coalesced into the same stdin chunk (`Alt+P`, `↓`, `Enter`
+   * with an unsent `!shell` draft) fell straight through to the composer and ran the shell.
+   * The opener takes a token synchronously before its first `await` through
+   * {@link beginAsyncPicker}; while one is pending `useInput`/`usePaste` consume every key
+   * (Escape cancels the pending open so a hung RPC never traps the user), and a completion
+   * that no longer owns the token is ignored so a cancelled or superseded RPC can never pop
+   * a picker open later.
+   */
+  const pendingPickerGenRef = useRef<number | null>(null)
+  const pendingPickerSeq = useRef(0)
+  /** Mark an async picker load as pending before its first `await`; returns its token. */
+  const beginAsyncPicker = (): number => {
+    const token = pendingPickerSeq.current += 1
+    pendingPickerGenRef.current = token
+    // A pending open owns the next transition: drop any press armed on the old view and keep
+    // bottom-row hit-testing off until a painted frame knows what replaced it (Round-4 T04).
+    invalidatePointerPresses()
+    beginPanelTransition(undefined)
+    return token
+  }
+  /** Clear the pending flag when `token` still owns it; false once cancelled or superseded. */
+  const clearPendingPicker = (token: number): boolean => {
+    if (pendingPickerGenRef.current !== token) return false
+    pendingPickerGenRef.current = null
+    return true
+  }
+  /** Cancel any pending async picker open (Escape while loading, or a synchronous open). */
+  const cancelPendingPicker = (): void => {
+    if (pendingPickerGenRef.current === null) return
+    pendingPickerSeq.current += 1
+    pendingPickerGenRef.current = null
+    pickerGen.current += 1
+  }
+  /**
    * Which view owns the bottom rows as the last painted frame laid them out, mirrored
    * synchronously so a mouse event arriving before that frame repaints still knows a
    * transition has begun (Round-4 T04).
@@ -700,6 +738,9 @@ export function App({
   const setPicker = (
     next: Picker | PickerInstance | undefined | ((current: PickerInstance | undefined) => PickerInstance | undefined),
   ): void => {
+    // A synchronous picker open supersedes any async picker still loading (v0.6.6 G01): its
+    // completion no longer owns the token and is ignored.
+    cancelPendingPicker()
     const previous = livePicker.current
     const resolved = typeof next === 'function' ? next(previous) : next
     if (resolved === undefined) {
@@ -1441,14 +1482,22 @@ export function App({
   }
 
   const openModelPicker = async (): Promise<void> => {
+    const token = beginAsyncPicker()
     try {
       const catalog = await controller.catalog()
+      // A cancelled or superseded load (Escape while loading, a synchronous picker, another
+      // opener) no longer owns the token: its answer is ignored (v0.6.6 G01).
+      if (pendingPickerGenRef.current !== token) return
       const rowsModel: PickerRow[] = catalog.models.map(model => ({
         label: `${model.provider}/${model.id}`,
         ...(model.description !== undefined ? { detail: model.description } : model.name !== model.id ? { detail: model.name } : {}),
         value: `${model.provider}\u0000${model.id}`,
       }))
-      if (rowsModel.length === 0) { controller.addInfo([[{ text: 'No models: the service lists none.', dim: true }]]); return }
+      if (rowsModel.length === 0) {
+        if (!clearPendingPicker(token)) return
+        controller.addInfo([[{ text: 'No models: the service lists none.', dim: true }]])
+        return
+      }
       const currentValue = `${state.route.provider}\u0000${state.route.model}`
       const initial = Math.max(0, rowsModel.findIndex(row => row.value === currentValue))
       setPicker({
@@ -1457,15 +1506,19 @@ export function App({
         rows: rowsModel, index: initial, filter: '', filterable: true, allowTyped: true,
       })
     } catch (error) {
+      if (!clearPendingPicker(token)) return
       controller.addNotice(`model list failed: ${typeError(error)}`, 'err')
     }
   }
 
   const openEffortPicker = async (): Promise<void> => {
+    const token = beginAsyncPicker()
     try {
       const info = await controller.modelInfo()
+      if (pendingPickerGenRef.current !== token) return
       const offered = info.reasoningEfforts
       if (offered.length === 0) {
+        if (!clearPendingPicker(token)) return
         controller.addInfo([[{ text: `The reasoning effort of ${state.route.model} cannot be set.`, dim: true }]])
         return
       }
@@ -1478,6 +1531,7 @@ export function App({
       const current = rowsEffort.findIndex(row => row.value === state.route.reasoningEffort)
       setPicker({ action: 'effort', title: 'Reasoning effort', rows: rowsEffort, index: Math.max(0, current), filter: '', filterable: false })
     } catch (error) {
+      if (!clearPendingPicker(token)) return
       controller.addNotice(`effort list failed: ${typeError(error)}`, 'err')
     }
   }
@@ -1623,8 +1677,10 @@ export function App({
   }
 
   const openPresetPicker = async (): Promise<void> => {
+    const token = beginAsyncPicker()
     try {
       const list = await controller.listPresets()
+      if (pendingPickerGenRef.current !== token) return
       const rows: PickerRow[] = list.presets.map(preset => {
         const display = preset.name !== undefined && preset.name.length > 0 && preset.name !== preset.id
           ? `${preset.name} (${preset.id})`
@@ -1635,6 +1691,7 @@ export function App({
         return { label: display, ...(detail.length === 0 ? {} : { detail }), value: preset.id }
       })
       if (rows.length === 0) {
+        if (!clearPendingPicker(token)) return
         controller.addInfo([[{ text: 'No agent presets are offered here.', dim: true }]])
         return
       }
@@ -1646,19 +1703,23 @@ export function App({
         rows, index: Math.max(0, current), filter: '', filterable: true,
       })
     } catch (error) {
+      if (!clearPendingPicker(token)) return
       controller.addNotice(`preset list failed: ${typeError(error)}`, 'err')
     }
   }
 
   const openPermissionPicker = async (): Promise<void> => {
+    const token = beginAsyncPicker()
     try {
       const catalog = await controller.permissionCatalog()
+      if (pendingPickerGenRef.current !== token) return
       const rows: PickerRow[] = catalog.options.map(option => ({
         label: option.name.length > 0 ? option.name : option.value,
         ...(option.description === undefined ? {} : { detail: option.description }),
         value: option.value,
       }))
       if (rows.length === 0) {
+        if (!clearPendingPicker(token)) return
         controller.addInfo([[{ text: 'No permission presets are offered here.', dim: true }]])
         return
       }
@@ -1669,14 +1730,17 @@ export function App({
         rows, index: Math.max(0, current), filter: '', filterable: true,
       })
     } catch (error) {
+      if (!clearPendingPicker(token)) return
       controller.addNotice(`permission list failed: ${typeError(error)}`, 'err')
     }
   }
 
   /** The searchable session picker behind `/resume`, `/sessions` and bare `--resume`. */
   const openSessionsPicker = async (heading: string): Promise<void> => {
+    const token = beginAsyncPicker()
     try {
       const sessions = await controller.listSessions({ cwd: state.cwd, limit: 25 })
+      if (pendingPickerGenRef.current !== token) return
       const rows: PickerRow[] = sessions.map(session => {
         const current = session.sessionId === state.sessionId
         return {
@@ -1686,6 +1750,7 @@ export function App({
         }
       })
       if (rows.length === 0) {
+        if (!clearPendingPicker(token)) return
         controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
         return
       }
@@ -1696,6 +1761,7 @@ export function App({
         rows, index: firstOther < 0 ? 0 : firstOther, filter: '', filterable: true,
       })
     } catch (error) {
+      if (!clearPendingPicker(token)) return
       controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
     }
   }
@@ -3674,6 +3740,16 @@ export function App({
       if (key.end || chunk === 'G') { scrollTo(overlayMaxScroll); return }
       return
     }
+    // An async picker opener (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) has an
+    // RPC in flight (v0.6.6 G01): `livePicker.current` is still empty, so a key coalesced into
+    // the same stdin chunk (`Alt+P`, `↓`, `Enter`) must be consumed here — falling through
+    // would hand it to the composer and run an unsent `!shell` draft. Escape cancels the
+    // pending open so a hung RPC can never trap the user; a painted approval modal still owns
+    // its keys.
+    if (pendingPickerGenRef.current !== null && activePicker?.action !== 'approval') {
+      if (key.escape) cancelPendingPicker()
+      return
+    }
     const livePickerNow = livePicker.current
     if (livePickerNow !== undefined && livePickerNow.action !== 'approval') {
       // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
@@ -4106,12 +4182,16 @@ export function App({
       const currentHistoryIndex = liveHistoryIndex.current
       // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
       // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
-      // prompt history as before.
+      // prompt history as before. The queue is read from the live controller snapshot, not
+      // the painted state (v0.6.6 G02): a coalesced `Tab` + `↑` + `Enter` in one stdin write
+      // has just enqueued the prompt, so the render's `queuedPrompts` is still empty —
+      // reading it walked prompt history instead and re-ran a historical `!shell`.
+      const liveQueuedNow = controller.getSnapshot().queuedPrompts ?? []
       if (key.upArrow && draftText.length === 0 && currentHistoryIndex === null && livePopups.mentionToken === undefined
-        && (state.queuedPrompts?.length ?? 0) > 0) {
+        && liveQueuedNow.length > 0) {
         const queued = controller.popQueuedPrompt()
         if (queued !== undefined) {
-          const remaining = Math.max(0, (state.queuedPrompts?.length ?? 0) - 1)
+          const remaining = controller.getSnapshot().queuedPrompts?.length ?? 0
           draft.current = ''
           clearPasteStore()
           setDraft(queued)
@@ -4259,6 +4339,10 @@ export function App({
     // not the one this frame painted: a coalesced `?` + paste in one chunk must not edit the
     // composer beneath the help grid (v0.6.5 N01, the same synchronous seam as H02).
     if (pasted.length === 0 || livePanel.current === 'help' || diffOverlay !== undefined) return
+    // An async picker opener has an RPC in flight (v0.6.6 G01): until it resolves the paste
+    // belongs to neither a picker nor the composer, so it is consumed rather than folded into
+    // an unsent draft or an unsent `!shell` (a painted approval modal still takes its keys).
+    if (pendingPickerGenRef.current !== null && activePicker?.action !== 'approval') return
     const live = livePicker.current
     if (live !== undefined) {
       // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
