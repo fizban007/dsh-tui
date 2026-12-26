@@ -95,7 +95,7 @@ Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (
 # Clean text output (stdout = final answer only, quiet stderr on success):
 dst exec "Summarize the recent changes"
 cat prompt.txt | dst exec -p flare -
-dst exec --prompt-file task.md --image screenshot.png "Explain the UI issue"
+dst exec --prompt-file task.md --image screenshot.png
 
 # Single JSON result or bounded, redacted NDJSON event stream:
 dst exec --output-format json "List failing tests"
