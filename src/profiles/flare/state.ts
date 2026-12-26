@@ -670,6 +670,15 @@ export function applyFlareSessionEvent(
   event: { type?: string; data?: Record<string, any> } | undefined,
   host: ProfileNotificationHost,
 ): void {
+  if (event?.type === 'approval/policy') {
+    if (event.data?.policy !== 'ask') return
+    const current = flareState(host.state)
+    if (current.sessionUnsafeGrant !== true) return
+    const next = { ...current }
+    delete next.sessionUnsafeGrant
+    host.set({ profileState: next })
+    return
+  }
   if (event?.type !== FLARE_WORKER_RECORD_TYPE) return
   const record = parseFlareWorkerRecord(event.data)
   if (record === undefined) return

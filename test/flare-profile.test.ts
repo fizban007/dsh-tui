@@ -2472,6 +2472,21 @@ describe('permission footer badge reflects allowUnsafe (v0.6.1)', () => {
       .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
   })
 
+  it('clears the Allow for session grant when approval policy returns to ask', async () => {
+    const { host, snapshot } = fakeHost(stateWith({
+      bridgeMethods: ['flare/allow-session'], permissionPreset: 'workspace-write',
+    }))
+    await grantFlareSession(host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBe(true)
+    // approval/policy never leaves the grant in place; returning to ask revokes it.
+    applyFlareSessionEvent({ type: 'approval/policy', data: { policy: 'never' } }, host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBe(true)
+    applyFlareSessionEvent({ type: 'approval/policy', data: { policy: 'ask' } }, host)
+    expect(flareState(snapshot()).sessionUnsafeGrant).toBeUndefined()
+    expect(flareProfile.chrome?.footerBadges?.(snapshot(), 115))
+      .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])
+  })
+
   it('keeps the plain badge when allowUnsafe is off and hides it below 115 columns', () => {
     expect(badge({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: false } }))
       .toEqual([{ text: ' · perm workspace-write', color: 'warn' }])

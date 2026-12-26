@@ -12,7 +12,12 @@ const [{ default: z }, { defineTool }] = await Promise.all([
   importHostDsh('@deepseek-ai/dsh-tools'),
 ]);
 import { MAX_FORK_PROMPT_CHARS, SOFT_FORK_PROMPT_CHARS, WORKER_ONLY_TOOLS, mainToolSpec } from './src/catalog.js';
-import { MAX_IMAGE_PIN_TOTAL_BYTES, MAX_IMAGE_PINS, runWorker } from './src/worker.js';
+import {
+  MAX_IMAGE_PIN_TOTAL_BYTES,
+  MAX_IMAGE_PINS,
+  READ_ONLY_DISCARD_SUMMARY,
+  runWorker,
+} from './src/worker.js';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from './src/merge.js';
 import { createModifyBatcher, createModifyJoin } from './src/batch.js';
 import { conflictNotice } from './src/conflicts.js';
@@ -22,6 +27,7 @@ import {
   clearSessionState,
   getTrunkLeaf,
   pinContinuation,
+  revokeSessionUnsafe,
 } from './src/state.js';
 import { appendWorkerRecord, createWorkerRecorder } from './src/worker-log.js';
 
@@ -559,8 +565,24 @@ export function apply(ctx, config) {
   // Parallel `modify` workers in one turn settle as a batch: one accepted worktree
   // is applied, several are merged, and only the last joiner waits for it, so a
   // batch never holds a scheduler slot for a sibling that cannot start yet.
+  /** Whether the batch context's live session switched to the read-only preset. */
+  const contextReadOnly = (context) => {
+    try {
+      return typeof context?.isReadOnly === 'function' && context.isReadOnly() === true;
+    } catch {
+      return false;
+    }
+  };
+  /** Non-mutating batch settlement result when read-only refuses the live repository write. */
+  const discardedReadOnlyResult = () => ({
+    changes: [],
+    modified_paths: [],
+    conflicts: [],
+    discarded: 'read-only',
+  });
   const modifyBatches = createModifyBatcher({
     apply: async (workspace, context, meta) => {
+      if (contextReadOnly(context)) return discardedReadOnlyResult();
       // A parallel batch that flushes with one accepted sibling applies it straight to the
       // repository. Capture the pre-batch bytes/modes first, so a straggler that merges
       // later three-way merges against what the siblings all started from instead of the
@@ -582,6 +604,7 @@ export function apply(ctx, config) {
       return { ...applied, modified_path_owners: owners };
     },
     merge: async (workspaces, context, meta) => {
+      if (contextReadOnly(context)) return discardedReadOnlyResult();
       const merged = await mergeModifyWorkspaces(context.repoRoot, workspaces, {
         owners: meta?.owners,
         // What an earlier settlement of this batch already landed: a straggler merges alone,
@@ -615,6 +638,10 @@ export function apply(ctx, config) {
     onLateSettled: (outcome, context) => {
       const sessionId = context?.sessionId;
       if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+      if (outcome?.applied?.discarded === 'read-only') {
+        emitBatchNotice(sessionId, `modify batch discarded: ${READ_ONLY_DISCARD_SUMMARY}`, 'warn');
+        return;
+      }
       const missing = Number(outcome?.missing ?? 0);
       const paths = Array.isArray(outcome?.applied?.modified_paths) ? outcome.applied.modified_paths : [];
       let message;
@@ -652,6 +679,14 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.id;
     if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    // Returning the session's approval policy to `ask` revokes an `Allow for session`
+    // (`+unsafe`) bypass so flagged worker actions are screened again. Listening to the
+    // durable knob event works uniformly for `/permission`, `session/set-permission` and
+    // any future shortcut. Global `--allow-unsafe` config is untouched.
+    if (event?.type === 'approval/policy' && event.data?.policy === 'ask') {
+      revokeSessionUnsafe(sessionId);
+      return;
+    }
     if (event?.type === 'tool/result') {
       // DSH records a `tool/result` for every call of the step, including the ones it
       // never dispatched (a denied approval, a policy refusal, an abort before
@@ -670,7 +705,11 @@ export function apply(ctx, config) {
         expected: modifyCalls.length,
         success: false,
         callId,
-        context: { repoRoot: currentRepoRoot(ctx, session), sessionId },
+        context: {
+          repoRoot: currentRepoRoot(ctx, session),
+          sessionId,
+          isReadOnly: () => sessionIsReadOnly(ctx, session),
+        },
       }).catch(() => {});
       return;
     }
@@ -846,7 +885,11 @@ export function apply(ctx, config) {
           ? Math.max(1, anchor.calls.filter(call => call.name === 'modify').length)
           : 1;
         const batchKey = `${session.id}:${anchor.continuationId}`;
-        const batchContext = { repoRoot: currentRepoRoot(ctx, session), sessionId: session.id };
+        const batchContext = {
+          repoRoot: currentRepoRoot(ctx, session),
+          sessionId: session.id,
+          ...(kind === 'modify' ? { isReadOnly: () => sessionIsReadOnly(ctx, session) } : {}),
+        };
         // The sibling's identity: a batch merge attributes every conflict to the worker
         // whose change caused it, and names it by the task the model asked for.
         const owner = kind === 'modify'
@@ -919,6 +962,7 @@ export function apply(ctx, config) {
             reasoningEffort: model?.reasoningEffort,
             sessionId: session.id,
             authorizer,
+            ...(kind === 'modify' ? { isReadOnly: () => sessionIsReadOnly(ctx, session) } : {}),
             onModifyResult: kind === 'modify' && expectedModify > 1
               ? (workspace, _diff, success) => joinModifyBatch(workspace, success)
               : undefined,

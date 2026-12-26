@@ -1,7 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorkerAuthorizer } from '../src/safety.js';
-import { allowUnsafe, clearSessionState } from '../src/state.js';
+import {
+  addTouchedFiles,
+  allowUnsafe,
+  clearSessionState,
+  getPromptTokens,
+  getTouchedFiles,
+  isContinuationPinned,
+  isUnsafeAllowed,
+  pinContinuation,
+  recordPromptTokens,
+  retireContinuation,
+  revokeSessionUnsafe,
+} from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
 
 /**
@@ -131,4 +143,275 @@ test('the flare-agent plugin publishes its allowUnsafe config on the flare servi
   };
   assert.equal(mount(true).allowUnsafe, true);
   assert.equal(mount(false).allowUnsafe, false);
+});
+
+/** Wait until a predicate holds, yielding macrotasks so queued promises settle. */
+async function until(predicate, message = 'condition') {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return;
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+  }
+  throw new Error(`timed out waiting for ${message}`);
+}
+
+test('approval policy switched to never while screening is pending auto-allows on a trusted endpoint', async () => {
+  const sessionId = 'safety-midscreen-trusted';
+  clearSessionState(sessionId);
+  let policy = 'ask';
+  let releaseScreen;
+  let screenStartedResolve;
+  const screenStarted = new Promise(resolve => { screenStartedResolve = resolve; });
+  const requests = [];
+  const approval = {
+    effectivePolicy: () => policy,
+    async request(req) {
+      requests.push(req);
+      return 'rejected';
+    },
+  };
+  const authorizer = createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? approval
+        : name === 'agents'
+          ? { turnBoundaryOf: () => ({ openTurnStartSeq: 1 }) }
+          : undefined),
+    },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      async screen() {
+        screenStartedResolve();
+        return await new Promise(resolve => { releaseScreen = resolve; });
+      },
+    },
+    config: { safetyEnabled: true, allowUnsafe: false },
+    callId: 'call-midscreen',
+    untrustedEndpoint: () => false,
+  });
+  const pending = authorizer({ kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' });
+  await screenStarted;
+  // The user cycles to danger-full-access (`approval: never`) while screening is in flight.
+  policy = 'never';
+  releaseScreen({ verdict: 'requires_approval', reason: 'low score' });
+  assert.deepEqual(await pending, { ok: true });
+  assert.equal(requests.length, 0, 'no approval is requested once the policy is never');
+  clearSessionState(sessionId);
+});
+
+test('danger-full-access still requires manual approval on an untrusted endpoint even when the policy flips mid-flight', async () => {
+  const sessionId = 'safety-midscreen-untrusted';
+  clearSessionState(sessionId);
+  let policy = 'ask';
+  const requests = [];
+  const approval = {
+    effectivePolicy: () => policy,
+    async request(req) {
+      requests.push(req);
+      return 'rejected';
+    },
+  };
+  const authorizer = createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? approval
+        : name === 'agents'
+          ? { turnBoundaryOf: () => ({ openTurnStartSeq: 1 }) }
+          : undefined),
+    },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: { async screen() { return { verdict: 'requires_approval', reason: 'low score' }; } },
+    config: { safetyEnabled: true, allowUnsafe: false },
+    callId: 'call-midscreen-untrusted',
+    untrustedEndpoint: () => true,
+  });
+  const pending = authorizer({ kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' });
+  // The initial trusted/ask check already ran; the policy flips before the approval lock.
+  policy = 'never';
+  const decision = await pending;
+  assert.equal(decision.ok, false);
+  assert.equal(requests.length, 1, 'the untrusted endpoint must still require manual approval');
+  assert.match(requests[0].reason, /switched Flare endpoint requires manual approval/);
+  assert.match(decision.reason, /approval rejected/);
+  clearSessionState(sessionId);
+});
+
+test('approval policy switched to never while an action waits behind the approval lock auto-allows', async () => {
+  const sessionId = 'safety-lock-race';
+  clearSessionState(sessionId);
+  let policy = 'ask';
+  let releaseFirst;
+  const requests = [];
+  const approval = {
+    effectivePolicy: () => policy,
+    request(req) {
+      requests.push(req);
+      if (requests.length === 1) {
+        return new Promise(resolve => { releaseFirst = () => resolve('allowed-once'); });
+      }
+      // dsh-user-approval resolves every request `rejected` under policy `never`.
+      return Promise.resolve('rejected');
+    },
+  };
+  let screens = 0;
+  const makeAuthorizer = () => createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? approval
+        : name === 'agents'
+          ? { turnBoundaryOf: () => ({ openTurnStartSeq: 1 }) }
+          : undefined),
+    },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      async screen() {
+        screens += 1;
+        return { verdict: 'requires_approval', reason: 'low score' };
+      },
+    },
+    config: { safetyEnabled: true, allowUnsafe: false },
+    callId: 'call-lock-race',
+    untrustedEndpoint: () => false,
+  });
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  const first = makeAuthorizer()(action);
+  await until(() => requests.length === 1, 'first approval request');
+  const second = makeAuthorizer()(action);
+  // Wait until the second action passed its pre-screen `ask` check and is queued on the lock.
+  await until(() => screens === 2, 'second screening');
+  for (let tick = 0; tick < 5; tick += 1) await Promise.resolve();
+  policy = 'never';
+  releaseFirst();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.deepEqual(firstResult, { ok: true });
+  assert.deepEqual(secondResult, { ok: true }, 'the queued action auto-allows inside the lock');
+  assert.equal(requests.length, 1, 'only the first action asked the approval service');
+  clearSessionState(sessionId);
+});
+
+test('revokeSessionUnsafe removes only the session grant', () => {
+  const sessionId = 'safety-revoke-targeted';
+  clearSessionState(sessionId);
+  allowUnsafe(sessionId);
+  addTouchedFiles(sessionId, ['a.txt', 'b.txt']);
+  recordPromptTokens(sessionId, 123, 456);
+  const release = pinContinuation('cont-revoke-targeted');
+  const deleted = [];
+  retireContinuation('cont-revoke-targeted', () => { deleted.push('cont-revoke-targeted'); });
+  try {
+    assert.equal(isUnsafeAllowed(sessionId), true);
+    revokeSessionUnsafe(sessionId);
+    assert.equal(isUnsafeAllowed(sessionId), false);
+    assert.deepEqual([...getTouchedFiles(sessionId)].sort(), ['a.txt', 'b.txt']);
+    assert.deepEqual(getPromptTokens(sessionId), { promptTokens: 123, maxModelLen: 456 });
+    assert.equal(isContinuationPinned('cont-revoke-targeted'), true);
+    assert.deepEqual(deleted, [], 'a pinned continuation is not retired by the grant revoke');
+  } finally {
+    release();
+    assert.deepEqual(deleted, ['cont-revoke-targeted']);
+    clearSessionState(sessionId);
+  }
+});
+
+test('returning approval policy to ask revokes the session grant and screening runs again', async () => {
+  const sessionId = 'safety-policy-ask-revokes';
+  clearSessionState(sessionId);
+  const handlers = new Map();
+  const flareService = {
+    client: { baseURL: 'http://127.0.0.1:8001' },
+    configuredBaseURL: 'http://127.0.0.1:8001',
+    adapter: { async capabilities() { return {}; } },
+    emitWorkerProgress() {},
+  };
+  applyAgent({
+    get: name => (name === 'flare' ? flareService : undefined),
+    on: (name, handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+    systemPrompt: { section() {} },
+    tools: { register() {} },
+  }, {
+    systemPrompt: '',
+    loadAgentsMd: false,
+    progressUpdates: false,
+    safetyEnabled: true,
+    allowUnsafe: false,
+    safetyThreshold: 0.9,
+  });
+  allowUnsafe(sessionId);
+  addTouchedFiles(sessionId, ['a.txt']);
+  let screens = 0;
+  const requests = [];
+  const approval = {
+    effectivePolicy: () => 'ask',
+    async request(req) {
+      requests.push(req);
+      return 'rejected';
+    },
+  };
+  const authorizer = createWorkerAuthorizer({
+    ctx: {
+      get: name => (name === 'approval'
+        ? approval
+        : name === 'agents'
+          ? { turnBoundaryOf: () => ({ openTurnStartSeq: 1 }) }
+          : undefined),
+    },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      async screen() {
+        screens += 1;
+        return { verdict: 'requires_approval', reason: 'low score' };
+      },
+    },
+    config: { safetyEnabled: true, allowUnsafe: false },
+    callId: 'call-ask-again',
+    untrustedEndpoint: () => false,
+  });
+  const action = { kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' };
+  assert.deepEqual(await authorizer(action), { ok: true });
+  assert.equal(screens, 0, 'the session grant bypassed screening before the policy switch');
+  assert.equal(requests.length, 0);
+
+  // The session switches back to a screening preset: approval/policy ask is appended.
+  for (const handler of handlers.get('session/event') ?? []) {
+    handler({ id: sessionId }, { type: 'approval/policy', data: { policy: 'ask' } });
+  }
+  assert.equal(isUnsafeAllowed(sessionId), false);
+  assert.deepEqual([...getTouchedFiles(sessionId)], ['a.txt']);
+  const after = await authorizer(action);
+  assert.equal(after.ok, false);
+  assert.equal(screens, 1, 'screening runs again after the grant is revoked');
+  assert.equal(requests.length, 1, 'a flagged action asks for approval again');
+  assert.equal(isUnsafeAllowed(sessionId), false);
+  clearSessionState(sessionId);
+});
+
+test('revoking the session grant leaves the global allowUnsafe config in force', async () => {
+  const sessionId = 'safety-global-allow-unsafe';
+  clearSessionState(sessionId);
+  allowUnsafe(sessionId);
+  revokeSessionUnsafe(sessionId);
+  let screened = 0;
+  const authorizer = createWorkerAuthorizer({
+    ctx: { get: () => undefined },
+    agent: { id: 'agent', session: { id: sessionId } },
+    sessionId,
+    capabilities: { allow_logprobs: true, model_id: 'm' },
+    screener: {
+      async screen() {
+        screened += 1;
+        return { verdict: 'requires_approval', reason: 'low score' };
+      },
+    },
+    config: { safetyEnabled: true, allowUnsafe: true },
+  });
+  assert.deepEqual(await authorizer({ kind: 'shell_command', command: 'rm -rf /tmp/x', cwd: '.', repo_root: '/repo' }), { ok: true });
+  assert.equal(screened, 0, 'the explicit global config still bypasses screening');
+  clearSessionState(sessionId);
 });

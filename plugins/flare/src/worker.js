@@ -34,6 +34,11 @@ const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
 const MAX_INLINE_DIFF_BYTES = 12 * 1024;
 
+/** Tool-result text for a mutating modify-worker call refused after the session turns read-only. */
+export const READ_ONLY_TOOL_ERROR = 'Refused: session permission mode is read-only.';
+/** Summary when a modify worker discards its overlay because the session turned read-only. */
+export const READ_ONLY_DISCARD_SUMMARY = 'session switched to read-only while the modify worker was running; overlay changes were discarded rather than written to disk';
+
 /** Code points kept of a running worker's trailing reasoning preview. */
 export const WORKER_REASONING_TAIL_CHARS = 512;
 /**
@@ -1088,6 +1093,7 @@ export async function runWorker({
   onModifyResult = undefined,
   sessionId,
   authorizer,
+  isReadOnly = undefined,
   onProgress,
   onSummary,
   onImagePins = undefined,
@@ -1111,6 +1117,14 @@ export async function runWorker({
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
   if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
+  const readOnlyNow = () => {
+    if (kind !== 'modify' || typeof isReadOnly !== 'function') return false;
+    try {
+      return isReadOnly() === true;
+    } catch {
+      return false;
+    }
+  };
   const allowedTools = kind === 'modify' ? modifyAllowedTools(capabilities) : scoutAllowedTools(capabilities);
   const statusLabel = kind === 'audit'
     ? 'ACTIVE READ-ONLY AUDIT TRANSACTION'
@@ -1714,7 +1728,17 @@ export async function runWorker({
         let outcome;
         const toolStartedAt = Date.now();
         try {
-          outcome = await executeWorkspaceTool(workspace, capabilities, call, signal, onShellOutput);
+          if (kind === 'modify'
+            && (call.name === 'write' || call.name === 'edit' || call.name === 'shell')
+            && readOnlyNow()) {
+            outcome = {
+              content: READ_ONLY_TOOL_ERROR,
+              summary: `${call.name} (read-only)`,
+              isError: true,
+            };
+          } else {
+            outcome = await executeWorkspaceTool(workspace, capabilities, call, signal, onShellOutput);
+          }
         } catch (error) {
           // The call threw: its row reports the failure instead of a spinner that never ends.
           finishToolProgress(round + 1, toolId, call.name, toolSummary, {
@@ -1856,6 +1880,12 @@ export async function runWorker({
       };
     }
     if (kind === 'modify') {
+      /** Discard the overlay without touching the live repository after a read-only switch. */
+      const discardReadOnly = async () => {
+        if (onModifyResult !== undefined) await onModifyResult(workspace, undefined, false);
+        completion = { outcome: 'failed', reason: READ_ONLY_DISCARD_SUMMARY };
+        return `success: false\nSummary: ${READ_ONLY_DISCARD_SUMMARY}\n\n[0 file changes were applied to the repository; overlay changes were discarded]`;
+      };
       // A worker that ran out of rounds keeps the work it already completed: the overlay
       // is applied and reported through the accepted-change path below (diff, changed
       // files, conflicts, batch join), while the result still opens with
@@ -1876,6 +1906,7 @@ export async function runWorker({
       }
       const partial = workerReturn.partial === true;
       if (diff !== undefined) {
+        if (readOnlyNow()) return await discardReadOnly();
         if (sessionId !== undefined) addTouchedFiles(sessionId, diff.files.map(file => file.rel_path));
         // The batch merge reports its conflicts back through the join; only the last
         // joiner awaits it, so only that sibling sees them.
@@ -1889,6 +1920,10 @@ export async function runWorker({
         const applied = onModifyResult !== undefined
           ? await onModifyResult(workspace, diff, true)
           : await workspace.applyToRepo();
+        if (applied?.discarded === 'read-only') {
+          completion = { outcome: 'failed', reason: READ_ONLY_DISCARD_SUMMARY };
+          return `success: false\nSummary: ${READ_ONLY_DISCARD_SUMMARY}\n\n[0 file changes were applied to the repository; overlay changes were discarded]`;
+        }
         // An early joiner gets `undefined` back: its worktree is queued with the batch
         // and applied only when the last sibling reports, so its result must not imply
         // the repository already holds the change.

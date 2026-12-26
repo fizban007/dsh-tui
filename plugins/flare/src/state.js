@@ -47,6 +47,16 @@ export function isUnsafeAllowed(sessionId) {
   return allowUnsafeSessions.has(sessionId);
 }
 
+/**
+ * Drop one session's `Allow for session` (`+unsafe`) grant without touching any other
+ * per-session state — continuations, pins, touched files and approval locks survive.
+ * Called when the session's approval policy returns to `ask`, so flagged worker actions
+ * are screened again instead of inheriting a bypass from a previous full-access period.
+ */
+export function revokeSessionUnsafe(sessionId) {
+  if (typeof sessionId === 'string' && sessionId.length > 0) allowUnsafeSessions.delete(sessionId);
+}
+
 export function clearSessionState(sessionId) {
   promptTokensBySession.delete(sessionId);
   touchedFilesBySession.delete(sessionId);

@@ -366,6 +366,12 @@ export function createWorkerAuthorizer({
           reason: 'switched Flare endpoint requires manual approval (active server differs from configured endpoint)',
         }
       : await screener.screen(action, capabilities, signal);
+    // The approval policy can switch while SystemOne screening is in flight (for
+    // example Alt+Tab to danger-full-access). Re-read it here so a full-access
+    // switch auto-allows instead of falling through to `approval.request`, which
+    // dsh-user-approval auto-rejects under `never`. An untrusted endpoint still
+    // requires manual approval: `!untrusted` is mandatory for the auto-allow.
+    if (!untrusted && approvalPolicyIsNever(approval, agent)) return { ok: true };
     if (verdict.verdict === 'safe') return { ok: true };
     // No open turn: `approval.request()` would throw (the audit pair must be
     // turn-enclosed), so there is nothing to ask. A `/btw` side question
@@ -383,6 +389,11 @@ export function createWorkerAuthorizer({
     }
     return withApprovalLock(sessionId, async () => {
       if (!untrusted && isUnsafeAllowed(sessionId)) return { ok: true };
+      // Re-read inside the lock too: an action queued behind another pending
+      // approval can observe the policy switch to `never` while it waits. Asking
+      // under `never` would be auto-rejected by dsh-user-approval instead of
+      // auto-allowing; `!untrusted` keeps a switched (hostile) endpoint manual.
+      if (!untrusted && approvalPolicyIsNever(approval, agent)) return { ok: true };
       let outcome;
       try {
         // The screened action as structured fields: attached to the request itself (for a
