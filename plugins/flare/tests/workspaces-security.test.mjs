@@ -620,3 +620,314 @@ test('changedFiles never runs a repository-configured core.fsmonitor command', a
     await fs.rm(bin, { recursive: true, force: true });
   }
 });
+
+test('a linked worktree gitdir is bind-mounted read-only inside the overlay shell (v0.6.4 H06)', async (t) => {
+  const main = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-wt-main-')));
+  const linkedParent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-wt-linked-')));
+  const linked = path.join(linkedParent, 'wt');
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(main, 'a'), 'old\n');
+    git(main, ['init', '-q']);
+    git(main, ['add', '-A']);
+    git(main, ['commit', '-qm', 'init']);
+    git(main, ['worktree', 'add', '--detach', '-q', linked, 'HEAD']);
+
+    // The linked worktree's own gitdir (with its index) lives outside the checkout root.
+    const gitDirFile = await fs.readFile(path.join(linked, '.git'), 'utf8');
+    const gitDir = path.resolve(linked, /^gitdir:\s*(.+)$/m.exec(gitDirFile)[1].trim());
+    const indexPath = path.join(gitDir, 'index');
+    const indexBefore = await fs.readFile(indexPath);
+
+    for (const readOnly of [false, true]) {
+      const workspace = makeWorkspace(linked, { readOnly });
+      if (!(await requireOverlayShell(t, workspace))) return;
+
+      // Read-only git commands still work against the read-only metadata.
+      const status = await workspace.shell('git rev-parse --abbrev-ref HEAD && git show :a', '.', 30);
+      assert.equal(status.isError, false, `readOnly=${readOnly}: read-only git commands must work: ${status.content}`);
+      assert.match(status.content, /old/);
+
+      // Staging writes the linked worktree index: it must fail on the read-only metadata.
+      const staged = await workspace.shell('echo A > a && git add a', '.', 30);
+      assert.equal(staged.isError, true, `readOnly=${readOnly}: staging must fail (${staged.content})`);
+      assert.deepEqual(await fs.readFile(indexPath), indexBefore,
+        `readOnly=${readOnly}: the live linked worktree index is untouched`);
+      await workspace.dispose();
+    }
+
+    assert.deepEqual(await fs.readFile(indexPath), indexBefore, 'the live linked worktree index stays untouched after disposal');
+    assert.equal(git(linked, ['show', ':a']), 'old\n', 'the staged blob in the linked worktree is still the committed one');
+    assert.equal(await fs.readFile(path.join(linked, 'a'), 'utf8'), 'old\n', 'the linked worktree file is untouched');
+  } finally {
+    await fs.rm(main, { recursive: true, force: true });
+    await fs.rm(linkedParent, { recursive: true, force: true });
+  }
+});
+
+test('a diverged branch keeps the user commit and saves the worker commit to a recovery ref (v0.6.4 H07)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-refs-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    await fs.writeFile(path.join(repo, 'b'), 'b=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const branch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
+    assert.ok(workerOid !== undefined, `worker commit id captured: ${worker.content}`);
+
+    // The user commits on the same branch while the worker ran, and leaves an unstaged draft.
+    await fs.writeFile(path.join(repo, 'b'), 'b=user\n');
+    git(repo, ['commit', '-qam', 'user work']);
+    const userTip = git(repo, ['rev-parse', 'HEAD']).trim();
+    await fs.writeFile(path.join(repo, 'draft.txt'), 'draft\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), userTip, 'the user commit tip is never overwritten');
+    assert.match(git(repo, ['reflog']), /user work/, 'the user reflog is kept');
+    const conflict = applied.conflicts.find(entry => entry.rel === `.git/refs/heads/${branch}`);
+    assert.ok(conflict !== undefined, `a structural conflict names the diverged ref: ${JSON.stringify(applied.conflicts)}`);
+    assert.equal(conflict.kind, 'structural');
+    const recovery = conflict.candidates.find(candidate => candidate.startsWith('refs/flare-conflicts/'))
+      ?? /refs\/flare-conflicts\/\S+/.exec(conflict.reason)?.[0];
+    assert.ok(recovery !== undefined, `the recovery ref is reported: ${conflict.reason}`);
+    assert.match(conflict.reason, new RegExp(`${branch}`), 'the conflict names the diverged ref');
+    assert.equal(git(repo, ['rev-parse', recovery]).trim(), workerOid, 'the worker commit is reachable via the recovery ref');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a worker commit advances the branch and appends to the reflog when the branch did not move (v0.6.4 H07)', async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-refs-ok-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=old\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'init']);
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+
+    const worker = await workspace.shell(
+      'echo a-new > a && git add a && git -c user.name=w -c user.email=w@w commit -qm worker && echo "OID:$(git rev-parse HEAD)"',
+      '.', 30,
+    );
+    assert.equal(worker.isError, false, worker.content);
+    const workerOid = /OID:([0-9a-f]{40})/.exec(worker.content)?.[1];
+    assert.ok(workerOid !== undefined, `worker commit id captured: ${worker.content}`);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/refs/')),
+      [],
+      'a non-diverged branch advances with no ref conflict',
+    );
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim(), workerOid, 'the branch tip is the worker commit');
+    const reflog = git(repo, ['reflog']);
+    assert.match(reflog, /init/, 'the prior reflog entry is preserved');
+    assert.match(reflog, /flare worker apply/, 'Git appends the new reflog entry');
+    assert.equal(await fs.readFile(path.join(repo, 'a'), 'utf8'), 'a-new\n', 'the committed file content lands');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A repository with `a` and `b` committed, plus the `git` runner the git-index tests use.
+ * @param {string} repo
+ */
+async function initIndexRepo(repo) {
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
+  await fs.writeFile(path.join(repo, 'a'), 'old a\n');
+  await fs.writeFile(path.join(repo, 'b'), 'old b\n');
+  git(repo, ['init', '-q']);
+  git(repo, ['add', '-A']);
+  git(repo, ['commit', '-qm', 'init']);
+  return git;
+}
+
+/**
+ * Stage the worker's `a` into the workspace's own copy of the git index, the way a worker's
+ * `git add a` inside its overlay leaves it in the upper layer.
+ * @param {string} repo
+ * @param {any} workspace
+ */
+async function stageOverlayIndex(repo, workspace) {
+  const workerIndex = path.join(workspace.upper, '.git', 'index');
+  await fs.mkdir(path.dirname(workerIndex), { recursive: true });
+  await fs.copyFile(path.join(repo, '.git', 'index'), workerIndex);
+  await fs.writeFile(path.join(workspace.upper, 'a'), 'worker a\n');
+  execFileSync('git', ['--git-dir', path.join(repo, '.git'), '--work-tree', workspace.upper, 'add', 'a'], {
+    cwd: repo,
+    env: { ...process.env, GIT_INDEX_FILE: workerIndex },
+  });
+  return workerIndex;
+}
+
+/** Whether a path exists (lstat, so a dangling symlink still counts). */
+async function pathExists(target) {
+  try {
+    await fs.lstat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('applyToRepo respects a .git/index.lock held by another git process (v0.6.4 H08)', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-lock-')));
+  try {
+    await initIndexRepo(repo);
+    const workspace = makeWorkspace(repo);
+    const workerIndex = await stageOverlayIndex(repo, workspace);
+    const indexDest = path.join(repo, '.git', 'index');
+    const lockPath = path.join(repo, '.git', 'index.lock');
+    const liveBefore = await fs.readFile(indexDest);
+    await fs.writeFile(lockPath, 'foreign-lock');
+
+    const applied = await workspace.applyToRepo();
+
+    assert.deepEqual(await fs.readFile(indexDest), liveBefore, 'the live index is untouched while the lock is held');
+    assert.equal(await fs.readFile(lockPath, 'utf8'), 'foreign-lock', 'the foreign lock is never removed or rewritten');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
+    assert.ok(conflict !== undefined, `a staging conflict is reported: ${JSON.stringify(applied.conflicts)}`);
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /\.git\/index\.lock is held by another git process/);
+    assert.deepEqual(conflict.candidates, ['.git/index.conflict']);
+    assert.deepEqual(
+      await fs.readFile(path.join(repo, '.git', 'index.conflict')),
+      await fs.readFile(workerIndex),
+      "the worker's staged index is preserved as the conflict candidate",
+    );
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a clean staged index lands through .git/index.lock and leaves no lock behind (v0.6.4 H08)', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-clean-')));
+  try {
+    const git = await initIndexRepo(repo);
+    const workspace = makeWorkspace(repo);
+    await stageOverlayIndex(repo, workspace);
+
+    const applied = await workspace.applyToRepo();
+
+    assert.equal(git(repo, ['show', ':a']), 'worker a\n', 'the staged blob lands through the lock rename');
+    assert.equal(applied.conflicts.some(entry => entry.rel === '.git/index'), false);
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray lock file is left behind');
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.conflict')), false, 'no candidate is written on a clean apply');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a concurrent staging is detected under the lock and the live index stays intact (v0.6.4 H08)', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-race-')));
+  try {
+    const git = await initIndexRepo(repo);
+    const workspace = makeWorkspace(repo);
+    const workerIndex = await stageOverlayIndex(repo, workspace);
+
+    // The user stages `b` in the live repository while the worker is still running, then
+    // keeps editing `b` unstaged.
+    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
+    git(repo, ['add', 'b']);
+    await fs.writeFile(path.join(repo, 'b'), 'later draft\n');
+    const liveBefore = await fs.readFile(path.join(repo, '.git', 'index'));
+
+    const applied = await workspace.applyToRepo();
+
+    assert.deepEqual(await fs.readFile(path.join(repo, '.git', 'index')), liveBefore, 'the live index is preserved byte for byte');
+    assert.equal(git(repo, ['show', ':b']), 'staged only\n', 'the user staging survives');
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray lock file is left behind');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.deepEqual(conflict.candidates, ['.git/index.conflict']);
+    assert.deepEqual(
+      await fs.readFile(path.join(repo, '.git', 'index.conflict')),
+      await fs.readFile(workerIndex),
+      "the worker's index is preserved as the candidate",
+    );
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('an exhausted .git/index.conflict.1..100 falls back to a unique random candidate (v0.6.4 L03)', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-suffix-')));
+  try {
+    const git = await initIndexRepo(repo);
+    const workspace = makeWorkspace(repo);
+    const workerIndex = await stageOverlayIndex(repo, workspace);
+    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
+    git(repo, ['add', 'b']);
+    await fs.writeFile(path.join(repo, '.git', 'index.conflict'), 'taken\n');
+    for (let attempt = 1; attempt <= 100; attempt += 1) {
+      await fs.writeFile(path.join(repo, '.git', `index.conflict.${attempt}`), 'taken\n');
+    }
+
+    const applied = await workspace.applyToRepo();
+
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.candidates.length, 1, 'the worker index is preserved under a unique candidate');
+    assert.match(conflict.candidates[0], /^\.git\/index\.conflict\.[0-9a-f]{12}$/);
+    assert.deepEqual(
+      await fs.readFile(path.join(repo, conflict.candidates[0])),
+      await fs.readFile(workerIndex),
+      'the unique candidate carries the worker index bytes',
+    );
+    assert.equal(await fs.readFile(path.join(repo, '.git', 'index.conflict'), 'utf8'), 'taken\n', 'numbered slots stay untouched');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('applyToRepo reports unpreserved when a conflicted index cannot be preserved (v0.6.4 L03)', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-idx-unpreserved-')));
+  const realWriteFile = fs.writeFile;
+  try {
+    const git = await initIndexRepo(repo);
+    const workspace = makeWorkspace(repo);
+    await stageOverlayIndex(repo, workspace);
+    await fs.writeFile(path.join(repo, 'b'), 'staged only\n');
+    git(repo, ['add', 'b']);
+    const liveBefore = await fs.readFile(path.join(repo, '.git', 'index'));
+
+    // Every candidate write fails (as a full disk would): nothing can preserve the worker index.
+    fs.writeFile = async (target, data, options) => {
+      if (String(target).includes('index.conflict')) {
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      }
+      return realWriteFile.call(fs, target, data, options);
+    };
+    let applied;
+    try {
+      applied = await workspace.applyToRepo();
+    } finally {
+      fs.writeFile = realWriteFile;
+    }
+
+    assert.equal(applied.unpreserved, true, 'unpreserved is propagated so the overlay is retained');
+    assert.deepEqual(await fs.readFile(path.join(repo, '.git', 'index')), liveBefore, 'the live index is untouched');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/index');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.deepEqual(conflict.candidates, [], 'no candidate could be written');
+    assert.equal(await pathExists(path.join(repo, '.git', 'index.lock')), false, 'no stray lock file is left behind');
+  } finally {
+    fs.writeFile = realWriteFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
