@@ -12,7 +12,6 @@ function initialState(): UiStoreState {
     pendingPickerToken: null,
     pendingPickerSeq: 0,
     previewTheme: undefined,
-    panel: undefined,
     question: undefined,
     approvalChoice: { id: undefined, index: 0 },
     approvalInspect: { id: undefined, open: false, scroll: 0 },
@@ -60,12 +59,21 @@ describe('createUiStore', () => {
     expect(calls).toBe(1)
   })
 
-  it('writes silently for render-time reconciliation without notifying', () => {
+  it('keeps the bottom-panel write outside the snapshot without notifying', () => {
     const store = createUiStore(initialState())
     let calls = 0
     store.subscribe(() => { calls += 1 })
-    store.setSilent(prev => ({ ...prev, panel: 'picker' }))
-    expect(store.get().panel).toBe('picker')
+    const before = store.get()
+    expect(store.getPanel()).toBeUndefined()
+    store.setPanel('picker')
+    expect(store.getPanel()).toBe('picker')
+    // The snapshot reference and its identity are untouched by a panel write, so a render
+    // can record the painted panel without perturbing `useSyncExternalStore`.
+    expect(store.get()).toBe(before)
+    expect(calls).toBe(0)
+    store.setPanel(undefined)
+    expect(store.getPanel()).toBeUndefined()
+    expect(store.get()).toBe(before)
     expect(calls).toBe(0)
   })
 })

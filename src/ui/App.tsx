@@ -562,7 +562,6 @@ export function App({
     pendingPickerToken: null,
     pendingPickerSeq: 0,
     previewTheme: undefined,
-    panel: undefined,
     question: undefined,
     approvalChoice: { id: undefined, index: 0 },
     approvalInspect: { id: undefined, open: false, scroll: 0 },
@@ -704,14 +703,6 @@ export function App({
     }))
   }
   /**
-   * Write the bottom-panel mirror without scheduling a render: it only tells mouse
-   * hit-testing which view owns the bottom rows, so a silent write matches the old ref
-   * semantics and never repaints by itself (Round-4 T04).
-   */
-  const setPanelSilent = (panel: BottomPanel | undefined): void => {
-    ui.setSilent(prev => prev.panel === panel ? prev : { ...prev, panel })
-  }
-  /**
    * The palette the open `/theme` picker highlights, previewed live on the next frame
    * without ever reaching disk: `Enter` commits it through `applyTheme`, while `Esc`,
    * closing or replacing the picker, or a session switch drops it so the committed `themePref`
@@ -756,7 +747,7 @@ export function App({
       // bottom-row hit-testing stays off until then (Round-4 T04). A closing `/theme` picker
       // drops its live preview: the committed palette repaints.
       pickerPress.current = undefined
-      setPanelSilent(undefined)
+      ui.setPanel(undefined)
       ui.set(prev => ({
         ...prev,
         pickerGen: prev.pickerGen + 1,
@@ -777,7 +768,7 @@ export function App({
       pickerPress.current = undefined
       // The picker owns the bottom rows from this instant, before the frame paints: a mouse
       // event in the same tick must not hit the menu the picker is replacing (Round-4 T04).
-      setPanelSilent('picker')
+      ui.setPanel('picker')
     } else if (previous.filter !== resolved.filter) {
       // Editing the filter changes which row sits on which line: a press armed on the list
       // before the edit would name another row at its release cell, so it ends here in the
@@ -818,8 +809,14 @@ export function App({
   const setApprovalInspectState = (next: ApprovalInspect): void => {
     ui.set(prev => ({ ...prev, approvalInspect: next }))
   }
-  const approvalInspect = uiState.approvalInspect.open
-  const approvalInspectScroll = uiState.approvalInspect.scroll
+  /**
+   * The `v` inspect view this frame paints, derived purely from the snapshot and gated on the
+   * approval request the controller is asking about right now: an approval that was replaced
+   * or dismissed paints the normal modal until the new request opens its own inspect view.
+   */
+  const renderedApprovalId = state.pendingApproval?.id
+  const approvalInspect = uiState.approvalInspect.id === renderedApprovalId && uiState.approvalInspect.open
+  const approvalInspectScroll = approvalInspect ? uiState.approvalInspect.scroll : 0
   /**
    * The wrapped preview-row count of the last painted approval modal: the `v` view only
    * opens when there are rows to inspect, and both dispatch paths read the same count.
@@ -917,7 +914,7 @@ export function App({
    * mirror again.
    */
   const beginPanelTransition = (panel: BottomPanel | undefined): void => {
-    setPanelSilent(panel)
+    ui.setPanel(panel)
     invalidatePointerPresses()
   }
   const busySince = useRef<number | undefined>(undefined)
@@ -1086,7 +1083,7 @@ export function App({
     // A session switch closes every view (search, help, pickers, the diff overlay) at once:
     // bottom-row hit-testing stays off until the new session's first frame paints
     // (Round-4 T04).
-    setPanelSilent(undefined)
+    ui.setPanel(undefined)
     // A `/theme` preview belongs to the session it was opened in: the picker closes and
     // the preview drops, so the new session paints the committed palette with no write.
     setPreviewTheme(undefined)
@@ -1122,11 +1119,21 @@ export function App({
     pruneUnusedPills(composer, pasteStore.current)
   }, [state.sessionId])
   useEffect(() => {
-    // The selection itself resets synchronously in the render body (`approvalChoice`), so a
-    // key that arrives before this effect can never act on the previous request's row. The
-    // inspect view resets through the same store snapshot in the render body and here, so the
-    // synchronous mirror and the painted state always agree.
-    setApprovalInspectState({ id: state.pendingApproval?.id, open: false, scroll: 0 })
+    // A replaced or dismissed approval ends the previous request's state: a press armed on its
+    // rows belongs to that request (the rows of the replacement are a different target even
+    // where they line up, Round-4 T03), and both the selected row and the `v` inspect view
+    // reset to the new request. Every synchronous key and pointer handler gates on the live
+    // approval id (`liveApprovalId`), so a key arriving before this effect still sees row 0
+    // and a closed inspect view without any snapshot write during render.
+    const id = state.pendingApproval?.id
+    pickerPress.current = undefined
+    ui.set(prev => prev.approvalChoice.id === id && prev.approvalInspect.id === id
+      ? prev
+      : {
+          ...prev,
+          approvalChoice: { id, index: 0 },
+          approvalInspect: { id, open: false, scroll: 0 },
+        })
   }, [state.pendingApproval])
   useEffect(() => {
     // A failed startup `--resume <id>` or `-c` hands the prompt typed while connecting back
@@ -2541,20 +2548,6 @@ export function App({
 
   // ---- what the screen shows (computed before keys so handlers see the same layout) ----------------------------- //
   const approval = state.pendingApproval
-  // Sync the approval selection before anything reads or paints it: a different request
-  // starts on its own first row, and a repaint already queued by the effect below can never
-  // carry the previous request's row over (re-audit R01).
-  if (ui.get().approvalChoice.id !== approval?.id) {
-    ui.setSilent(prev => ({ ...prev, approvalChoice: { id: approval?.id, index: 0 } }))
-    // A press armed on the previous approval's rows belongs to that request: the rows of
-    // the replacement are a different target even where they line up (Round-4 T03).
-    pickerPress.current = undefined
-  }
-  // The inspect view belongs to one request: a replaced or dismissed approval closes it
-  // synchronously, before any key in the same tick can read the previous request's view.
-  if (ui.get().approvalInspect.id !== approval?.id) {
-    ui.setSilent(prev => ({ ...prev, approvalInspect: { id: approval?.id, open: false, scroll: 0 } }))
-  }
   /**
    * The id of the approval the controller is asking about *right now*. A key handled in the
    * same tick as a replaced or newly arrived approval still closes over the previous
@@ -2634,7 +2627,11 @@ export function App({
           ...(approvalView?.extraChoices ?? []),
           { label: 'Reject', value: 'rejected' },
         ],
-        index: ui.get().approvalChoice.index, filter: '', filterable: false,
+        // The painted row comes from the snapshot only when it belongs to this request: an
+        // approval that just replaced another starts on its own first row even before the
+        // resetting effect runs (re-audit R01).
+        index: uiState.approvalChoice.id === approval.id ? uiState.approvalChoice.index : 0,
+        filter: '', filterable: false,
       }
     : picker === undefined
       ? undefined
@@ -2862,9 +2859,10 @@ export function App({
   /**
    * This frame is the view that now owns the bottom rows: whatever transition ran while it
    * was being built is committed, so bottom-row hit-testing is live again (Round-4 T04).
-   * The write is silent — it repaints nothing by itself, exactly like the old ref mirror.
+   * `panel` lives outside the snapshot, so this write repaints nothing and keeps the
+   * `useSyncExternalStore` snapshot reference stable across render and commit.
    */
-  setPanelSilent(bottomPanel)
+  ui.setPanel(bottomPanel)
   const bottomLines: RenderedLine[] = bottomPanel === 'picker'
     ? []
     : bottomPanel === 'search'
@@ -3184,7 +3182,7 @@ export function App({
      * a press or release arriving before the repaint finds the mirror disagreeing with the
      * painted panel and hits nothing until a frame painted the new view (Round-4 T04).
      */
-    const panelHit = ui.get().panel === bottomPanel
+    const panelHit = ui.getPanel() === bottomPanel
     const direction = wheelDirection(event.button)
     if (diffOverlay !== undefined) {
       // The overlay owns the wheel while it is open: it scrolls the diff, nothing else.
@@ -3823,11 +3821,11 @@ export function App({
       return
     }
     // Help and search own the keyboard from the synchronous panel mirror, not the painted
-    // `helpOpen`/`searchOpen` state: `?` and `Ctrl+F` record their panel in `ui.get().panel` in
+    // `helpOpen`/`searchOpen` state: `?` and `Ctrl+F` record their panel in `ui.getPanel()` in
     // the same tick, so a coalesced chunk (`Ctrl+F`, `↓`, `Enter` — or `?`, `Enter`) is
     // handled by the panel it opened instead of falling through to the composer, where it
     // would run a `!shell` command or submit the draft (v0.6.4 H02).
-    const panelNow = ui.get().panel
+    const panelNow = ui.getPanel()
     if (panelNow === 'help') {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setHelpPage(page => Math.max(0, page - 1)); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { setHelpPage(page => Math.min(helpGrid.pages - 1, page + 1)); return }
@@ -4233,10 +4231,10 @@ export function App({
   // here: pasting a literal `11;rgb:0/0/0` (or a DA1 fragment) lands verbatim in the draft.
   usePaste((text) => {
     const pasted = normalizePaste(text)
-    // The panel that owns the bottom rows is the one recorded synchronously (`ui.get().panel`),
+    // The panel that owns the bottom rows is the one recorded synchronously (`ui.getPanel()`),
     // not the one this frame painted: a coalesced `?` + paste in one chunk must not edit the
     // composer beneath the help grid (v0.6.5 N01, the same synchronous seam as H02).
-    if (pasted.length === 0 || ui.get().panel === 'help' || diffOverlay !== undefined) return
+    if (pasted.length === 0 || ui.getPanel() === 'help' || diffOverlay !== undefined) return
     // An async picker opener has an RPC in flight (v0.6.6 G01): until it resolves the paste
     // belongs to neither a picker nor the composer, so it is consumed rather than folded into
     // an unsent draft or an unsent `!shell` (a painted approval modal still takes its keys).
@@ -4260,7 +4258,7 @@ export function App({
       // A painted picker whose live instance was already closed: the paste belongs to neither.
       return
     }
-    if (ui.get().panel === 'search') {
+    if (ui.getPanel() === 'search') {
       // A paste joins the query on one line, the same way a picker's filter takes it.
       updateSearch(ui.get().search.query + pasted.replace(/\s+/g, ' '))
       return

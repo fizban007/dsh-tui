@@ -100,7 +100,6 @@ export interface UiStoreState {
   pendingPickerToken: number | null
   pendingPickerSeq: number
   previewTheme: ThemePreference | undefined
-  panel: BottomPanel | undefined
   question: QuestionFlow | undefined
   approvalChoice: ApprovalChoice
   approvalInspect: ApprovalInspect
@@ -121,18 +120,28 @@ export interface UiStore {
   /** Shallow-merge a partial snapshot through {@link set}. */
   patch(partial: Partial<UiStoreState>): UiStoreState
   /**
-   * Replace the snapshot without notifying subscribers: a render-time reconciliation
-   * (the painted `bottomPanel`, an approval-id reset) behaves like a ref write and must not
-   * schedule a render of its own.
+   * The view that owns the bottom rows, readable synchronously by mouse hit-testing and the
+   * `useInput`/`usePaste` panel guards. It lives outside the snapshot on purpose: JSX always
+   * recomputes `bottomPanel` from the painted frame, so a synchronous write here (a panel
+   * transition before the repaint, the painted panel after it) must never allocate a new
+   * snapshot during render or schedule a render of its own.
    */
-  setSilent(next: UiStoreState | ((prev: UiStoreState) => UiStoreState)): UiStoreState
-  /** Subscribe to snapshot changes; returns the unsubscribe function. */
+  getPanel(): BottomPanel | undefined
+  /** Record the bottom-row owner synchronously without touching the snapshot or subscribers. */
+  setPanel(panel: BottomPanel | undefined): void
+  /**
+   * Subscribe to snapshot changes; returns the unsubscribe function.
+   *
+   * `get` returns a stable reference between writes, satisfying React's
+   * `useSyncExternalStore` snapshot contract across render and commit.
+   */
   subscribe(listener: () => void): () => void
 }
 
 /** Create a synchronous UI store seeded with the mount's initial snapshot. */
 export function createUiStore(initial: UiStoreState): UiStore {
   let state = initial
+  let panel: BottomPanel | undefined
   const listeners = new Set<() => void>()
   const apply = (next: UiStoreState | ((prev: UiStoreState) => UiStoreState)): UiStoreState => {
     const resolved = typeof next === 'function' ? next(state) : next
@@ -154,8 +163,11 @@ export function createUiStore(initial: UiStoreState): UiStore {
     patch(partial): UiStoreState {
       return this.set(prev => ({ ...prev, ...partial }))
     },
-    setSilent(next): UiStoreState {
-      return apply(next)
+    getPanel(): BottomPanel | undefined {
+      return panel
+    },
+    setPanel(next): void {
+      panel = next
     },
     subscribe(listener): () => void {
       listeners.add(listener)
