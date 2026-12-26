@@ -672,6 +672,8 @@ const STREAM_LOOKBACK_FLOOR = 64
 const STREAM_COARSE_WINDOW = 256
 const ALNUM_START = /^[A-Za-z0-9]/
 const STREAM_DELIMITER = /[\s"']/
+/** The delimiter that ends a suppressed unresolved candidate: whitespace (v0.6.5 review). */
+const STREAM_WHITESPACE = /\s/
 
 function longestSecret(secrets: readonly string[]): number {
   let longest = 0
@@ -690,6 +692,10 @@ function tokenCouldBecomeMatch(token: string): boolean {
       || code === 59 || code === 37 || code === 47 || code === 92) return true
   }
   if (token.charCodeAt(0) === 46 || token.charCodeAt(0) === 91) return true // `.`/`[` path or link prefixes
+  // A scheme-less `www.` host is a path-like prefix (`www.h.com/cb?code=…`, see
+  // {@link PATH_PREFIX}): its query names are redacted only while that prefix is intact, so
+  // the token cannot be cut down to a lookback tail mid-host (v0.6.5 review).
+  if (length >= 4 && /^www\./i.test(token)) return true
   let index = 0
   for (;;) {
     for (const prefix of TOKEN_SHAPE_PREFIXES) {
@@ -742,11 +748,24 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
   let cont: StreamContinuation | undefined
   let activeHold = false
   let suppress = false
+  /** What ends the current suppression: whitespace, or quotes too for a quoted Bearer header. */
+  let suppressDelimiter = STREAM_WHITESPACE
 
-  /** Redact an over-long unresolved candidate, emit its safe form once and suppress the rest. */
-  const overflowAmbiguous = (out: string, current: readonly string[]): string => {
-    const redacted = redactSecrets(pending, current)
-    out += redacted === pending ? '[redacted]' : redacted
+  /**
+   * Redact an over-long unresolved candidate: emit one `[redacted]` for the whole ambiguous
+   * region and suppress the rest of the token until its delimiter (v0.6.5 N15 review).
+   *
+   * The marker is unconditional: `redactSecrets(pending)` can leave the unresolved tail
+   * verbatim when an earlier substring matched (`https://user:sk-1234567890.MY_REAL_PASS_…`
+   * redacts only `sk-…`), which would emit the rest of the candidate unredacted. And
+   * suppression ends at whitespace, never at a quote: a `"` inside a URL userinfo
+   * (`https://user:…"SECRET@host`) is part of the authority, not a boundary. Only a quoted
+   * `Authorization: Bearer …` header may stop at its closing quote, matching the header
+   * pattern's own `[^\s"']+` token class.
+   */
+  const overflowAmbiguous = (out: string): string => {
+    suppressDelimiter = /^["']?authorization/i.test(pending) ? STREAM_DELIMITER : STREAM_WHITESPACE
+    out += '[redacted]'
     pending = ''
     cont = undefined
     activeHold = false
@@ -763,20 +782,21 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
         // Coarse accumulation while an active candidate is unfinished: the only character
         // that can end or resolve it is a delimiter, and the only other exit is the cap.
         if (!STREAM_DELIMITER.test(chunk)) {
-          if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out, secrets())
+          if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out)
           return out
         }
         activeHold = false
       }
       for (;;) {
         if (suppress) {
-          const delimiter = STREAM_DELIMITER.exec(pending)
+          const delimiter = suppressDelimiter.exec(pending)
           if (delimiter === null) {
             pending = ''
             return out
           }
           pending = pending.slice(delimiter.index)
           suppress = false
+          suppressDelimiter = STREAM_WHITESPACE
           activeHold = false
           cont = undefined
           continue
@@ -801,7 +821,7 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
         if (cut > 0 && !boundedInactive) cut = avoidMatchSplits(pending, cut, current)
         if (cut <= 0) {
           if (pending.length > STREAM_COARSE_WINDOW) {
-            if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out, current)
+            if (pending.length > MAX_STREAM_AMBIGUOUS_BYTES) return overflowAmbiguous(out)
             activeHold = true
           }
           return out
@@ -834,6 +854,7 @@ export function createStreamingSecretRedactor(secrets: () => readonly string[]):
       pending = ''
       cont = undefined
       suppress = false
+      suppressDelimiter = STREAM_WHITESPACE
       activeHold = false
       return out
     },

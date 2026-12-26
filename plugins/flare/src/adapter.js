@@ -363,11 +363,63 @@ export function answerConstraintFor(format) {
 /** Rule names that denote whitespace in the Lark grammars flare deployments use. */
 const LARK_WHITESPACE_RULES = /^_?(?:WS|WS_INLINE|WHITESPACE|SPACE|NL|NEWLINE)$/i;
 
-/** Every character a whitespace-only regular expression literal may contain. */
-const LARK_WHITESPACE_REGEX_CHARS = new Set([
-  '\\', 's', 't', 'n', 'r', 'f', 'v', ' ', '\t', '[', ']', '*', '+', '?', '{', '}', ',',
-  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '^', '$', '(',
+/**
+ * Punctuation a whitespace-only regular expression literal may contain: character-class
+ * brackets, quantifiers, groups and anchors. Letters are never syntax here — a whitespace
+ * escape is recognised only after its backslash (`\s`, `\t`, `\n`, `\r`, `\f`, `\v`), so a
+ * bare `fn` or `ok` can never pass as whitespace (v0.6.5 review).
+ */
+const LARK_WHITESPACE_REGEX_SYNTAX = new Set([
+  '[', ']', '*', '+', '?', '{', '}', ',', '(', ')', '^', '$',
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ]);
+
+/** Escapes that stand for whitespace inside a regular expression literal. */
+const LARK_WHITESPACE_REGEX_ESCAPES = new Set(['s', 't', 'n', 'r', 'f', 'v']);
+
+/**
+ * Whether one regular expression literal can match only whitespace.
+ *
+ * Walks the pattern with escape awareness: `\s`/`\t`/`\n`/`\r`/`\f`/`\v` and a literal
+ * space or tab are whitespace atoms, `[`/`]`/quantifiers/groups/anchors/digits are syntax,
+ * a negated class (`[^…]`) matches non-whitespace, and every other character — including a
+ * bare letter such as the `f` in `/fn/` — is a non-whitespace atom.
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function larkRegexAllowsWhitespaceOnly(pattern) {
+  let sawWhitespace = false;
+  let inClass = false;
+  for (let index = 0; index < pattern.length; index += 1) {
+    const ch = pattern[index];
+    if (ch === '\\') {
+      const next = pattern[index + 1];
+      if (next === undefined) return false;
+      index += 1;
+      if (LARK_WHITESPACE_REGEX_ESCAPES.has(next) || next === ' ' || next === '\t') {
+        sawWhitespace = true;
+        continue;
+      }
+      // Any other escape stands for a non-whitespace character (`\d`, `\w`, `\.`, `\/`),
+      // or an escaped regex metacharacter that would have to be matched literally.
+      return false;
+    }
+    if (inClass) {
+      if (ch === ']') { inClass = false; continue; }
+      if (ch === ' ' || ch === '\t') { sawWhitespace = true; continue; }
+      if (ch === '^' && pattern[index - 1] === '[') return false;
+      if (ch === '-' || ch === '[' || ch === '^') continue;
+      if (ch >= '0' && ch <= '9') continue;
+      return false;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === ' ' || ch === '\t') { sawWhitespace = true; continue; }
+    if (LARK_WHITESPACE_REGEX_SYNTAX.has(ch)) continue;
+    return false;
+  }
+  if (inClass) return false;
+  return sawWhitespace;
+}
 
 /**
  * Whether one alternative of a `start` rule can match blank (empty or whitespace-only) output.
@@ -380,22 +432,13 @@ function larkAlternativeAllowsWhitespaceOnly(alternative) {
   if (text.length === 0) return false;
   // An explicit empty string literal (`start: ""`).
   if (text === '""' || text === "''") return true;
-  // A rule reference with a repetition quantifier over a whitespace rule (`WS*`, `_NL+`, `WS?`).
-  const reference = /^([A-Za-z_][A-Za-z0-9_]*)\s*([*+?])$/.exec(text);
+  // A rule reference to a whitespace rule, with an optional repetition quantifier (`WS`,
+  // `WS*`, `_NL+`, `WS?`): the rule itself may already be optional or repeated.
+  const reference = /^([A-Za-z_][A-Za-z0-9_]*)\s*([*+?])?$/.exec(text);
   if (reference !== null) return LARK_WHITESPACE_RULES.test(reference[1]);
   // A regular expression literal that can match only whitespace (`/\s+/`, `/[\s]*/`, `/ */`).
   const regex = /^\/(.+)\/[a-z]*$/.exec(text);
-  if (regex !== null) {
-    const pattern = regex[1];
-    let sawWhitespace = false;
-    for (const ch of pattern) {
-      if (!LARK_WHITESPACE_REGEX_CHARS.has(ch)) return false;
-      if (ch === ' ' || ch === 's' || ch === 't' || ch === 'n' || ch === 'r' || ch === 'f' || ch === 'v') {
-        sawWhitespace = true;
-      }
-    }
-    return sawWhitespace;
-  }
+  if (regex !== null) return larkRegexAllowsWhitespaceOnly(regex[1]);
   return false;
 }
 
@@ -470,7 +513,9 @@ export function larkGrammarAllowsWhitespaceOnly(grammar) {
   if (body.length === 0) return false;
   const alternatives = splitLarkAlternatives(body).map(part => part.trim()).filter(part => part.length > 0);
   if (alternatives.length === 0) return false;
-  return alternatives.every(larkAlternativeAllowsWhitespaceOnly);
+  // A grammar that allows EITHER tokens OR blank output (`start: "ok" | ""`) permits a blank
+  // answer: any single whitespace-only alternative is enough (v0.6.5 review).
+  return alternatives.some(larkAlternativeAllowsWhitespaceOnly);
 }
 
 /**

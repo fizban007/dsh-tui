@@ -661,17 +661,43 @@ test('larkGrammarAllowsWhitespaceOnly reads only the start rule (v0.6.5 N30)', (
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok"'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok"\n'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | "yes"'), false);
-  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | WS*'), false);
+  // One blank alternative is enough: the grammar accepts blank output.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | WS*'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | ""'), true);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: ""'), true);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: \'\''), true);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS*\nWS: /\\s+/'), true);
+  // A bare whitespace rule name is already optional/repeated in its own definition.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS\nWS: /\\s*/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: TOKEN'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: /\\s+/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /(\\s+)/'), true);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /([\\s]+)/'), true);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[\\s]*/'), true);
+  // Bare letters are atoms, never whitespace escapes: `/fn/` and `/x+/` require tokens.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /fn/'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: /x+/'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /\\S+/'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[^\\s]+/'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('start: ""\nother: "ok"'), true);
   assert.equal(larkGrammarAllowsWhitespaceOnly('other: "ok"\n'), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly(undefined), false);
   assert.equal(larkGrammarAllowsWhitespaceOnly('   '), false);
+});
+
+test('larkGrammarAllowsWhitespaceOnly requires real escapes and accepts blank alternatives (v0.6.5 review)', () => {
+  // Repro 1: bare letters in a regex literal are tokens, not whitespace escapes.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /fn/'), false);
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /ok/'), false);
+  // Repro 2: a grouped whitespace regex is still whitespace-only.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /(\\s+)/'), true);
+  // Repro 3: one alternative that permits blank output is enough.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: "ok" | ""'), true);
+  // Repro 4: a bare whitespace rule needs no repetition quantifier.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: WS'), true);
+  // A negated class matches non-whitespace and must stay rejected.
+  assert.equal(larkGrammarAllowsWhitespaceOnly('start: /[^\\s]/'), false);
 });
 
 test('deferred lark rejects a whitespace-only finalization when the grammar requires tokens (v0.6.5 N30)', async () => {

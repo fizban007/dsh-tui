@@ -841,6 +841,56 @@ describe('streaming secret redaction (createStreamingSecretRedactor)', () => {
     expect(out.endsWith(' tail here')).toBe(true)
   })
 
+  it('redacts the whole overflowing ambiguous region even when an earlier substring matched (v0.6.5 review)', () => {
+    // `sk-1234567890` matches TOKEN_SHAPE, so redacting the buffer redacted only that prefix
+    // and emitted the password tail `.MY_REAL_PASS_aaaa…` verbatim. Overflow must never emit
+    // raw pending: one `[redacted]` covers the whole unresolved region.
+    const stream = `https://user:sk-1234567890.MY_REAL_PASS_${'a'.repeat(8200)}@host `
+    const redactor = createStreamingSecretRedactor(() => [])
+    let out = ''
+    for (const ch of stream) out += redactor.push(ch)
+    out += redactor.flush()
+    expect(out.includes('MY_REAL_PASS')).toBe(false)
+    expect(out.includes('a'.repeat(50))).toBe(false)
+    expect(out.includes('[redacted]')).toBe(true)
+    expect(out.endsWith(' ')).toBe(true)
+  })
+
+  it('keeps suppressing a URL userinfo past quotes until whitespace (v0.6.5 review)', () => {
+    // `"` does not terminate URL_USERINFO_SOURCE: suppression ending at a quote leaked the
+    // rest of the userinfo (`"SECRET_AFTER_QUOTE@host`).
+    const stream = `https://user:${'a'.repeat(8200)}"SECRET_AFTER_QUOTE@host `
+    const redactor = createStreamingSecretRedactor(() => [])
+    let out = ''
+    for (const ch of stream) out += redactor.push(ch)
+    out += redactor.flush()
+    expect(out.includes('SECRET_AFTER_QUOTE')).toBe(false)
+    expect(out.includes('a'.repeat(50))).toBe(false)
+    expect(out.includes('[redacted]')).toBe(true)
+    expect(out.endsWith(' ')).toBe(true)
+  })
+
+  it('keeps a www. path-like prefix so query secrets stay redacted past long hostnames (v0.6.5 review)', () => {
+    const text = `www.${'a'.repeat(65)}.com/cb?code=OAUTH_SECRET_123 `
+    const expected = redactSecrets(text, [])
+    expect(expected).toContain('code=[redacted]')
+    for (const chunks of streamings(text, [])) {
+      expect(chunks.join('')).toBe(expected)
+      for (const chunk of chunks) {
+        expect(chunk.includes('OAUTH_SECRET_123'), JSON.stringify(chunk)).toBe(false)
+      }
+    }
+    // The same host long enough to hit the ambiguous cap stays bounded and leaks nothing.
+    const long = `www.${'a'.repeat(9000)}.com/cb?code=OAUTH_SECRET_123 `
+    const redactor = createStreamingSecretRedactor(() => [])
+    let out = ''
+    for (const ch of long) out += redactor.push(ch)
+    out += redactor.flush()
+    expect(out.includes('OAUTH_SECRET_123')).toBe(false)
+    expect(out.includes('a'.repeat(50))).toBe(false)
+    expect(out.includes('[redacted]')).toBe(true)
+  })
+
   it('keeps long-token continuation context exact across mid-token cuts (v0.6.5 N15)', () => {
     const cases: Array<[string, string[]]> = [
       [`${'x'.repeat(300)}?access_token=SECRETVALUE`, []],
