@@ -2246,8 +2246,12 @@ function resolveWorkerGitRefDelta(collected, baseRefs, basePackedRefsMap, baseLo
     : collected.hasUpperPacked === true
       ? (collected.packedRefs ?? new Map())
       : (basePackedRefsMap ?? new Map());
+  // `deletedLooseRefs` whiteouts are LOOSE-file removals only: `git pack-refs --all` deletes
+  // `.git/refs/heads/*` while writing the same refs into `.git/packed-refs`, so filtering the
+  // packed layer by those whiteouts would read every packed branch as deleted. A real
+  // `git branch -d`/`git tag -d` removes the ref from packed-refs too, so `packedLayer`
+  // already omits it.
   for (const [name, oid] of packedLayer) {
-    if (isDeleted(name)) continue;
     effectiveWorkerRefs.set(name, oid);
   }
   for (const [name, oid] of baseLooseRefsBase ?? new Map()) {
@@ -4940,6 +4944,16 @@ export class OverlayWorkspace {
           });
           return unpreserved;
         }
+      } else if (normalizeGitOid(headRaw) === undefined) {
+        // A malformed non-symbolic HEAD (neither `ref: ...` nor a commit OID) also fails
+        // closed before any ref update or deletion so nothing is half-applied (v0.6.6 review).
+        conflicts.push({
+          rel: '.git/HEAD',
+          kind: 'structural',
+          reason: `ref conflict — this worker wrote a malformed HEAD (${headRaw}); kept the live HEAD and left every ref untouched`,
+          candidates: [],
+        });
+        return unpreserved;
       }
     }
     /**

@@ -1383,6 +1383,55 @@ test('a packed tag deletion never rewinds a branch whose loose ref is ahead of p
   }
 });
 
+test('git pack-refs inside the overlay never deletes the packed branches it moved (v0.6.6 Piece 3 review)', async (t) => {
+  // `git pack-refs --all` deletes the loose files under `.git/refs/heads/` (whiteouts in the
+  // overlay) while writing the same refs into `.git/packed-refs`. The delta used to filter the
+  // packed layer by those loose whiteouts too, so every packed branch read as deleted and the
+  // apply removed `feature` (and tried to remove `main`).
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-packrefs-')));
+  const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim();
+  const gitOk = (cwd, args) => {
+    try {
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await fs.writeFile(path.join(repo, 'a'), 'a=1\n');
+    git(repo, ['init', '-q']);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'base']);
+    const baseCommit = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['checkout', '-qb', 'feature']);
+    await fs.writeFile(path.join(repo, 'f'), 'f=1\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-qm', 'feature work']);
+    const featureCommit = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['checkout', '-q', 'main']);
+    assert.notEqual(baseCommit, featureCommit);
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const worker = await workspace.shell('git pack-refs --all', '.', 30);
+    assert.equal(worker.isError, false, worker.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(
+      applied.conflicts.filter(entry => entry.rel.startsWith('.git/')),
+      [],
+      `pack-refs must not conflict with any branch: ${JSON.stringify(applied.conflicts)}`,
+    );
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/main']), baseCommit, 'main stays at its commit');
+    assert.equal(gitOk(repo, ['rev-parse', '--verify', 'refs/heads/feature']), true, 'feature still exists');
+    assert.equal(git(repo, ['rev-parse', 'refs/heads/feature']), featureCommit, 'feature stays at its commit');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']), baseCommit);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a branch rename creates the new ref and deletes the old one (v0.6.5 N18)', async (t) => {
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-ws-branch-rename-')));
   const git = (cwd, args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' });
