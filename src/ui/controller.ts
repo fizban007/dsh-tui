@@ -77,6 +77,73 @@ interface SessionLogEntry {
   index: number
 }
 
+/**
+ * The follow-up queue's parking state (v0.7.0 Pass 5).
+ *
+ * One discriminated union replaces the four coupled booleans/strings (`queueParked`,
+ * `startupParked`, `startupDraftAdopted`, `startupRestoredDraft`), so a transition cannot
+ * leave half of them reset.
+ */
+type QueueParkState =
+  | { kind: 'open' }
+  | { kind: 'turn-failed' }
+  | {
+      kind: 'startup-failed'
+      /** The exact draft `failStartupSelection` handed back, or `undefined` when none was typed. */
+      restoredDraft: string | undefined
+      /** Whether the composer has taken that draft (only then may the follow-ups release). */
+      adopted: boolean
+    }
+
+/**
+ * The native slash command whose `session/query` is in flight, if any (v0.7.0 Pass 5).
+ *
+ * A native command settles through `session.query.completed` — it emits no `turn/end` —
+ * so `settleQueryTurn` uses this record to mark the command's outcome and release (or
+ * park) the queue behind it. `id` is the `commandId` the `session/query` receipt named
+ * once it resolved, so a `command/done` event is correlated against it and a stale or
+ * foreign command's failure never parks this controller's queue.
+ */
+interface InFlightCommand {
+  text: string
+  id?: string
+  failed: boolean
+}
+
+/**
+ * Outstanding `session/query` receipt and completion accounting (v0.7.0 Pass 5).
+ *
+ * - `pendingQueryCompletions`: anonymous completions still awaited in this session. A
+ *   completion for an earlier turn can arrive AFTER the queue already submitted the next
+ *   turn, so only the LAST outstanding query settles the turn.
+ * - `pendingQueryReceipts`: `session/query` requests whose receipt has not resolved yet.
+ *   The receipt names what was sent (`prompt` has no completion, `command` has one with a
+ *   `commandId`, an older server answers anonymously) — counting an ordinary prompt as a
+ *   pending completion left the TUI busy forever (review B01).
+ * - `pendingCommandCompletions`: command ids sent here whose completion has not arrived.
+ * - `earlyCommandCompletions`: completions that arrived before their receipt resolved
+ *   (the SDK delivers lifecycle notifications ahead of the response on the same stream).
+ * - `earlyQueryCompletions`: anonymous completions that arrived while a receipt was in
+ *   flight, taken by that receipt instead of counting a completion that already came.
+ */
+interface QueryTracker {
+  pendingQueryCompletions: number
+  pendingQueryReceipts: number
+  pendingCommandCompletions: Set<string>
+  earlyCommandCompletions: Set<string>
+  earlyQueryCompletions: number
+}
+
+function createQueryTracker(): QueryTracker {
+  return {
+    pendingQueryCompletions: 0,
+    pendingQueryReceipts: 0,
+    pendingCommandCompletions: new Set<string>(),
+    earlyCommandCompletions: new Set<string>(),
+    earlyQueryCompletions: 0,
+  }
+}
+
 /** The session log as `readSessionLog` walks it back from the newest page. */
 interface SessionLogView {
   entries: SessionLogEntry[]
@@ -238,56 +305,22 @@ export class SessionController {
    */
   private lastTurnOutcome: string | undefined
   /**
-   * How many `session/query` requests are still unacknowledged in this session.
+   * Outstanding `session/query` receipt and completion accounting for this session (one
+   * object so a session reset can never forget one of the five coupled fields).
+   */
+  private queryTracker: QueryTracker = createQueryTracker()
+  /**
+   * Where the ordered follow-up queue currently stands (v0.7.0 Pass 5).
    *
-   * A `session.query.completed` for an earlier turn can arrive AFTER the queue already
-   * submitted the next turn (the completion travels independently of `turn/end` and
-   * `session.status`). Clearing `inFlight` on that late notification would make the TUI
-   * believe the new turn is finished and let a `steer` fire a duplicate `session/query`,
-   * so only the completion of the LAST outstanding query settles the turn.
-   *
-   * Where `session/query` receipts carry a `kind` (the installed SDK always does), the
-   * receipt decides what a completion is worth: see {@link pendingQueryReceipts},
-   * {@link pendingCommandCompletions} and {@link earlyCommandCompletions}.
+   * `open`: the queue drains normally when a turn completes. `turn-failed`: the queue was
+   * parked by an interrupted or failed turn and only an explicit re-queue, pop or clear
+   * releases it — never a later completed turn of some other prompt. `startup-failed`: a
+   * failed startup selection parked the follow-ups behind the draft it handed back
+   * (v0.6.4 H03); `restoredDraft` is the exact text handed to the composer and `adopted`
+   * records whether the composer took it yet, because the follow-ups may only release once
+   * that promoted draft has been adopted and submitted (v0.6.5 N11, v0.6.6 Piece 1 review).
    */
-  private pendingQueryCompletions = 0
-  /**
-   * `session/query` requests whose receipt (`SessionQueryResult`) has not resolved yet.
-   *
-   * The receipt names what was sent: `{ kind: 'prompt' }` (an ordinary prompt — it has NO
-   * `session.query.completed`; the turn settles via `session.status`/`turn/end`),
-   * `{ kind: 'command', execution: { commandId } }` (a native command — its lifecycle ends
-   * with one `session.query.completed` carrying that `commandId`), or anything else (an
-   * older server, which still answers with one anonymous completion). Counting an ordinary
-   * prompt as a pending completion is what left the TUI busy forever, since nothing ever
-   * decrements it (review B01).
-   */
-  private pendingQueryReceipts = 0
-  /**
-   * Command ids of native-command queries sent here whose `session.query.completed` has not
-   * arrived yet. A completion settles the turn only when one of these (or an anonymous
-   * legacy count) was actually outstanding.
-   */
-  private pendingCommandCompletions = new Set<string>()
-  /**
-   * `session.query.completed` ids that arrived BEFORE their receipt resolved: the SDK
-   * delivers a command's lifecycle notifications ahead of the `session/query` response on
-   * the same stream, so the receipt consumes its completion from here instead of waiting
-   * for one that already came.
-   */
-  private earlyCommandCompletions: Set<string> = new Set()
-  /**
-   * Anonymous `session.query.completed` notifications that arrived while a receipt was
-   * still in flight (an older server without correlated ids): the receipt takes one of
-   * these instead of counting a completion that already came.
-   */
-  private earlyQueryCompletions = 0
-  /**
-   * True while the queue was parked by an interrupted or failed turn. A parked queue is
-   * only released when the user re-queues, pops it back or clears it — never by a later
-   * completed turn of some other prompt.
-   */
-  private queueParked = false
+  private queuePark: QueueParkState = { kind: 'open' }
   /**
    * Nesting depth of the session-switch lock: `/fork` and `/rewind` finish by entering
    * their child through the same resume path, and that inner call belongs to the switch
@@ -377,31 +410,6 @@ export class SessionController {
    */
   private startupTask: (() => Promise<boolean | void>) | undefined
   /**
-   * Whether the parked follow-up queue was parked by a failed startup selection
-   * (v0.6.4 H03). An explicit submit — the user pressing Enter on the restored draft they
-   * edited — releases that parking so the follow-ups drain normally again.
-   */
-  private startupParked = false
-  /**
-   * Whether the draft the failed startup selection handed back has actually been adopted
-   * into the composer (v0.6.5 N11).
-   *
-   * The restored head prompt can sit behind an unrelated draft the user still has to
-   * submit (`three`); the parked follow-ups behind it must not release until the restored
-   * prompt itself has reached the composer and been submitted, or `second` would drain
-   * while `first` was still unsent in the composer.
-   */
-  private startupDraftAdopted = false
-  /**
-   * The exact draft text {@link failStartupSelection} handed back (v0.6.6 Piece 1 review).
-   *
-   * Only the startup-restored draft may flip {@link startupDraftAdopted} when the composer
-   * adopts it: a steer that failed and handed its text back through `restoredDraft` is an
-   * unrelated draft, and treating it as the startup draft would unpark the failed-resume
-   * follow-ups while the startup draft was still unsent (the v0.6.5 N11 park).
-   */
-  private startupRestoredDraft: string | undefined
-  /**
    * The ordered follow-up queue with each entry's echo flag (v0.6.5 N03), mirrored 1:1 onto
    * `state.queuedPrompts`.
    *
@@ -411,29 +419,14 @@ export class SessionController {
    * of this list (queue strip, `↑` pop, `Esc` clear).
    */
   private queuedEntries: Array<{ text: string; echo: boolean; display?: string }> = []
-  /**
-   * The native slash command whose `session/query` is in flight (v0.6.5 N03).
-   *
-   * A native command settles through `session.query.completed` — it emits no `turn/end` —
-   * so `settleQueryTurn` uses this to mark the command's outcome and release (or park) the
-   * queue behind it instead of leaving the follow-up stuck forever.
-   */
-  private inFlightCommandText: string | undefined
-  /**
-   * The `commandId` the bridge's `session/query` receipt named for the in-flight native
-   * command, once it has resolved (v0.6.5 review). A `command/done` event that carries a
-   * `commandId` is correlated against this so a stale or foreign command's failure never
-   * parks this controller's queue.
-   */
-  private inFlightCommandId: string | undefined
+  /** The native slash command whose `session/query` is in flight, if any (v0.7.0 Pass 5). */
+  private inFlightCommand: InFlightCommand | undefined = undefined
   /**
    * Command ids a `command/done` failure was reported for before the `session/query` receipt
    * named the in-flight command: when the receipt later carries a matching id the failure is
    * attributed to it. Bounded, and cleared with the completion tracking.
    */
   private earlyFailedCommandIds = new Set<string>()
-  /** Whether the in-flight native command failed (rejects, error completion or error event). */
-  private inFlightCommandFailed = false
   /**
    * The first `session/query` a `submit()` started on this session, while the server is still
    * admitting it (v0.6.6 Residual N13).
@@ -730,6 +723,43 @@ export class SessionController {
     else this.failStartupSelection()
   }
 
+  /** Whether the follow-up queue is parked (by a failed turn or a failed startup selection). */
+  private isQueueParked(): boolean {
+    return this.queuePark.kind !== 'open'
+  }
+
+  /**
+   * Park the follow-up queue because a turn failed or was invalidated (v0.7.0 Pass 5).
+   *
+   * A queue already parked by a failed startup selection keeps that finer-grained state;
+   * only an open queue becomes `turn-failed`.
+   */
+  private parkQueueForFailedTurn(): void {
+    if (this.queuePark.kind === 'open') this.queuePark = { kind: 'turn-failed' }
+  }
+
+  /** Release every kind of queue park: the queue drains normally again. */
+  private unparkQueue(): void {
+    this.queuePark = { kind: 'open' }
+  }
+
+  /** Forget the in-flight native command, if any (settled, invalidated or reset). */
+  private clearInFlightCommand(): void {
+    this.inFlightCommand = undefined
+  }
+
+  /**
+   * Forget the five outstanding-completion fields in one place (v0.7.0 Pass 5), so no
+   * session reset, switch or close path can leave one of them behind.
+   */
+  private resetQueryTracker(): void {
+    this.queryTracker.pendingQueryCompletions = 0
+    this.queryTracker.pendingQueryReceipts = 0
+    this.queryTracker.pendingCommandCompletions.clear()
+    this.queryTracker.earlyCommandCompletions.clear()
+    this.queryTracker.earlyQueryCompletions = 0
+  }
+
   /**
    * The startup resume/continue did not select a session (v0.6.4 H03).
    *
@@ -759,17 +789,14 @@ export class SessionController {
     // spelling in the restored draft rather than the canonical submission the backend got.
     const draft = queue[0]?.display ?? queue[0]?.text
     if (followUps.length > 0) {
-      this.queueParked = true
-      this.startupParked = true
       // With a restored head draft waiting for the composer, the parking only releases once
       // that draft has actually been adopted and submitted (v0.6.5 N11).
-      this.startupDraftAdopted = draft === undefined
-    } else {
-      this.startupDraftAdopted = false
-      this.startupRestoredDraft = undefined
+      this.queuePark = { kind: 'startup-failed', restoredDraft: draft, adopted: draft === undefined }
+    } else if (this.queuePark.kind === 'startup-failed') {
+      // No follow-ups to hold: keep the startup park (if any) but forget the old draft.
+      this.queuePark = { kind: 'startup-failed', restoredDraft: draft, adopted: false }
     }
     this.setQueuedEntries(followUps)
-    this.startupRestoredDraft = draft
     if (draft !== undefined) this.set({ restoredDraft: draft })
   }
 
@@ -777,17 +804,17 @@ export class SessionController {
    * Take the prompt a failed startup selection handed back to the composer (v0.6.4 H03),
    * clearing the state field so it is adopted exactly once. `undefined` when there is none.
    *
-   * Only the draft the failed startup selection actually restored flips
-   * {@link startupDraftAdopted} (v0.6.6 Piece 1 review): a steer-restored draft handed back
-   * through `restoredDraft` is an unrelated prompt, so adopting it must not unpark the
-   * failed-resume follow-ups (v0.6.5 N11).
+   * Only the draft the failed startup selection actually restored flips the startup park's
+   * `adopted` flag (v0.6.6 Piece 1 review): a steer-restored draft handed back through
+   * `restoredDraft` is an unrelated prompt, so adopting it must not unpark the failed-resume
+   * follow-ups (v0.6.5 N11).
    */
   takeRestoredDraft(): string | undefined {
     const draft = this.state.restoredDraft
     if (draft === undefined) return undefined
-    if (this.startupRestoredDraft !== undefined && draft === this.startupRestoredDraft) {
-      this.startupDraftAdopted = true
-      this.startupRestoredDraft = undefined
+    const park = this.queuePark
+    if (park.kind === 'startup-failed' && park.restoredDraft !== undefined && draft === park.restoredDraft) {
+      this.queuePark = { kind: 'startup-failed', restoredDraft: undefined, adopted: true }
     }
     this.set({ restoredDraft: undefined })
     return draft
@@ -804,15 +831,18 @@ export class SessionController {
    * turn errored — so neither the earlier `restoredDraft` nor this prompt is ever dropped.
    */
   private preserveRejectedSteer(clean: string): void {
-    const startupDraftPending = this.startupParked && !this.startupDraftAdopted
-      && this.startupRestoredDraft !== undefined
+    const park = this.queuePark
+    const startupDraftPending = park.kind === 'startup-failed'
+      && !park.adopted && park.restoredDraft !== undefined
     if (this.state.restoredDraft === undefined && !startupDraftPending) {
       this.set({ restoredDraft: clean })
       return
     }
-    const shouldPark = this.queueParked || this.lastTurnOutcome === 'error'
+    const shouldPark = this.isQueueParked() || this.lastTurnOutcome === 'error'
+    // Re-queuing unparks the queue (see `enqueuePrompt`); the park is reapplied below when
+    // it was parked or the last turn errored.
     this.enqueuePrompt(clean)
-    if (shouldPark) this.queueParked = true
+    if (shouldPark) this.parkQueueForFailedTurn()
   }
 
   /**
@@ -872,7 +902,7 @@ export class SessionController {
       // switch during startup resume wipes `state.queuedPrompts`, but not this list) and the
       // ordered queue behind the visible strip, so `↑`/`Esc` edit it and a failed startup
       // still holds it.
-      this.queueParked = false
+      this.unparkQueue()
       this.connectingQueue.push({ ...entry, mirrored: true })
       this.setQueuedEntries([...this.queuedEntries, entry])
       return
@@ -946,14 +976,9 @@ export class SessionController {
     this.switchingAway = false
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
-    this.queueParked = false
+    this.unparkQueue()
     this.queuedEntries = []
-    this.startupParked = false
-    this.startupDraftAdopted = false
-    this.startupRestoredDraft = undefined
-    this.inFlightCommandText = undefined
-    this.inFlightCommandId = undefined
-    this.inFlightCommandFailed = false
+    this.clearInFlightCommand()
     this.set({
       status: 'idle', inFlight: false, switching: false, stopping: false, live: emptyLive(), draft: undefined, workerProgress: {},
       programOutcome: { state: 'error', msg: `dsh child exited (${how})` },
@@ -1555,7 +1580,7 @@ export class SessionController {
       return false
     }
     // An explicit re-queue releases a parked queue: the user is asking for the drain again.
-    this.queueParked = false
+    this.unparkQueue()
     this.setQueuedEntries([...this.queuedEntries, { text: clean, echo: true }])
     return true
   }
@@ -1569,12 +1594,7 @@ export class SessionController {
     if (queued.length === 0) return undefined
     const next = queued[queued.length - 1]
     // Popping the last parked entry leaves nothing to keep parked.
-    if (queued.length <= 1) {
-      this.queueParked = false
-      this.startupParked = false
-      this.startupDraftAdopted = false
-      this.startupRestoredDraft = undefined
-    }
+    if (queued.length <= 1) this.unparkQueue()
     // A follow-up typed while connecting lives in `connectingQueue` too (v0.6.4 M02):
     // popping it from the strip must remove the deferred copy, or it would still dispatch.
     for (let index = this.connectingQueue.length - 1; index >= 0; index -= 1) {
@@ -1591,10 +1611,7 @@ export class SessionController {
   clearQueuedPrompts(): number {
     const queued = this.queuedEntries
     if (queued.length === 0) return 0
-    this.queueParked = false
-    this.startupParked = false
-    this.startupDraftAdopted = false
-    this.startupRestoredDraft = undefined
+    this.unparkQueue()
     // Drop the deferred copies of the connecting-phase follow-ups with the strip (M02).
     if (this.connectingQueue.length > 0) {
       this.connectingQueue = this.connectingQueue.filter(entry => entry.mirrored !== true)
@@ -1617,7 +1634,7 @@ export class SessionController {
     if (this.lastTurnOutcome !== 'completed') return
     // A queue parked by an interrupted or failed turn stays parked: a later completed
     // turn of some other prompt must not suddenly fire it.
-    if (this.queueParked) return
+    if (this.isQueueParked()) return
     const queued = this.queuedEntries
     if (queued.length === 0) return
     const next = queued[0]
@@ -1631,7 +1648,7 @@ export class SessionController {
     // makes the microtask below bail, and a head removed up front would then be lost for
     // good (review B03). The drain removes the head only once it really submits it.
     queueMicrotask(() => {
-      if (this.queueParked) return
+      if (this.isQueueParked()) return
       if (this.closing || this.state.switching || this.state.inFlight || this.state.status !== 'idle') return
       if (this.state.sessionId !== targetSessionId) return
       const current = this.queuedEntries
@@ -1675,11 +1692,8 @@ export class SessionController {
     // restored draft has actually been adopted and submitted (v0.6.5 N11): a submit of some
     // unrelated draft (`three`) that was still in the composer must not release the
     // follow-ups while the restored head prompt is still waiting to be edited.
-    if (this.startupParked && this.startupDraftAdopted && this.state.restoredDraft === undefined) {
-      this.startupParked = false
-      this.startupDraftAdopted = false
-      this.startupRestoredDraft = undefined
-      this.queueParked = false
+    if (this.queuePark.kind === 'startup-failed' && this.queuePark.adopted && this.state.restoredDraft === undefined) {
+      this.unparkQueue()
     }
     // A previous turn's checkpoint capture may still be snapshotting the working tree in
     // the background: a prompt that reaches dsh before it finishes can mutate the tree and
@@ -1714,9 +1728,7 @@ export class SessionController {
     // of running under the previous permission preset) and that this session's first
     // `session/query` has not been admitted yet (so a steer waits for the server to know
     // the session instead of answering `unknown session`).
-    this.inFlightCommandText = echo ? undefined : clean
-    this.inFlightCommandId = undefined
-    this.inFlightCommandFailed = false
+    this.inFlightCommand = echo ? undefined : { text: clean, failed: false }
     const admissionDeferred = Promise.withResolvers<boolean>()
     const pendingAdmission = {
       sessionId: requestSessionId,
@@ -1739,11 +1751,9 @@ export class SessionController {
       pendingAdmission.settle(false)
       // The prompt never reached dsh: its in-flight command marker (a native slash command)
       // and pending receipts belong to no server turn.
-      if (this.inFlightCommandText !== undefined) {
-        this.inFlightCommandText = undefined
-        this.inFlightCommandId = undefined
-        this.inFlightCommandFailed = false
-        if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      if (this.inFlightCommand !== undefined) {
+        this.clearInFlightCommand()
+        if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       }
       if (echoId !== undefined) {
         // An invalidated prompt never reached dsh, so its optimistic echo leaves the
@@ -1754,7 +1764,7 @@ export class SessionController {
       }
       this.set(invalidated ? { inFlight: false, stopping: false } : { inFlight: false })
       if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
-      if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+      if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       return
     }
     // The prompt is going out: its echo is the session's own message from here on, and a
@@ -1775,7 +1785,7 @@ export class SessionController {
     // The native-command marker (v0.6.5 N03) was booked synchronously above; its lifecycle
     // ends with `session.query.completed` and no `turn/end`, so the command's own outcome
     // decides whether the queue behind it advances or parks.
-    this.pendingQueryReceipts += 1
+    this.queryTracker.pendingQueryReceipts += 1
     try {
       const receipt = await this.connection.client.request('session/query', {
         sessionId: querySessionId,
@@ -1788,15 +1798,15 @@ export class SessionController {
       pendingAdmission.settle(false)
       const message = error instanceof Error ? error.message : String(error)
       // The query never landed: no receipt and no completion will arrive for it.
-      if (querySessionId === this.state.sessionId) this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+      if (querySessionId === this.state.sessionId) {
+        this.queryTracker.pendingQueryReceipts = Math.max(0, this.queryTracker.pendingQueryReceipts - 1)
+      }
       // A native command whose query never landed must park the queue behind it: a queued
       // prompt would otherwise run under the previous permission preset (v0.6.5 N03).
-      if (querySessionId === this.state.sessionId && this.inFlightCommandText !== undefined) {
-        this.inFlightCommandText = undefined
-        this.inFlightCommandId = undefined
-        this.inFlightCommandFailed = false
+      if (querySessionId === this.state.sessionId && this.inFlightCommand !== undefined) {
+        this.clearInFlightCommand()
         this.lastTurnOutcome = 'error'
-        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       }
       this.set({ inFlight: false, programOutcome: { state: 'error', msg: `send failed: ${message}` } })
       this.addNotice(`send failed: ${message}`, 'err')
@@ -1816,7 +1826,8 @@ export class SessionController {
    * the anonymous one-completion-per-query accounting.
    */
   private recordQueryReceipt(sessionId: string, receipt: unknown): void {
-    this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+    const tracker = this.queryTracker
+    tracker.pendingQueryReceipts = Math.max(0, tracker.pendingQueryReceipts - 1)
     if (sessionId !== this.state.sessionId) return
     const result = receipt !== null && typeof receipt === 'object' ? receipt as Record<string, any> : undefined
     const kind = typeof result?.kind === 'string' ? result.kind : ''
@@ -1827,54 +1838,50 @@ export class SessionController {
         // The receipt names the in-flight command: remember its id so a `command/done`
         // event can be correlated with it, and take any failure that arrived before the
         // receipt under the same id (v0.6.5 review).
-        if (this.inFlightCommandText !== undefined) {
-          this.inFlightCommandId = commandId
+        if (this.inFlightCommand !== undefined) {
+          this.inFlightCommand.id = commandId
           if (this.earlyFailedCommandIds.delete(commandId)) {
             // That failure was reported for the command this receipt names: it belongs to
             // the in-flight command after all.
-            this.inFlightCommandFailed = true
+            this.inFlightCommand.failed = true
           } else {
             // Pre-receipt failures recorded under another id were never ours: drop them so
             // they cannot be attributed to this command later.
             this.earlyFailedCommandIds.clear()
           }
         }
-        if (this.earlyCommandCompletions.delete(commandId)) {
+        if (tracker.earlyCommandCompletions.delete(commandId)) {
           // Its completion arrived before the receipt did (the SDK sends a command's
           // lifecycle notifications first): the command is already done.
           this.settleQueryTurn()
           return
         }
-        this.pendingCommandCompletions.add(commandId)
+        tracker.pendingCommandCompletions.add(commandId)
         return
       }
       // A command receipt from an older server that names no command id: with exactly one
       // pre-receipt failure recorded for this command, that failure is the only candidate.
-      if (this.inFlightCommandText !== undefined && this.earlyFailedCommandIds.size === 1) {
+      if (this.inFlightCommand !== undefined && this.earlyFailedCommandIds.size === 1) {
         const only = this.earlyFailedCommandIds.values().next().value
         if (typeof only === 'string') {
           this.earlyFailedCommandIds.delete(only)
-          this.inFlightCommandFailed = true
+          this.inFlightCommand.failed = true
         }
       }
     }
     // No kind (an older server), or a command without an id: one anonymous completion.
-    if (this.earlyQueryCompletions > 0) {
-      this.earlyQueryCompletions -= 1
+    if (tracker.earlyQueryCompletions > 0) {
+      tracker.earlyQueryCompletions -= 1
       this.settleQueryTurn()
       return
     }
-    this.pendingQueryCompletions += 1
+    tracker.pendingQueryCompletions += 1
   }
 
   /** Forget every outstanding `session/query` receipt and completion (session change/close). */
   private resetQueryCompletionTracking(): void {
-    this.pendingQueryCompletions = 0
-    this.pendingQueryReceipts = 0
-    this.pendingCommandCompletions.clear()
-    this.earlyCommandCompletions.clear()
+    this.resetQueryTracker()
     this.earlyFailedCommandIds.clear()
-    this.earlyQueryCompletions = 0
     // A first-turn admission still pending belongs to the session that just went away: any
     // steer awaiting it wakes up and sees the invalidation (v0.6.6 Residual N13).
     this.pendingQueryAdmission?.settle(false)
@@ -1882,9 +1889,10 @@ export class SessionController {
 
   /** Whether any `session/query` completion is still awaited in this session. */
   private hasOutstandingQueryCompletion(): boolean {
-    return this.pendingQueryCompletions > 0
-      || this.pendingCommandCompletions.size > 0
-      || this.pendingQueryReceipts > 0
+    const tracker = this.queryTracker
+    return tracker.pendingQueryCompletions > 0
+      || tracker.pendingCommandCompletions.size > 0
+      || tracker.pendingQueryReceipts > 0
   }
 
   /**
@@ -1897,17 +1905,15 @@ export class SessionController {
     // `turn/end` (v0.6.5 N03): record its outcome so the queue behind it advances on a
     // clean command and parks on a failed one instead of hanging forever or running a
     // follow-up prompt under the wrong permission preset.
-    if (this.inFlightCommandText !== undefined) {
-      const failed = this.inFlightCommandFailed
-      this.inFlightCommandText = undefined
-      this.inFlightCommandId = undefined
-      this.inFlightCommandFailed = false
+    if (this.inFlightCommand !== undefined) {
+      const failed = this.inFlightCommand.failed
+      this.clearInFlightCommand()
       // The command is over: no pre-receipt id can belong to a later command, which may
       // not even have been submitted yet.
       this.earlyFailedCommandIds.clear()
       if (failed) {
         this.lastTurnOutcome = 'error'
-        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       } else {
         this.lastTurnOutcome = 'completed'
       }
@@ -1930,13 +1936,14 @@ export class SessionController {
    *   for it yet.
    */
   private recordCommandFailure(commandId: string | undefined): void {
-    if (this.inFlightCommandText === undefined) return
+    const command = this.inFlightCommand
+    if (command === undefined) return
     if (commandId !== undefined) {
-      if (this.inFlightCommandId !== undefined) {
-        if (commandId === this.inFlightCommandId) this.inFlightCommandFailed = true
+      if (command.id !== undefined) {
+        if (commandId === command.id) command.failed = true
         return
       }
-      if (this.pendingQueryReceipts > 0) {
+      if (this.queryTracker.pendingQueryReceipts > 0) {
         this.earlyFailedCommandIds.add(commandId)
         if (this.earlyFailedCommandIds.size > 64) {
           const oldest = this.earlyFailedCommandIds.values().next().value
@@ -1945,7 +1952,7 @@ export class SessionController {
       }
       return
     }
-    if (this.inFlightCommandId === undefined) this.inFlightCommandFailed = true
+    if (command.id === undefined) command.failed = true
   }
 
   /** Whether a `session.query.completed` payload reports that the command failed. */
@@ -1971,29 +1978,30 @@ export class SessionController {
    * an anonymous count, or is remembered as an early one while a receipt is in flight.
    */
   private noteQueryCompletion(commandId: string | undefined): void {
+    const tracker = this.queryTracker
     if (commandId !== undefined) {
-      if (this.pendingCommandCompletions.delete(commandId)) {
+      if (tracker.pendingCommandCompletions.delete(commandId)) {
         this.settleQueryTurn()
         return
       }
-      if (this.pendingQueryReceipts > 0) {
+      if (tracker.pendingQueryReceipts > 0) {
         // The receipt has not resolved yet: hand the completion to it.
-        this.earlyCommandCompletions.add(commandId)
-        if (this.earlyCommandCompletions.size > 64) {
-          const oldest = this.earlyCommandCompletions.values().next().value
-          if (typeof oldest === 'string') this.earlyCommandCompletions.delete(oldest)
+        tracker.earlyCommandCompletions.add(commandId)
+        if (tracker.earlyCommandCompletions.size > 64) {
+          const oldest = tracker.earlyCommandCompletions.values().next().value
+          if (typeof oldest === 'string') tracker.earlyCommandCompletions.delete(oldest)
         }
         return
       }
       return
     }
-    if (this.pendingQueryCompletions > 0) {
-      this.pendingQueryCompletions -= 1
+    if (tracker.pendingQueryCompletions > 0) {
+      tracker.pendingQueryCompletions -= 1
       this.settleQueryTurn()
       return
     }
-    if (this.pendingQueryReceipts > 0) {
-      this.earlyQueryCompletions += 1
+    if (tracker.pendingQueryReceipts > 0) {
+      tracker.earlyQueryCompletions += 1
       return
     }
   }
@@ -2015,7 +2023,7 @@ export class SessionController {
     // prompt typed meanwhile joins the ordered queue behind it instead of being sent as a
     // steer — and it stays parked when the command fails (an invalid `/permission` value
     // must never let the queued prompt run under the previous preset).
-    if (this.inFlightCommandText !== undefined) {
+    if (this.inFlightCommand !== undefined) {
       this.enqueuePrompt(clean)
       return
     }
@@ -2053,7 +2061,7 @@ export class SessionController {
       this.removeEchoItem(echoId)
       if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
       if (invalidated) {
-        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+        if ((this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       } else {
         this.preserveRejectedSteer(clean)
       }
@@ -2087,7 +2095,7 @@ export class SessionController {
     // to be accounted for like `submit`'s query — an uncounted completion would settle the
     // turn the queue drain just submitted.
     const asQuery = method === 'session/query'
-    if (asQuery) this.pendingQueryReceipts += 1
+    if (asQuery) this.queryTracker.pendingQueryReceipts += 1
     // The echo stays removable until the request resolves (v0.6.6 Residual N13): a steer
     // that fails (the turn ended first, or `unknown session`) must not leave an orphan
     // user row behind for a prompt dsh never received.
@@ -2100,7 +2108,7 @@ export class SessionController {
       this.untrackPendingEcho(echoId)
     } catch (error) {
       if (asQuery && steerSessionId === this.state.sessionId) {
-        this.pendingQueryReceipts = Math.max(0, this.pendingQueryReceipts - 1)
+        this.queryTracker.pendingQueryReceipts = Math.max(0, this.queryTracker.pendingQueryReceipts - 1)
       }
       const message = error instanceof Error ? error.message : String(error)
       // The steer never landed: its orphan echo leaves the transcript and the typed text is
@@ -2127,7 +2135,7 @@ export class SessionController {
     // review).
     this.pendingQueryAdmission?.settle(false)
     if ((this.state.inFlight || this.state.status === 'running') && (this.state.queuedPrompts?.length ?? 0) > 0) {
-      this.queueParked = true
+      this.parkQueueForFailedTurn()
     }
     // A prompt that was still waiting on the previous turn's capture never reached dsh:
     // its optimistic echo leaves the transcript at once, and since no server turn is behind
@@ -2138,9 +2146,7 @@ export class SessionController {
       // connecting" — its echoes are already gone (`invalidatePendingEchoes`) and the queue
       // must not fire after the connection attaches (v0.6.2 Pass 2 P4).
       this.connectingQueue = []
-      this.startupParked = false
-      this.startupDraftAdopted = false
-      this.startupRestoredDraft = undefined
+      this.unparkQueue()
       this.setQueuedEntries([])
       this.set({ stopping: false })
       return
@@ -2194,13 +2200,8 @@ export class SessionController {
       this.queuedEntries = []
       this.lastTurnOutcome = undefined
       this.resetQueryCompletionTracking()
-      this.queueParked = false
-      this.startupParked = false
-      this.startupDraftAdopted = false
-      this.startupRestoredDraft = undefined
-      this.inFlightCommandText = undefined
-      this.inFlightCommandId = undefined
-      this.inFlightCommandFailed = false
+      this.unparkQueue()
+      this.clearInFlightCommand()
       // A brand-new session has no completed turns: no labels survive the old one.
       this.turnPrompts = []
       this.pendingTurnPrompt = undefined
@@ -2530,14 +2531,9 @@ export class SessionController {
     this.queuedEntries = deferredFollowUps
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
-    this.queueParked = false
-    // A session switch retires a parked startup sequence (v0.6.5 N11).
-    this.startupParked = false
-    this.startupDraftAdopted = false
-    this.startupRestoredDraft = undefined
-    this.inFlightCommandText = undefined
-    this.inFlightCommandId = undefined
-    this.inFlightCommandFailed = false
+    // A session switch retires every park, including a parked startup sequence (v0.6.5 N11).
+    this.unparkQueue()
+    this.clearInFlightCommand()
     // The replayed log carries each completed turn's own prompt, indexed by the turn's
     // `turn/end` ordinal: the rewind picker and its draft refill use those labels instead
     // of counting user items, which a steered follow-up would shift (review B05).
@@ -3645,12 +3641,10 @@ export class SessionController {
         this.lastTurnOutcome = outcome
         // A `turn/end` closes whatever command query was open (v0.6.5 N03): its outcome
         // already came from the turn itself, not from a `session.query.completed`.
-        this.inFlightCommandText = undefined
-        this.inFlightCommandId = undefined
-        this.inFlightCommandFailed = false
+        this.clearInFlightCommand()
         // A turn that died with prompts queued parks the queue for good: the user has to
         // re-queue, pop or clear it before another completed turn may drain anything.
-        if (outcome !== 'completed' && (this.state.queuedPrompts?.length ?? 0) > 0) this.queueParked = true
+        if (outcome !== 'completed' && (this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
         const durationMs = this.state.runStartedAt === undefined ? undefined : Math.max(0, time - this.state.runStartedAt)
         this.set({
           items: [...this.state.items, {
@@ -3665,7 +3659,7 @@ export class SessionController {
       }
       case 'error': {
         // An error event during an in-flight native command marks it failed (v0.6.5 N03).
-        if (this.inFlightCommandText !== undefined) this.inFlightCommandFailed = true
+        if (this.inFlightCommand !== undefined) this.inFlightCommand.failed = true
         const message = data.message ?? data.error?.message ?? data.reason ?? JSON.stringify(data)
         this.addNotice(`error: ${typeof message === 'string' ? message : JSON.stringify(message)}`, 'err')
         break
@@ -3684,19 +3678,14 @@ export class SessionController {
     // Pending follow-ups have no turn left to follow: drop them with the session.
     this.lastTurnOutcome = undefined
     this.resetQueryCompletionTracking()
-    this.queueParked = false
+    this.unparkQueue()
     this.pendingTurnPrompt = undefined
     // Prompts queued while the shell was still connecting never reached a session: drop
     // them with it (their echoes go with `abandonPendingEchoes` below).
     this.connectingQueue = []
     this.startupTask = undefined
-    this.startupParked = false
-    this.startupDraftAdopted = false
-    this.startupRestoredDraft = undefined
     this.queuedEntries = []
-    this.inFlightCommandText = undefined
-    this.inFlightCommandId = undefined
-    this.inFlightCommandFailed = false
+    this.clearInFlightCommand()
     if (this.state.connecting === true) this.set({ connecting: false, restoredDraft: undefined })
     if ((this.state.queuedPrompts?.length ?? 0) > 0) this.set({ queuedPrompts: [] })
     if (this.state.switching) this.set({ switching: false })

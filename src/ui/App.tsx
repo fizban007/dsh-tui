@@ -48,6 +48,10 @@ import { formatOsc8, hyperlinksSupported, safeHref } from './text.js'
 import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
+import {
+  createUiStore, type ApprovalInspect, type BottomPanel, type PickerInstance, type QuestionFlow,
+  type RewindChoice, type UiPrefsState, type UiStore,
+} from './ui-store.js'
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -332,12 +336,7 @@ interface PopupPress {
   signature: string
 }
 
-/**
- * Which view owns the bottom rows of the frame: the active picker or approval modal, the
- * `Ctrl+F` search bar, the `/` command menu, the `@` file menu, the `?` help grid, or the
- * plain footer.
- */
-type BottomPanel = 'picker' | 'search' | 'menu' | 'mention' | 'help' | 'footer'
+// `BottomPanel`, `PickerInstance` and `QuestionFlow` come from `./ui-store.js`.
 
 const THINKING_ABOUT: Record<ThinkingMode, string> = {
   titles: 'folded to “Thought (N lines)” (the default; click or Ctrl-T to expand)',
@@ -450,34 +449,6 @@ function pickerWithFilter<T extends Picker>(picker: T, filter: string): T {
   return { ...next, index: pickerShown(next)[0] ?? 0 }
 }
 
-/**
- * One open picker instance, tagged with the generation that identifies the transition
- * that opened it (Round-4 T02).
- *
- * A picker's selected row used to live only in React state, so a coalesced key chunk
- * (`↓` + Enter in one stdin write) read the previous render's index when Enter arrived and
- * chose the row the user had just moved off — for the rewind confirmation step that meant
- * restoring the working tree after the user picked "conversation only". Every instance now
- * keeps its selection in a synchronous mirror (`livePicker`): a row move updates the mirror
- * first and then schedules the repaint, a transition (opening, replacing or closing a
- * picker, including the rewind list → confirmation step) starts a new generation whose
- * selection is its own first row, and a key handled against a frame that painted an older
- * generation is ignored, so a replaced step takes its own fresh action.
- */
-type PickerInstance = Picker & { gen: number }
-
-/**
- * One open `user-question/ask` flow: the pending request, which of its questions is being
- * answered, the answers already collected, and the options ticked so far for a multi-select
- * question (Round-5 U17).
- */
-interface QuestionFlow {
-  pending: PendingQuestion
-  index: number
-  answers: QuestionAnswer[]
-  checked: string[]
-}
-
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange, onLayoutChange,
@@ -556,37 +527,114 @@ export function App({
   // real ones, so nothing is wrapped at a placeholder width and reprinted on resize (S11).
   const { stdout } = useStdout()
   const [dims, setDims] = useState(() => streamDims(stdout))
-  const [input, setInput] = useState('')
-  const [cursor, setCursor] = useState(0)
+  /** What the terminal said its background is; fixed for the mount, probed before Ink. */
+  const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
+  // The palette that applies right now: the highlighted `/theme` row while the picker is
+  // previewing, else the committed preference. `themePref` may name any built-in curated
+  // palette or a custom `config.toml` theme, so it resolves against the live registry
+  // (`auto` follows the terminal, an unknown or deleted id falls back to `auto` so a stale
+  // preferences file never breaks startup).
+  const registry = themeRegistry ?? DEFAULT_THEME_REGISTRY
   /**
-   * The draft and caret as of the last edit, readable before React re-renders.
-   *
-   * Ink can hand one stdin chunk to two callbacks in the same tick — a bracketed paste
-   * (`usePaste`) followed by the Enter that ends it (`useInput`) — and React batches the
-   * state updates from both, so the second callback's closure still carries the text from
-   * BEFORE the paste: "start", paste "hello", Enter submitted `start` (review B04). Every
-   * composer write therefore goes through {@link setDraft}, which records the new text and
-   * caret here first, and every callback that continues an edit reads from here.
+   * Whether the theme choice came from `DSH_TUI_THEME` rather than the user: an env
+   * override is a per-invocation choice, not a preference, so toggling another field in
+   * `/config` must not copy it into the saved file behind the user's back.
    */
-  const liveDraft = useRef({ value: '', position: 0 })
-  /** Write the composer: synchronous mirror first, then the React state that paints it. */
+  const themeFromEnv = useRef(envThemeOverride(process.env, registry) !== undefined).current
+  const initialThemePref: ThemePreference =
+    envThemeOverride(process.env, registry) ?? initialPreferences?.theme ?? 'auto'
+  /**
+   * The synchronous UI store (see `./ui-store.ts`): one snapshot holding every piece of UI
+   * state a coalesced stdin chunk can touch before React repaints — the composer, pickers and
+   * modals, search, and the live preference values. React paints it through
+   * `useSyncExternalStore`; every key, paste, mouse event and async picker callback reads
+   * `ui.get()` and mutates through `ui.set`/`ui.patch`, so a coalesced chunk always sees the
+   * previous callback's result instead of a stale render closure.
+   */
+  const uiRef = useRef<UiStore | undefined>(undefined)
+  uiRef.current ??= createUiStore({
+    input: '',
+    cursor: 0,
+    popupChoice: { menu: 0, mention: 0 },
+    historyIndex: null,
+    picker: undefined,
+    pickerGen: 0,
+    pendingPickerToken: null,
+    pendingPickerSeq: 0,
+    previewTheme: undefined,
+    panel: undefined,
+    question: undefined,
+    approvalChoice: { id: undefined, index: 0 },
+    approvalInspect: { id: undefined, open: false, scroll: 0 },
+    rewindChoice: undefined,
+    search: { open: false, query: '', index: 0 },
+    prefs: {
+      theme: initialThemePref,
+      thinking: state.thinking,
+      mouse: initialPreferences?.mouse ?? true,
+      expanded: initialPreferences?.expanded ?? false,
+      rail: initialPreferences?.rail ?? 'freehand',
+      timelineRail: initialPreferences?.timelineRail ?? 'auto',
+      banner: initialPreferences?.banner ?? 'full',
+      density: initialPreferences?.density ?? 'comfortable',
+      footer: initialPreferences?.footer ?? 'full',
+    },
+  })
+  const ui = uiRef.current
+  const uiState = useSyncExternalStore(ui.subscribe, ui.get)
+  /** Shallow-merge preference values into the synchronous snapshot (no-op when unchanged). */
+  const setPrefs = (partial: Partial<UiPrefsState>): void => {
+    const current = ui.get().prefs
+    const next = { ...current, ...partial }
+    if ((Object.keys(next) as Array<keyof UiPrefsState>).every(key => next[key] === current[key])) return
+    ui.set(prev => ({ ...prev, prefs: next }))
+  }
+  /** Keep the store's preference snapshot in step with the controller's thinking mode. */
+  useEffect(() => {
+    if (ui.get().prefs.thinking === state.thinking) return
+    setPrefs({ thinking: state.thinking })
+  }, [state.thinking])
+  const setThemePref = (next: ThemePreference): void => { setPrefs({ theme: next }) }
+  const setRailStyle = (next: TurnRailStyle): void => { setPrefs({ rail: next }) }
+  const setTimelineRailMode = (next: TimelineRailMode): void => { setPrefs({ timelineRail: next }) }
+  const setBannerStyle = (next: BannerStyle): void => { setPrefs({ banner: next }) }
+  const setDensity = (next: DensityStyle): void => { setPrefs({ density: next }) }
+  const setFooterStyle = (next: FooterStyle): void => { setPrefs({ footer: next }) }
+  const setExpanded = (next: boolean): void => { setPrefs({ expanded: next }) }
+  const setMousePref = (next: boolean): void => { setPrefs({ mouse: next }) }
+  /** The rendered preference values, derived from the live snapshot. */
+  const themePref = uiState.prefs.theme
+  const railStyle = uiState.prefs.rail
+  const timelineRailMode = uiState.prefs.timelineRail
+  const bannerStyle = uiState.prefs.banner
+  const density = uiState.prefs.density
+  const footerStyle = uiState.prefs.footer
+  const expanded = uiState.prefs.expanded
+  const mousePref = uiState.prefs.mouse
+  const turnRail: TurnRail = turnRailById(railStyle)
+  /** The composer draft and caret as the last painted frame showed them. */
+  const input = uiState.input
+  const cursor = uiState.cursor
+  /**
+   * Write the composer: the snapshot updates synchronously, then React repaints it. Ink can
+   * hand one stdin chunk to two callbacks in the same tick — a bracketed paste (`usePaste`)
+   * followed by the Enter that ends it (`useInput`) — and React batches the renders from
+   * both, so the second callback must read this snapshot instead of its render closure
+   * (review B04).
+   */
   const setDraft = (value: string, position: number = value.length): void => {
     const clamped = Math.max(0, Math.min(value.length, position))
     // A changed draft is a new popup query: its selection starts on the top row again,
     // synchronously, so a key landing in the same tick as an edit — or a paste and the Enter
     // that ends it — never runs the row highlighted for the text that is gone (re-audit R02).
-    if (value !== liveDraft.current.value) popupChoice.current = { menu: 0, mention: 0 }
-    liveDraft.current = { value, position: clamped }
-    setInput(value)
-    setCursor(clamped)
+    const draftChanged = value !== ui.get().input
+    ui.set(prev => ({
+      ...prev,
+      input: value,
+      cursor: clamped,
+      ...(draftChanged ? { popupChoice: { menu: 0, mention: 0 } } : {}),
+    }))
   }
-  /**
-   * The latest draft, readable from callbacks and effects that must not re-subscribe on
-   * every keystroke: the session-switch effect keeps the folded pastes whose pill token
-   * is still sitting in the composer.
-   */
-  const inputRef = useRef(input)
-  inputRef.current = input
   /**
    * When this screen mounted. A terminal that answered the startup OSC 11 / DA1 probe only
    * very late has a short grace window where reply-shaped input is dropped; after it, only
@@ -599,56 +647,28 @@ export function App({
   const [menuDismissed, setMenuDismissed] = useState(false)
   const [mentionDismissed, setMentionDismissed] = useState(false)
   /**
-   * The row each composer popup has selected, readable synchronously.
-   *
-   * The selection used to live only in React state, so a coalesced key chunk (`↑` + Enter
-   * in one stdin write) read the previous render's index when Enter arrived and ran the
-   * command the user had just moved off (re-audit R02). The ref is the authority: every
-   * arrow / click move updates it in the same tick, an edit of the draft resets it
-   * synchronously (a new query starts on its top row again, which is what the `input`
-   * effect used to do a render later), and Enter reads it instead of the painted row;
-   * `popupTick` only schedules the repaint.
+   * The prompt-history cursor lives in the store's synchronous snapshot (v0.6.5 N02): every
+   * cursor write goes through here and the arrow handler reads `ui.get().historyIndex`, so a
+   * coalesced `↑` + `↓` + Enter chunk always sees the cursor its previous key set.
    */
-  const popupChoice = useRef<{ menu: number; mention: number }>({ menu: 0, mention: 0 })
-  const [, setPopupTick] = useState(0)
-  /** Repaint trigger for the history cursor; the authoritative cursor is {@link liveHistoryIndex}. */
-  const [, setHistoryIndex] = useState<number | null>(null)
-  /**
-   * The prompt-history cursor, readable synchronously.
-   *
-   * The history cursor lived only in React state while {@link setDraft} writes the draft
-   * synchronously: on a coalesced stdin chunk (`↑`, `↓`, Enter in one write) `↑` set the live
-   * draft and queued the cursor update, but the following `↓` still read the previous
-   * render's `null` and did nothing, so Enter submitted `!pwd > recalled` instead of the
-   * restored draft (v0.6.5 N02). Every cursor write goes through {@link updateHistoryIndex}
-   * and the arrow handler reads this ref, never the painted value.
-   */
-  const liveHistoryIndex = useRef<number | null>(null)
   const updateHistoryIndex = (next: number | null): void => {
-    liveHistoryIndex.current = next
-    setHistoryIndex(next)
+    ui.patch({ historyIndex: next })
   }
   const draft = useRef('')
   const historyWarned = useRef(false)
   const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
   /**
-   * The picker currently open, readable synchronously.
-   *
-   * This ref — not the `picker` state a render painted — is the authority for every
-   * non-approval picker: moves, filter edits and transitions all go through {@link setPicker},
-   * which records the new instance here before scheduling the repaint, so a key arriving in
-   * the same stdin chunk as the arrow that moved the selection still resolves against the
-   * row the arrow reached (Round-4 T02). `gen` identifies the transition: a fresh picker
-   * object (an open, a step change, a close) gets a new generation and starts on its own
-   * first row, while a move or filter edit carries the current generation through.
+   * The picker currently open lives in the store's synchronous snapshot: moves, filter edits
+   * and transitions all go through {@link setPicker}, which records the new instance before
+   * scheduling the repaint, so a key arriving in the same stdin chunk as the arrow that moved
+   * the selection still resolves against the row the arrow reached (Round-4 T02).
    */
-  const livePicker = useRef<PickerInstance | undefined>(undefined)
-  const pickerGen = useRef(0)
+  const picker = uiState.picker
   /**
    * The token of an async picker load that has begun but not resolved (v0.6.6 G01).
    *
    * Five picker openers (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) await an
-   * RPC before they can call `setPicker`, so while that call is in flight `livePicker.current`
+   * RPC before they can call `setPicker`, so while that call is in flight `ui.get().picker`
    * is still empty: a key or paste coalesced into the same stdin chunk (`Alt+P`, `↓`, `Enter`
    * with an unsent `!shell` draft) fell straight through to the composer and ran the shell.
    * The opener takes a token synchronously before its first `await` through
@@ -657,12 +677,10 @@ export function App({
    * that no longer owns the token is ignored so a cancelled or superseded RPC can never pop
    * a picker open later.
    */
-  const pendingPickerGenRef = useRef<number | null>(null)
-  const pendingPickerSeq = useRef(0)
   /** Mark an async picker load as pending before its first `await`; returns its token. */
   const beginAsyncPicker = (): number => {
-    const token = pendingPickerSeq.current += 1
-    pendingPickerGenRef.current = token
+    const token = ui.get().pendingPickerSeq + 1
+    ui.set(prev => ({ ...prev, pendingPickerSeq: token, pendingPickerToken: token }))
     // A pending open owns the next transition: drop any press armed on the old view and keep
     // bottom-row hit-testing off until a painted frame knows what replaced it (Round-4 T04).
     invalidatePointerPresses()
@@ -671,50 +689,38 @@ export function App({
   }
   /** Clear the pending flag when `token` still owns it; false once cancelled or superseded. */
   const clearPendingPicker = (token: number): boolean => {
-    if (pendingPickerGenRef.current !== token) return false
-    pendingPickerGenRef.current = null
+    if (ui.get().pendingPickerToken !== token) return false
+    ui.patch({ pendingPickerToken: null })
     return true
   }
   /** Cancel any pending async picker open (Escape while loading, or a synchronous open). */
   const cancelPendingPicker = (): void => {
-    if (pendingPickerGenRef.current === null) return
-    pendingPickerSeq.current += 1
-    pendingPickerGenRef.current = null
-    pickerGen.current += 1
+    if (ui.get().pendingPickerToken === null) return
+    ui.set(prev => ({
+      ...prev,
+      pendingPickerToken: null,
+      pendingPickerSeq: prev.pendingPickerSeq + 1,
+      pickerGen: prev.pickerGen + 1,
+    }))
   }
   /**
-   * Which view owns the bottom rows as the last painted frame laid them out, mirrored
-   * synchronously so a mouse event arriving before that frame repaints still knows a
-   * transition has begun (Round-4 T04).
-   *
-   * `bottomPanel` is computed while rendering, so the key handler that opens the `Ctrl+F`
-   * search bar and a mouse report landing in the same tick both still see the previous
-   * frame's panel: hit-testing read that stale paint and armed a hidden `/` menu row under
-   * the search bar. This mirror is written by every view transition (and by each painted
-   * frame); hit-testing is enabled only while it agrees with the panel the frame painted.
-   * `undefined` means a transition's outcome is not known until the next frame (the picker
-   * closed, the diff overlay opened), so nothing in the bottom rows may be hit meanwhile.
+   * Write the bottom-panel mirror without scheduling a render: it only tells mouse
+   * hit-testing which view owns the bottom rows, so a silent write matches the old ref
+   * semantics and never repaints by itself (Round-4 T04).
    */
-  const livePanel = useRef<BottomPanel | undefined>(undefined)
-  const [picker, setPickerState] = useState<PickerInstance | undefined>(undefined)
+  const setPanelSilent = (panel: BottomPanel | undefined): void => {
+    ui.setSilent(prev => prev.panel === panel ? prev : { ...prev, panel })
+  }
   /**
    * The palette the open `/theme` picker highlights, previewed live on the next frame
-   * without ever reaching disk: `Enter` commits it through `applyTheme` (which writes
-   * `preferences.json`), while `Esc`, closing or replacing the picker, or a session switch
-   * drops it so the committed `themePref` applies again with zero I/O.
+   * without ever reaching disk: `Enter` commits it through `applyTheme`, while `Esc`,
+   * closing or replacing the picker, or a session switch drops it so the committed `themePref`
+   * applies again with zero I/O.
    */
-  const [previewTheme, setPreviewThemeState] = useState<ThemePreference | undefined>(undefined)
-  /**
-   * Synchronous mirror of {@link previewTheme}. The picker's highlight moves through
-   * {@link setPicker} before React repaints, so the preview resolves in that same tick: a
-   * coalesced `↓` + `Enter` commits the palette the arrow reached, and a filter edit's
-   * renumbering never leaves a stale preview on screen.
-   */
-  const previewThemeRef = useRef<ThemePreference | undefined>(undefined)
+  const previewTheme = uiState.previewTheme
   const setPreviewTheme = (next: ThemePreference | undefined): void => {
-    if (previewThemeRef.current === next) return
-    previewThemeRef.current = next
-    setPreviewThemeState(next)
+    if (ui.get().previewTheme === next) return
+    ui.patch({ previewTheme: next })
   }
   /**
    * The palette value a highlighted theme-picker row stands for, resolved through the
@@ -741,24 +747,26 @@ export function App({
     // A synchronous picker open supersedes any async picker still loading (v0.6.6 G01): its
     // completion no longer owns the token and is ignored.
     cancelPendingPicker()
-    const previous = livePicker.current
+    const previous = ui.get().picker
     const resolved = typeof next === 'function' ? next(previous) : next
     if (resolved === undefined) {
-      pickerGen.current += 1
-      livePicker.current = undefined
       // Closing a picker ends any press armed on its rows: the release lands on a view that
       // no longer holds that row (Round-4 T03). Which view takes the bottom rows back is
       // only known once the next frame paints (the `/` menu may reopen, or the footer), so
-      // bottom-row hit-testing stays off until then (Round-4 T04).
+      // bottom-row hit-testing stays off until then (Round-4 T04). A closing `/theme` picker
+      // drops its live preview: the committed palette repaints.
       pickerPress.current = undefined
-      livePanel.current = undefined
-      // A closing `/theme` picker drops its live preview: the committed palette repaints.
-      setPreviewTheme(undefined)
-      setPickerState(undefined)
+      setPanelSilent(undefined)
+      ui.set(prev => ({
+        ...prev,
+        pickerGen: prev.pickerGen + 1,
+        picker: undefined,
+        previewTheme: undefined,
+      }))
       return
     }
     const given = (resolved as { gen?: number }).gen
-    const gen = typeof given === 'number' ? given : (pickerGen.current += 1)
+    const gen = typeof given === 'number' ? given : ui.get().pickerGen + 1
     // Opening a picker, replacing it, or advancing to another step (the rewind target list →
     // its restore-files confirmation) starts a new generation, and a pending mouse press
     // armed on the previous step ends synchronously: releasing over rows that only look like
@@ -769,67 +777,49 @@ export function App({
       pickerPress.current = undefined
       // The picker owns the bottom rows from this instant, before the frame paints: a mouse
       // event in the same tick must not hit the menu the picker is replacing (Round-4 T04).
-      livePanel.current = 'picker'
+      setPanelSilent('picker')
     } else if (previous.filter !== resolved.filter) {
       // Editing the filter changes which row sits on which line: a press armed on the list
       // before the edit would name another row at its release cell, so it ends here in the
       // same tick as the edit (Round-5 U02).
       pickerPress.current = undefined
     }
-    livePicker.current = { ...resolved, gen }
+    const instance: PickerInstance = { ...resolved, gen }
     // Only an open `/theme` picker previews a palette: every highlight move (arrow, wheel,
     // filter edit, click, hover) comes through here, so the preview tracks the row the
     // picker bands in the same tick. Any other view — or a replacement of the theme picker —
     // drops the preview so its palette never outlives the picker that showed it.
-    setPreviewTheme(livePicker.current.action === 'theme' ? previewValueOf(livePicker.current) : undefined)
-    setPickerState(livePicker.current)
+    const preview = instance.action === 'theme' ? previewValueOf(instance) : undefined
+    ui.set(prev => ({
+      ...prev,
+      picker: instance,
+      pickerGen: Math.max(prev.pickerGen, gen),
+      previewTheme: preview,
+    }))
   }
-  // The painted mirror of the flow: `liveQuestion` is the authority (see below), this state
-  // only schedules the repaint that shows the current question and its ticked boxes.
-  const [, setQuestionFlow] = useState<QuestionFlow | undefined>(undefined)
   /**
    * The open user-question flow (its pending request, the question being answered, the
-   * answers already given and the boxes ticked so far), readable synchronously.
+   * answers already given and the options ticked so far), readable synchronously.
    *
-   * The flow used to live only in React state, so a coalesced key chunk (`Enter`, `↓`,
-   * `Enter`, `↓`, `Enter` in one stdin write) had every toggle read the render closure's
-   * checked list: each call built its list from the same stale copy, so the last one won
-   * and `Done` submitted an empty — or a one-item — selection (Round-5 U17). The ref is
-   * the authority: every toggle, `Done` and question advance writes it in the same tick,
-   * and the key handler asks it which question is being answered; the state only mirrors
-   * it so the frame paints the current rows.
+   * A coalesced key chunk (`Enter`, `↓`, `Enter`, `↓`, `Enter` in one stdin write) has every
+   * toggle read the snapshot the previous key wrote instead of a stale render closure's
+   * checked list (Round-5 U17).
    */
-  const liveQuestion = useRef<QuestionFlow | undefined>(undefined)
   const setLiveQuestion = (next: QuestionFlow | undefined): void => {
-    liveQuestion.current = next
-    setQuestionFlow(next)
+    if (ui.get().question === next) return
+    ui.patch({ question: next })
   }
   /**
-   * The approval modal's selected row, readable synchronously.
-   *
-   * The selection used to live only in React state, so a coalesced key chunk (`↓` + Enter
-   * in one stdin write) read the previous render's index when Enter arrived and confirmed
-   * the row the user had just moved off (re-audit R01), and an approval replaced between
-   * keys carried the old row over. The ref is the authority: it is reset synchronously
-   * whenever the pending approval's id changes, updated synchronously by every arrow / click
-   * move, and read by Enter; `approvalTick` only schedules the repaint.
+   * Write the approval modal's inspect view (`v`, Esc, scroll keys) synchronously through the
+   * store and repaint: a coalesced chunk (`v`, `End`, `Enter`) resolves its Enter against the
+   * inspect state the previous key wrote (v0.6.4 H01).
    */
-  const approvalChoice = useRef<{ id: string | undefined; index: number }>({ id: undefined, index: 0 })
-  const [, setApprovalTick] = useState(0)
-  /** `v` in the approval modal: the full-command inspect view (scrollable preview). */
-  const [approvalInspect, setApprovalInspect] = useState(false)
-  const [approvalInspectScroll, setApprovalInspectScroll] = useState(0)
-  /**
-   * The inspect view's live state, readable synchronously.
-   *
-   * `v` used to update only the painted `approvalInspect` state, so a coalesced chunk
-   * (`v`, `End`, `Enter` in one stdin write) had the Enter resolve against the frame before
-   * the toggle and approve the request the user was still reading. This ref is the
-   * authority for every keyboard and pointer decision: `v`, Esc, the scroll keys and the
-   * approval-id reset all write it in the same tick, and it names the approval it belongs to
-   * so a replaced or dismissed request can never leave the view open (v0.6.4 H01).
-   */
-  const liveApprovalInspect = useRef<{ id: string | undefined; open: boolean; scroll: number }>({ id: undefined, open: false, scroll: 0 })
+  /** Write the whole inspect record (approval id, open flag, scroll) in one snapshot. */
+  const setApprovalInspectState = (next: ApprovalInspect): void => {
+    ui.set(prev => ({ ...prev, approvalInspect: next }))
+  }
+  const approvalInspect = uiState.approvalInspect.open
+  const approvalInspectScroll = uiState.approvalInspect.scroll
   /**
    * The wrapped preview-row count of the last painted approval modal: the `v` view only
    * opens when there are rows to inspect, and both dispatch paths read the same count.
@@ -839,90 +829,25 @@ export function App({
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
   /**
-   * The turn the double-Esc picker's second step is confirming, readable synchronously.
-   *
-   * The confirmation step is a picker instance of its own, and the turn it confirms is set
-   * in the same synchronous transition that opens it — a `Picker` state render would still
-   * be the previous step when the confirmation key arrives in the same stdin chunk
-   * (Round-4 T02). Nothing paints it directly, so a ref is the whole state.
+   * The turn the double-Esc picker's second step is confirming, readable synchronously: the
+   * confirmation step is a picker instance of its own, and the turn it confirms is set in
+   * the same synchronous transition that opens it (Round-4 T02).
    */
-  const rewindChoice = useRef<{ turnsBack: number; text: string } | undefined>(undefined)
-  const setRewindChoice = (next: { turnsBack: number; text: string } | undefined): void => {
-    rewindChoice.current = next
+  const setRewindChoice = (next: RewindChoice | undefined): void => {
+    if (ui.get().rewindChoice === next) return
+    ui.patch({ rewindChoice: next })
   }
-  /** Ctrl+F: transcript search mode, its query and the match the viewport is on. */
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [searchIndex, setSearchIndex] = useState(0)
-  /**
-   * The search bar's live query and active match, readable synchronously.
-   *
-   * `Ctrl+F` opens the search bar through a ref transition (`livePanel`), but the query and
-   * match used to live only in React state: a coalesced chunk (`Ctrl+F`, typing, `↓`,
-   * `Enter`, `Esc` in one stdin write) read the empty pre-open query and fell through to
-   * the composer — running `!shell` commands or submitting the draft (v0.6.4 H02). Both
-   * `updateSearch` and `stepSearch` read and write this ref before scheduling the repaint.
-   */
-  const liveSearch = useRef<{ query: string; index: number }>({ query: '', index: 0 })
+  /** Ctrl+F: transcript search mode, its query and the active match, derived from the store. */
+  const searchOpen = uiState.search.open
+  const searchQuery = uiState.search.query
+  const searchIndex = uiState.search.index
   /** `/diff`: the working-tree diff overlay, the tab it is showing and its scroll offset. */
   const [diffOverlay, setDiffOverlay] = useState<{ data: WorkingTreeDiffOk; tab: DiffTab; scroll: number } | undefined>(undefined)
-  /** Theme choice (`auto` follows the terminal); `DSH_TUI_THEME` wins over the saved file. */
-  const [themePref, setThemePref] = useState<ThemePreference>(() =>
-    envThemeOverride(process.env, themeRegistry ?? DEFAULT_THEME_REGISTRY) ?? initialPreferences?.theme ?? 'auto')
-  /** What the terminal said its background is; fixed for the mount, probed before Ink. */
-  const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
-  // ---- layout knobs (`/config`, `config.toml [ui]`, `preferences.json`) -------------------- //
-  /** Turn-rail geometry: the FreeHand threaded spine or the spineless layout. */
-  const [railStyle, setRailStyle] = useState<TurnRailStyle>(initialPreferences?.rail ?? 'freehand')
-  /** Whether the right-edge timeline rail is drawn when the terminal has room. */
-  const [timelineRailMode, setTimelineRailMode] = useState<TimelineRailMode>(initialPreferences?.timelineRail ?? 'auto')
-  /** Startup banner size: full wordmark, one-line compact metadata or hidden. */
-  const [bannerStyle, setBannerStyle] = useState<BannerStyle>(initialPreferences?.banner ?? 'full')
-  /** Transcript density: `comfortable` keeps spacer rows, `compact` omits intra-turn ones. */
-  const [density, setDensity] = useState<DensityStyle>(initialPreferences?.density ?? 'comfortable')
-  /** Footer chrome: full telemetry or the minimal identity/spinner/warnings row. */
-  const [footerStyle, setFooterStyle] = useState<FooterStyle>(initialPreferences?.footer ?? 'full')
-  const turnRail: TurnRail = turnRailById(railStyle)
-  const [expanded, setExpanded] = useState(initialPreferences?.expanded ?? false)
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
   const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(() => new Map())
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
-  /** The saved mouse-capture preference; inline mode never turns terminal tracking on. */
-  const [mousePref, setMousePref] = useState(initialPreferences?.mouse ?? true)
-  /**
-   * Every live preference value, readable synchronously.
-   *
-   * `persistPrefs` used to build its snapshot from the render closure's state, so two keys
-   * delivered in one stdin write both started from the value before either landed: two
-   * rapid Enters in `/config` persisted the second row's change while re-writing the first
-   * row's old value, and two Enters on the same row wrote the same value twice instead of
-   * cycling (v0.6.4 L01). Every preference change — the persisting transitions and the
-   * view-local ones (`Ctrl+O`, `/mouse`) — writes this ref in the same tick, and
-   * `persistPrefs` plus the `/config` `cycleValue` calls read it instead of React state.
-   */
-  const livePrefs = useRef<{
-    theme: ThemePreference
-    thinking: ThinkingMode
-    mouse: boolean
-    expanded: boolean
-    rail: TurnRailStyle
-    timelineRail: TimelineRailMode
-    banner: BannerStyle
-    density: DensityStyle
-    footer: FooterStyle
-  }>({
-    theme: themePref,
-    thinking: state.thinking,
-    mouse: mousePref,
-    expanded,
-    rail: railStyle,
-    timelineRail: timelineRailMode,
-    banner: bannerStyle,
-    density,
-    footer: footerStyle,
-  })
   const mouseCapture = fullscreen ? mousePref : false
   /** Whether this mount actually turned terminal mouse tracking on (`/mouse`, startup, `/config`). */
   const mouseTracking = useRef(fullscreen && mousePref)
@@ -992,7 +917,7 @@ export function App({
    * mirror again.
    */
   const beginPanelTransition = (panel: BottomPanel | undefined): void => {
-    livePanel.current = panel
+    setPanelSilent(panel)
     invalidatePointerPresses()
   }
   const busySince = useRef<number | undefined>(undefined)
@@ -1085,12 +1010,6 @@ export function App({
     }
   }
   const { stdin, internal_eventEmitter } = stdinContext
-  // The palette that applies right now: the highlighted `/theme` row while the picker is
-  // previewing, else the committed preference. `themePref` may name any built-in curated
-  // palette or a custom `config.toml` theme, so it resolves against the live registry
-  // (`auto` follows the terminal, an unknown or deleted id falls back to `auto` so a stale
-  // preferences file never breaks startup).
-  const registry = themeRegistry ?? DEFAULT_THEME_REGISTRY
   // The live preview only paints while a `/theme` picker actually owns the screen: a modal
   // preempting the picker (an approval request) renders the committed palette, never an
   // uncommitted highlight left behind by the hidden picker.
@@ -1167,14 +1086,13 @@ export function App({
     // A session switch closes every view (search, help, pickers, the diff overlay) at once:
     // bottom-row hit-testing stays off until the new session's first frame paints
     // (Round-4 T04).
-    livePanel.current = undefined
+    setPanelSilent(undefined)
     // A `/theme` preview belongs to the session it was opened in: the picker closes and
     // the preview drops, so the new session paints the committed palette with no write.
     setPreviewTheme(undefined)
-    if (livePicker.current?.action === 'theme') setPicker(undefined)
+    if (ui.get().picker?.action === 'theme') setPicker(undefined)
     setRewindChoice(undefined); lastEsc.current = undefined
-    liveSearch.current = { query: '', index: 0 }
-    setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
+    ui.set(prev => ({ ...prev, search: { ...prev.search, open: false, query: '', index: 0 } }))
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
     setDiffOverlay(undefined)
     // A background `!<command>` from the session being left must not outlive it — and must
@@ -1189,8 +1107,8 @@ export function App({
     // draft and its pastes back now, so the composer, the store and the cursor agree again.
     // The live cursor tells whether a history browse is in progress, synchronously: a switch
     // landing in the same chunk as `↑` still puts the stashed draft and its pastes back.
-    let composer = inputRef.current
-    if (liveHistoryIndex.current !== null) {
+    let composer = ui.get().input
+    if (ui.get().historyIndex !== null) {
       const restoredPills = draftPills.current ?? new Map<number, string>()
       pasteStore.current = restoredPills
       composer = draft.current
@@ -1206,18 +1124,16 @@ export function App({
   useEffect(() => {
     // The selection itself resets synchronously in the render body (`approvalChoice`), so a
     // key that arrives before this effect can never act on the previous request's row. The
-    // inspect view resets the same way (`liveApprovalInspect`), both in the render body and
-    // here, so the synchronous ref and the painted state always agree.
-    liveApprovalInspect.current = { id: state.pendingApproval?.id, open: false, scroll: 0 }
-    setApprovalInspect(false)
-    setApprovalInspectScroll(0)
+    // inspect view resets through the same store snapshot in the render body and here, so the
+    // synchronous mirror and the painted state always agree.
+    setApprovalInspectState({ id: state.pendingApproval?.id, open: false, scroll: 0 })
   }, [state.pendingApproval])
   useEffect(() => {
     // A failed startup `--resume <id>` or `-c` hands the prompt typed while connecting back
     // to the composer (v0.6.4 H03): nothing reached a session the user never chose. Adopt it
     // once the composer is free so it can be edited and submitted explicitly.
     if (state.restoredDraft === undefined) return
-    if (liveDraft.current.value.length > 0) return
+    if (ui.get().input.length > 0) return
     const take = controller.takeRestoredDraft
     if (typeof take !== 'function') return
     const restored = take.call(controller)
@@ -1414,7 +1330,7 @@ export function App({
         // text still carries any pill it kept, so it is expanded here too: skipping the
         // expansion would open the editor on the literal `[Pasted #N · M lines]` token and
         // the paste would be lost the moment the editor saved.
-        const draft = expandPastePills(draftOverride ?? liveDraft.current.value, pasteStore.current)
+        const draft = expandPastePills(draftOverride ?? ui.get().input, pasteStore.current)
         // `suspendTerminal`'s callback is typed `void | Promise<void>`: the result is carried
         // out through a local rather than the callback's return value.
         let result: Awaited<ReturnType<typeof editExternal>> | undefined
@@ -1487,7 +1403,7 @@ export function App({
       const catalog = await controller.catalog()
       // A cancelled or superseded load (Escape while loading, a synchronous picker, another
       // opener) no longer owns the token: its answer is ignored (v0.6.6 G01).
-      if (pendingPickerGenRef.current !== token) return
+      if (ui.get().pendingPickerToken !== token) return
       const rowsModel: PickerRow[] = catalog.models.map(model => ({
         label: `${model.provider}/${model.id}`,
         ...(model.description !== undefined ? { detail: model.description } : model.name !== model.id ? { detail: model.name } : {}),
@@ -1515,7 +1431,7 @@ export function App({
     const token = beginAsyncPicker()
     try {
       const info = await controller.modelInfo()
-      if (pendingPickerGenRef.current !== token) return
+      if (ui.get().pendingPickerToken !== token) return
       const offered = info.reasoningEfforts
       if (offered.length === 0) {
         if (!clearPendingPicker(token)) return
@@ -1549,20 +1465,14 @@ export function App({
   // ---- preferences (`/theme`, `/config`, `/thinking`, `/mouse`) ----------------------------------------------- //
   /** Warned once per mount when the preferences file could not be written. */
   const prefsWarned = useRef(false)
-  /**
-   * Whether the theme choice came from `DSH_TUI_THEME` rather than the user: an env
-   * override is a per-invocation choice, not a preference, so toggling another field in
-   * `/config` must not copy it into the saved file behind the user's back.
-   */
-  const themeFromEnv = useRef(envThemeOverride(process.env, registry) !== undefined).current
   /** Persist the live values plus one change; a write failure warns once and never interrupts. */
   const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
     // Merge against the synchronous snapshot, not the render closure's state: two keys in
     // one stdin write (a coalesced `/config` chunk) must build on the change the previous
     // key just made, or the second write reverted the first to the value it had before the
     // chunk (v0.6.4 L01).
-    const current = livePrefs.current
-    const next = {
+    const current = ui.get().prefs
+    const next: UiPrefsState = {
       theme: overrides.theme ?? current.theme,
       thinking: overrides.thinking ?? current.thinking,
       mouse: overrides.mouse ?? current.mouse,
@@ -1573,7 +1483,7 @@ export function App({
       density: overrides.density ?? current.density,
       footer: overrides.footer ?? current.footer,
     }
-    livePrefs.current = next
+    setPrefs(next)
     const result = persistPreferences({
       // An env-pinned theme is only written when the user changes the theme itself
       // (`/theme`, the `/config` Theme row): `overrides` then carries the new value.
@@ -1680,7 +1590,7 @@ export function App({
     const token = beginAsyncPicker()
     try {
       const list = await controller.listPresets()
-      if (pendingPickerGenRef.current !== token) return
+      if (ui.get().pendingPickerToken !== token) return
       const rows: PickerRow[] = list.presets.map(preset => {
         const display = preset.name !== undefined && preset.name.length > 0 && preset.name !== preset.id
           ? `${preset.name} (${preset.id})`
@@ -1712,7 +1622,7 @@ export function App({
     const token = beginAsyncPicker()
     try {
       const catalog = await controller.permissionCatalog()
-      if (pendingPickerGenRef.current !== token) return
+      if (ui.get().pendingPickerToken !== token) return
       const rows: PickerRow[] = catalog.options.map(option => ({
         label: option.name.length > 0 ? option.name : option.value,
         ...(option.description === undefined ? {} : { detail: option.description }),
@@ -1740,7 +1650,7 @@ export function App({
     const token = beginAsyncPicker()
     try {
       const sessions = await controller.listSessions({ cwd: state.cwd, limit: 25 })
-      if (pendingPickerGenRef.current !== token) return
+      if (ui.get().pendingPickerToken !== token) return
       const rows: PickerRow[] = sessions.map(session => {
         const current = session.sessionId === state.sessionId
         return {
@@ -1787,7 +1697,7 @@ export function App({
       controller.addInfo([[{ text: 'No prompt history yet.', dim: true }]])
       return
     }
-    const composer = liveDraft.current.value
+    const composer = ui.get().input
     const seed = composer.trim().length > 0 && !composer.includes('\n') ? composer.trim() : ''
     // A seeded filter starts its selection on the first entry it leaves visible, not on row
     // 0 of the unfiltered history (Round-5 U01).
@@ -1837,7 +1747,7 @@ export function App({
     // The synchronous flow, not the render closure: a coalesced key chunk arrives before
     // React re-renders, so reading the state here would answer with a stale checked list
     // and a stale question index (Round-5 U17).
-    const flow = liveQuestion.current
+    const flow = ui.get().question
     if (flow === undefined) return
     const pending = flow.pending
     const question = pending.questions[flow.index]
@@ -1869,7 +1779,7 @@ export function App({
   }
 
   const toggleQuestionRow = (row: PickerRow): void => {
-    const flow = liveQuestion.current
+    const flow = ui.get().question
     if (flow === undefined) return
     const question = flow.pending.questions[flow.index]
     if (question === undefined) return
@@ -1927,7 +1837,7 @@ export function App({
       // landing in the same tick `v` opened it — a pointer press/release or Enter — must not
       // answer the request the user is still inspecting (v0.6.4 H01). Read synchronously:
       // the painted `approvalInspect` state has not updated yet in that tick.
-      const inspecting = liveApprovalInspect.current
+      const inspecting = ui.get().approvalInspect
       if (inspecting.id === approvalId && inspecting.open && approvalPreviewRowsRef.current > 0) return
       // A profile may add its own choices (Flare's `Allow for session`) and handles
       // them itself; anything else is one of the protocol's outcomes. The id rides along
@@ -1941,7 +1851,7 @@ export function App({
     if (current.action === 'question') {
       // The live flow, not the render closure: a coalesced Enter+Down+Enter chunk reaches
       // this before React re-renders (Round-5 U17).
-      const flow = liveQuestion.current
+      const flow = ui.get().question
       const question = flow?.pending.questions[flow.index]
       if (question?.multiSelect === true) toggleQuestionRow(row)
       else finishQuestionRow(row)
@@ -2018,7 +1928,7 @@ export function App({
       return
     }
     if (current.action === 'rewind-confirm') {
-      const choice = rewindChoice.current
+      const choice = ui.get().rewindChoice
       setPicker(undefined)
       setRewindChoice(undefined)
       if (choice === undefined) return
@@ -2055,41 +1965,41 @@ export function App({
         // palette from a list of 14+ beats cycling blind through the old three-value ring.
         openThemePicker()
       } else if (row.value === 'rail') {
-        // Cycle from the synchronous snapshot (`livePrefs`): two Enters on this row in one
+        // Cycle from the synchronous snapshot (`ui.get().prefs`): two Enters on this row in one
         // stdin write must step freehand -> spineless -> freehand, not write spineless twice
         // (v0.6.4 L01).
-        const next = cycleValue(TURN_RAIL_STYLES, livePrefs.current.rail)
+        const next = cycleValue(TURN_RAIL_STYLES, ui.get().prefs.rail)
         setRailStyle(next)
         persistPrefs({ rail: next })
         showFlash(`Turn rail: ${next}`, 2)
       } else if (row.value === 'timelineRail') {
-        const next = cycleValue(TIMELINE_RAIL_MODES, livePrefs.current.timelineRail)
+        const next = cycleValue(TIMELINE_RAIL_MODES, ui.get().prefs.timelineRail)
         setTimelineRailMode(next)
         persistPrefs({ timelineRail: next })
         showFlash(`Timeline rail: ${next}`, 2)
       } else if (row.value === 'banner') {
-        const next = cycleValue(BANNER_STYLES, livePrefs.current.banner)
+        const next = cycleValue(BANNER_STYLES, ui.get().prefs.banner)
         setBannerStyle(next)
         persistPrefs({ banner: next })
         showFlash(`Header banner: ${next}`, 2)
       } else if (row.value === 'density') {
-        const next = cycleValue(DENSITY_STYLES, livePrefs.current.density)
+        const next = cycleValue(DENSITY_STYLES, ui.get().prefs.density)
         setDensity(next)
         persistPrefs({ density: next })
         showFlash(`Density: ${next}`, 2)
       } else if (row.value === 'footer') {
-        const next = cycleValue(FOOTER_STYLES, livePrefs.current.footer)
+        const next = cycleValue(FOOTER_STYLES, ui.get().prefs.footer)
         setFooterStyle(next)
         persistPrefs({ footer: next })
         showFlash(`Footer: ${next}`, 2)
       } else if (row.value === 'thinking') {
         const modes: ThinkingMode[] = ['titles', 'full', 'off']
-        const next = modes[(modes.indexOf(livePrefs.current.thinking) + 1) % modes.length] ?? 'titles'
+        const next = modes[(modes.indexOf(ui.get().prefs.thinking) + 1) % modes.length] ?? 'titles'
         controller.setThinking(next)
         persistPrefs({ thinking: next })
         showFlash(`Reasoning summaries: ${next}`, 2)
       } else if (row.value === 'expanded') {
-        const next = !livePrefs.current.expanded
+        const next = !ui.get().prefs.expanded
         setExpanded(next)
         persistPrefs({ expanded: next })
         showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
@@ -2097,7 +2007,7 @@ export function App({
         if (!fullscreen) {
           showFlash('Mouse capture is only available in fullscreen mode', 2)
         } else {
-          const next = !livePrefs.current.mouse
+          const next = !ui.get().prefs.mouse
           setMousePref(next)
           mouseTracking.current = next
           process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
@@ -2278,7 +2188,7 @@ export function App({
           controller.addNotice('Mouse capture is only available in fullscreen mode', 'dim')
           break
         }
-        const next = !livePrefs.current.mouse
+        const next = !ui.get().prefs.mouse
         setMousePref(next)
         mouseTracking.current = next
         process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
@@ -2563,8 +2473,8 @@ export function App({
     clearHint()
     // The live draft, not the render's: two callbacks can land in one stdin chunk (paste
     // then Enter, two pastes), and the second must transform the first one's result.
-    const base = liveDraft.current.value
-    const caretAt = liveDraft.current.position
+    const base = ui.get().input
+    const caretAt = ui.get().cursor
     const result = transform(base, caretAt)
     // Typing (or pasting) the exact text of an issued pill token is literal text, not a
     // second pill: re-key the genuine pill so it keeps its stored paste and the copy stays
@@ -2612,7 +2522,7 @@ export function App({
       // every candidate is a safe, bounded id — an absurd id in a history-derived draft can
       // therefore never spin the allocator.
       const picked = allocatePasteId(nextPasteId.current, id =>
-        pasteStore.current.has(id) || liveDraft.current.value.includes(formatPastePill(id, lines)))
+        pasteStore.current.has(id) || ui.get().input.includes(formatPastePill(id, lines)))
       if (picked === undefined) {
         // Every id in the allocation window is taken by a literal token in the draft: keep
         // the paste inline rather than minting an indistinguishable pill or clobbering one.
@@ -2634,16 +2544,16 @@ export function App({
   // Sync the approval selection before anything reads or paints it: a different request
   // starts on its own first row, and a repaint already queued by the effect below can never
   // carry the previous request's row over (re-audit R01).
-  if (approvalChoice.current.id !== approval?.id) {
-    approvalChoice.current = { id: approval?.id, index: 0 }
+  if (ui.get().approvalChoice.id !== approval?.id) {
+    ui.setSilent(prev => ({ ...prev, approvalChoice: { id: approval?.id, index: 0 } }))
     // A press armed on the previous approval's rows belongs to that request: the rows of
     // the replacement are a different target even where they line up (Round-4 T03).
     pickerPress.current = undefined
   }
   // The inspect view belongs to one request: a replaced or dismissed approval closes it
   // synchronously, before any key in the same tick can read the previous request's view.
-  if (liveApprovalInspect.current.id !== approval?.id) {
-    liveApprovalInspect.current = { id: approval?.id, open: false, scroll: 0 }
+  if (ui.get().approvalInspect.id !== approval?.id) {
+    ui.setSilent(prev => ({ ...prev, approvalInspect: { id: approval?.id, open: false, scroll: 0 } }))
   }
   /**
    * The id of the approval the controller is asking about *right now*. A key handled in the
@@ -2667,7 +2577,7 @@ export function App({
   const approvalSelection = (): number => {
     const id = liveApprovalId()
     if (id === undefined) return 0
-    return approvalChoice.current.id === id ? approvalChoice.current.index : 0
+    return ui.get().approvalChoice.id === id ? ui.get().approvalChoice.index : 0
   }
   /**
    * Move the approval selection: the ref updates in the same tick, so a coalesced `↓` +
@@ -2681,9 +2591,8 @@ export function App({
   const selectApprovalRow = (index: number): void => {
     const id = approval?.id
     if (id === undefined || id !== liveApprovalId()) return
-    if (approvalChoice.current.id === id && approvalChoice.current.index === index) return
-    approvalChoice.current = { id, index }
-    setApprovalTick(tick => tick + 1)
+    if (ui.get().approvalChoice.id === id && ui.get().approvalChoice.index === index) return
+    ui.patch({ approvalChoice: { id, index } })
   }
   // The active profile may rename the request and offer its own choices (Flare's
   // `Allow for session`); the core only knows the protocol's own outcomes. The result is
@@ -2725,7 +2634,7 @@ export function App({
           ...(approvalView?.extraChoices ?? []),
           { label: 'Reject', value: 'rejected' },
         ],
-        index: approvalChoice.current.index, filter: '', filterable: false,
+        index: ui.get().approvalChoice.index, filter: '', filterable: false,
       }
     : picker === undefined
       ? undefined
@@ -2845,7 +2754,7 @@ export function App({
    *
    * Paint and key dispatch have to agree on which rows exist and which one is selected. The
    * render body derives the popups from its React state and the selection ref
-   * (`popupChoice`); a key handler derives them again from `liveDraft` and the same ref,
+   * (`ui.get().popupChoice`); a key handler derives them again from the store snapshot,
    * because one stdin chunk can deliver a bracketed paste and the Enter that ends it — or an
    * arrow and the Enter that follows it — before React re-renders (review B04, re-audit H05,
    * re-audit R02). Both come through here, so Enter dispatches the row the popup would paint
@@ -2889,11 +2798,10 @@ export function App({
    * The tick schedule only paints it.
    */
   const selectPopupRow = (popup: 'menu' | 'mention', index: number): void => {
-    if (popupChoice.current[popup] === index) return
-    popupChoice.current[popup] = index
-    setPopupTick(tick => tick + 1)
+    if (ui.get().popupChoice[popup] === index) return
+    ui.set(prev => ({ ...prev, popupChoice: { ...prev.popupChoice, [popup]: index } }))
   }
-  const popups = composerPopups(input, cursor, popupChoice.current.menu, popupChoice.current.mention, {
+  const popups = composerPopups(input, cursor, ui.get().popupChoice.menu, ui.get().popupChoice.mention, {
     menu: menuDismissed,
     mention: mentionDismissed,
   })
@@ -2914,8 +2822,8 @@ export function App({
     // that lands in the same stdin chunk as a paste must complete that paste's text at its
     // own `@`, not at the offsets the last render saw (review B04, re-audit H05: accepting
     // a file after `@` + pasted `beta` spliced the pre-paste match into the draft).
-    const composer = liveDraft.current.value
-    const token = activeMention(composer, liveDraft.current.position)
+    const composer = ui.get().input
+    const token = activeMention(composer, ui.get().cursor)
     if (token === undefined) return
     const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
     setDraft(`${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`, token.start + fragment.length)
@@ -2954,8 +2862,9 @@ export function App({
   /**
    * This frame is the view that now owns the bottom rows: whatever transition ran while it
    * was being built is committed, so bottom-row hit-testing is live again (Round-4 T04).
+   * The write is silent — it repaints nothing by itself, exactly like the old ref mirror.
    */
-  livePanel.current = bottomPanel
+  setPanelSilent(bottomPanel)
   const bottomLines: RenderedLine[] = bottomPanel === 'picker'
     ? []
     : bottomPanel === 'search'
@@ -3094,14 +3003,11 @@ export function App({
   const updateSearch = (next: string): void => {
     // The ref updates in this same tick, so a coalesced chunk typing several characters
     // reads the query each previous character produced instead of the pre-open '' (H02).
-    liveSearch.current = { query: next, index: liveSearch.current.index }
-    setSearchQuery(next)
-    // Through the memo: the render `setSearchQuery` schedules asks for the same query over
-    // the same rows, and `matchesFor` hands it this pass instead of scanning again.
+    // Through the memo: the render the patch schedules asks for the same query over the
+    // same rows, and `matchesFor` hands it this pass instead of scanning again.
     const matches = matchesFor(logLines, next)
     const index = Math.max(0, matches.length - 1)
-    liveSearch.current = { query: next, index }
-    setSearchIndex(index)
+    ui.set(prev => ({ ...prev, search: { ...prev.search, query: next, index } }))
     const match = matches[index]
     if (match !== undefined) jumpToRow(match.row)
   }
@@ -3110,13 +3016,12 @@ export function App({
   const stepSearch = (step: number): void => {
     // The live query and active match, not the painted ones: a coalesced `Ctrl+F` + `↓` +
     // `Enter` chunk steps the matches the search bar now shows (H02).
-    const { query, index: current } = liveSearch.current
+    const { query, index: current } = ui.get().search
     const matches = matchesFor(logLines, query)
     const count = matches.length
     if (count === 0) return
     const next = (current + step + count) % count
-    liveSearch.current = { query, index: next }
-    setSearchIndex(next)
+    ui.patch({ search: { ...ui.get().search, query, index: next } })
     const match = matches[next]
     if (match !== undefined) jumpToRow(match.row)
   }
@@ -3176,7 +3081,7 @@ export function App({
    * not invalidate its own release.
    */
   const popupSignature = (kind: 'menu' | 'mention'): string => {
-    const composer = liveDraft.current
+    const composer = { value: ui.get().input, position: ui.get().cursor }
     const items = kind === 'menu'
       ? menu.map(match => match.name)
       : mentionMatches.map(candidate => `${candidate.kind}:${candidate.path}`)
@@ -3279,7 +3184,7 @@ export function App({
      * a press or release arriving before the repaint finds the mirror disagreeing with the
      * painted panel and hits nothing until a frame painted the new view (Round-4 T04).
      */
-    const panelHit = livePanel.current === bottomPanel
+    const panelHit = ui.get().panel === bottomPanel
     const direction = wheelDirection(event.button)
     if (diffOverlay !== undefined) {
       // The overlay owns the wheel while it is open: it scrolls the diff, nothing else.
@@ -3301,7 +3206,7 @@ export function App({
       if (activePicker !== undefined && pickerView !== undefined && activePicker.action !== 'approval') {
         // The list picker the wheel scrolls is the one open now, not the frame's copy: a
         // wheel notch landing with an arrow key must move the same selection (Round-4 T02).
-        const live = livePicker.current
+        const live = ui.get().picker
         if (live === undefined) return
         const shown = pickerShown(live)
         if (shown.length === 0) return
@@ -3356,7 +3261,7 @@ export function App({
           // started on the rewind target list and ends on the restore-files confirmation's
           // row confirmed that step instead (Round-4 T02, T03), and a filter typed while the
           // button was held renumbered the list (Round-5 U02).
-          const live = livePicker.current
+          const live = ui.get().picker
           if (live === undefined || live.gen !== hit.gen || live.gen !== activePicker.gen) return
           if (live.filter !== hit.filter) return
           const row = effectiveRows(live)[rowAtRelease]
@@ -3417,7 +3322,7 @@ export function App({
         // Hovering a row of the open theme picker moves its highlight there, so a pointer
         // over the list previews each palette live. The row is read off the frame's own
         // line mapping, and only while the painted picker is still the live instance.
-        const live = livePicker.current
+        const live = ui.get().picker
         if (panelHit && live?.action === 'theme' && pickerView !== undefined && activePicker?.action === 'theme'
           && live.gen === activePicker.gen && pickerPress.current === undefined) {
           const lineIndex = event.y - pickerTop
@@ -3447,7 +3352,7 @@ export function App({
       // The list picker this frame painted must still be the one open: a click landing on a
       // frame whose step has already been replaced (`gen` moved on) arms nothing
       // (Round-4 T02).
-      const live = activePicker.action === 'approval' ? activePicker : livePicker.current
+      const live = activePicker.action === 'approval' ? activePicker : ui.get().picker
       if (live === undefined) return
       if (activePicker.action !== 'approval' && live.gen !== activePicker.gen) return
       const lineIndex = event.y - pickerTop
@@ -3686,13 +3591,13 @@ export function App({
   // ---- keys ----------------------------------------------------------------------------------------------------- //
   useInput((chunk, key) => {
     // The draft as of the last callback, not the last render: a paste earlier in this same
-    // stdin chunk has already written `liveDraft`, and React has not re-rendered yet
+    // stdin chunk has already written the store snapshot, and React has not re-rendered yet
     // (review B04). Every read of the draft in a key handler comes from here.
-    const draftText = liveDraft.current.value
-    const caret = liveDraft.current.position
+    const draftText = ui.get().input
+    const caret = ui.get().cursor
     // The popups this render painted describe the render's draft, caret and selection, and a
     // coalesced stdin chunk arrives before React re-renders: a bracketed paste plus the CR
-    // that ends it has already rewritten `liveDraft`, and an arrow earlier in the same chunk
+    // that ends it has already rewritten the snapshot, and an arrow earlier in the same chunk
     // has already moved `popupChoice` — but the closure's `popups` still names the commands
     // and the row of the text from before (review B04, re-audit H05, re-audit R02: `↑` +
     // Enter ran the command the user had just moved off). The popups are therefore derived
@@ -3703,8 +3608,8 @@ export function App({
     const livePopups = composerPopups(
       draftText,
       caret,
-      popupChoice.current.menu,
-      popupChoice.current.mention,
+      ui.get().popupChoice.menu,
+      ui.get().popupChoice.mention,
       draftText === input && caret === cursor
         ? { menu: menuDismissed, mention: mentionDismissed }
         : { menu: false, mention: false },
@@ -3741,18 +3646,18 @@ export function App({
       return
     }
     // An async picker opener (`/model`, `/effort`, `/preset`, `/permission`, `/resume`) has an
-    // RPC in flight (v0.6.6 G01): `livePicker.current` is still empty, so a key coalesced into
+    // RPC in flight (v0.6.6 G01): `ui.get().picker` is still empty, so a key coalesced into
     // the same stdin chunk (`Alt+P`, `↓`, `Enter`) must be consumed here — falling through
     // would hand it to the composer and run an unsent `!shell` draft. Escape or Ctrl+C cancels
     // the pending open so a hung RPC can never trap the user; a painted approval modal still
     // owns its keys.
-    if (pendingPickerGenRef.current !== null && activePicker?.action !== 'approval') {
+    if (ui.get().pendingPickerToken !== null && activePicker?.action !== 'approval') {
       if (key.escape || (key.ctrl && chunk === 'c')) cancelPendingPicker()
       return
     }
-    const livePickerNow = livePicker.current
+    const livePickerNow = ui.get().picker
     if (livePickerNow !== undefined && livePickerNow.action !== 'approval') {
-      // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
+      // A non-approval picker is open synchronously (`ui.get().picker`), whether or not this frame
       // painted it yet (v0.6.5 N01): `Ctrl+R` opens the history picker through `setPicker`,
       // which writes the ref in the same tick, so a key coalesced in the same stdin chunk
       // (`Ctrl+R`, `↓`, Enter) arrives while `activePicker` is still `undefined`. Before the
@@ -3764,19 +3669,19 @@ export function App({
     }
     if (activePicker !== undefined && pickerView !== undefined) {
       // Every non-approval picker resolves its keys against the instance that is open now
-      // (`livePicker`), not the copy this frame painted: a coalesced `↓` + Enter in one
+      // (`ui.get().picker`), not the copy this frame painted: a coalesced `↓` + Enter in one
       // stdin write must confirm the row the arrow reached (Round-4 T02). A key handled
       // against a frame whose step has already been replaced (an older `gen`) acts on
       // nothing — the new step takes its own fresh action, exactly as an approval needs its
       // own action for a fresh request (Round-4 T01).
       if (activePicker.action !== 'approval') {
-        const liveNow = livePicker.current
+        const liveNow = ui.get().picker
         if (liveNow === undefined || liveNow.gen !== activePicker.gen) return
       }
       /** The picker these keys act on: the live instance, or the painted approval modal. */
       const pickerNow: Picker & { gen?: number } = activePicker.action === 'approval'
         ? activePicker
-        : (livePicker.current as PickerInstance)
+        : (ui.get().picker as PickerInstance)
       if (pickerNow.action === 'approval') {
         // The modal painted one request, and only that request takes these keys: when the
         // request was answered or replaced between this render and this key, navigating,
@@ -3788,10 +3693,10 @@ export function App({
         // approval). Enter does nothing there — approving needs a look at the choices, so
         // leave the inspect view first.
         // The inspect view's live state, read synchronously: `v`, Esc and the scroll keys
-        // below all write `liveApprovalInspect` in the same tick, so a coalesced chunk
+        // below all write the inspect snapshot in the same tick, so a coalesced chunk
         // (`v`, `End`, `Enter` in one stdin write) cannot have Enter resolve against the
         // frame before `v` toggled and approve the request being inspected (v0.6.4 H01).
-        const inspectNow = liveApprovalInspect.current
+        const inspectNow = ui.get().approvalInspect
         const inspectId = approval?.id
         const inspectOpen = inspectId !== undefined && inspectNow.id === inspectId
           && inspectNow.open && approvalPreviewRowsTotal > 0
@@ -3800,9 +3705,7 @@ export function App({
           // rows ends here instead of confirming whatever lands in the same position
           // (Round-4 T03).
           invalidatePointerPresses()
-          liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: !inspectOpen, scroll: 0 }
-          setApprovalInspect(!inspectOpen)
-          setApprovalInspectScroll(0)
+          setApprovalInspectState({ id: inspectId ?? inspectNow.id, open: !inspectOpen, scroll: 0 })
           return
         }
         if (inspectOpen) {
@@ -3813,13 +3716,10 @@ export function App({
           const currentScroll = Math.min(inspectNow.scroll, maxScroll)
           const scrollTo = (next: number): void => {
             const clamped = Math.max(0, Math.min(maxScroll, next))
-            liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: true, scroll: clamped }
-            setApprovalInspectScroll(clamped)
+            setApprovalInspectState({ id: inspectId ?? inspectNow.id, open: true, scroll: clamped })
           }
           if (key.escape) {
-            liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: false, scroll: 0 }
-            setApprovalInspect(false)
-            setApprovalInspectScroll(0)
+            setApprovalInspectState({ id: inspectId ?? inspectNow.id, open: false, scroll: 0 })
             return
           }
           if (key.upArrow || chunk === 'k') { scrollTo(currentScroll - 1); return }
@@ -3899,7 +3799,7 @@ export function App({
       // The live flow decides whether this is a multi-select question: a coalesced chunk
       // that just advanced to the next question must read the question it advanced to,
       // not the one the frame painted (Round-5 U17).
-      const liveFlowNow = liveQuestion.current
+      const liveFlowNow = ui.get().question
       if (pickerNow.action === 'question' && liveFlowNow?.pending.questions[liveFlowNow.index]?.multiSelect === true) {
         if (key.return || chunk === ' ') {
           if (selectedRow !== undefined) void choosePicker(pickerNow, selectedRow)
@@ -3923,11 +3823,11 @@ export function App({
       return
     }
     // Help and search own the keyboard from the synchronous panel mirror, not the painted
-    // `helpOpen`/`searchOpen` state: `?` and `Ctrl+F` record their panel in `livePanel` in
+    // `helpOpen`/`searchOpen` state: `?` and `Ctrl+F` record their panel in `ui.get().panel` in
     // the same tick, so a coalesced chunk (`Ctrl+F`, `↓`, `Enter` — or `?`, `Enter`) is
     // handled by the panel it opened instead of falling through to the composer, where it
     // would run a `!shell` command or submit the draft (v0.6.4 H02).
-    const panelNow = livePanel.current
+    const panelNow = ui.get().panel
     if (panelNow === 'help') {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setHelpPage(page => Math.max(0, page - 1)); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { setHelpPage(page => Math.min(helpGrid.pages - 1, page + 1)); return }
@@ -3943,22 +3843,21 @@ export function App({
     if (panelNow === 'search') {
       // Search mode owns the keyboard until Esc (or Ctrl+F again) closes it: typing edits
       // the query, Enter / Ctrl+N / ↓ step forward and Ctrl+P / ↑ back. The query and active
-      // match come from `liveSearch`, so coalesced typing and stepping see each other.
+      // match come from `ui.get().search`, so coalesced typing and stepping see each other.
       if (key.escape || (key.ctrl && chunk === 'f')) {
         beginPanelTransition(undefined)
-        liveSearch.current = { query: '', index: 0 }
-        setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
+        ui.set(prev => ({ ...prev, search: { ...prev.search, open: false, query: '', index: 0 } }))
         return
       }
       if (key.return || (key.ctrl && chunk === 'n') || key.downArrow) { stepSearch(1); return }
       if ((key.ctrl && chunk === 'p') || key.upArrow) { stepSearch(-1); return }
       if (key.backspace || key.delete) {
-        const query = liveSearch.current.query
+        const query = ui.get().search.query
         updateSearch(deleteBackward(query, query.length).value)
         return
       }
       if (!key.ctrl && !key.meta && !key.tab && chunk.length > 0 && !/[\r\n]/.test(chunk)) {
-        updateSearch(liveSearch.current.query + chunk)
+        updateSearch(ui.get().search.query + chunk)
         return
       }
       return
@@ -3982,18 +3881,18 @@ export function App({
           return
         }
         if (busy) { lastEsc.current = undefined; void controller.cancel(); return }
-        if (liveDraft.current.value.length > 0) {
+        if (ui.get().input.length > 0) {
           lastEsc.current = undefined
           // History keeps what the draft really said: a folded paste expands before it is
           // saved, and the cleared draft takes its folded pastes with it.
-          remember(expandPastePills(liveDraft.current.value, pasteStore.current))
+          remember(expandPastePills(ui.get().input, pasteStore.current))
           clearPasteStore()
           setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
           return
         }
         // Idle with a parked queue (a turn that failed or was interrupted never drains it):
         // the first Esc drops the queue instead of arming the double-Esc rewind.
-        if (!busy && liveDraft.current.value.length === 0 && (state.queuedPrompts?.length ?? 0) > 0) {
+        if (!busy && ui.get().input.length === 0 && (state.queuedPrompts?.length ?? 0) > 0) {
           lastEsc.current = undefined
           controller.clearQueuedPrompts()
           showFlash('Cleared queued prompts', 2)
@@ -4025,8 +3924,8 @@ export function App({
           return
         }
         if (busy) { void controller.cancel(); return }
-        if (liveDraft.current.value.length > 0) {
-          remember(expandPastePills(liveDraft.current.value, pasteStore.current))
+        if (ui.get().input.length > 0) {
+          remember(expandPastePills(ui.get().input, pasteStore.current))
           clearPasteStore()
           setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
           return
@@ -4054,8 +3953,7 @@ export function App({
       setTurnOpen(new Map())
       // Toggle from the synchronous snapshot so two Ctrl+O chords in one stdin write flip
       // twice instead of reading the same painted `expanded` value twice (v0.6.4 L01).
-      const next = !livePrefs.current.expanded
-      livePrefs.current = { ...livePrefs.current, expanded: next }
+      const next = !ui.get().prefs.expanded
       setExpanded(next)
       showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
       return
@@ -4065,7 +3963,7 @@ export function App({
       // and expanded `▾ Thought (N lines)` on the main thread, and a running Flare worker's
       // fixed-height thinking preview between its 1-row and 5-row windows. The expanded flag
       // starts from the mode in force, so a per-block click override is cleared by the flip.
-      const next: ThinkingMode = livePrefs.current.thinking === 'full' ? 'titles' : 'full'
+      const next: ThinkingMode = ui.get().prefs.thinking === 'full' ? 'titles' : 'full'
       controller.setThinking(next)
       persistPrefs({ thinking: next })
       setReasoningOpen(new Map())
@@ -4079,8 +3977,8 @@ export function App({
       // frame paints (Round-4 T03, T04). The live query starts empty in this same tick so
       // keys coalesced behind the opening chord edit the new search (H02).
       beginPanelTransition('search')
-      liveSearch.current = { query: '', index: 0 }
-      setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return
+      ui.set(prev => ({ ...prev, search: { open: true, query: '', index: 0 } }))
+      return
     }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
     if (chunk === '?' && draftText.length === 0 && !key.ctrl && !key.meta) {
@@ -4179,7 +4077,7 @@ export function App({
       // The history cursor as of this key, not the last render: `↑` and `↓` inside one stdin
       // chunk both write it synchronously (v0.6.5 N02), so `↑` + `↓` + Enter restores the
       // draft instead of submitting the history entry the up-arrow just recalled.
-      const currentHistoryIndex = liveHistoryIndex.current
+      const currentHistoryIndex = ui.get().historyIndex
       // ↑ on an empty prompt pops the newest queued follow-up back into the composer for
       // editing: the queue is a staging area, not a locked list. Once it is empty, ↑ walks
       // prompt history as before. The queue is read from the live controller snapshot, not
@@ -4335,17 +4233,17 @@ export function App({
   // here: pasting a literal `11;rgb:0/0/0` (or a DA1 fragment) lands verbatim in the draft.
   usePaste((text) => {
     const pasted = normalizePaste(text)
-    // The panel that owns the bottom rows is the one recorded synchronously (`livePanel`),
+    // The panel that owns the bottom rows is the one recorded synchronously (`ui.get().panel`),
     // not the one this frame painted: a coalesced `?` + paste in one chunk must not edit the
     // composer beneath the help grid (v0.6.5 N01, the same synchronous seam as H02).
-    if (pasted.length === 0 || livePanel.current === 'help' || diffOverlay !== undefined) return
+    if (pasted.length === 0 || ui.get().panel === 'help' || diffOverlay !== undefined) return
     // An async picker opener has an RPC in flight (v0.6.6 G01): until it resolves the paste
     // belongs to neither a picker nor the composer, so it is consumed rather than folded into
     // an unsent draft or an unsent `!shell` (a painted approval modal still takes its keys).
-    if (pendingPickerGenRef.current !== null && activePicker?.action !== 'approval') return
-    const live = livePicker.current
+    if (ui.get().pendingPickerToken !== null && activePicker?.action !== 'approval') return
+    const live = ui.get().picker
     if (live !== undefined) {
-      // A non-approval picker is open synchronously (`livePicker`), whether or not this frame
+      // A non-approval picker is open synchronously (`ui.get().picker`), whether or not this frame
       // painted it yet (v0.6.5 N01): `Ctrl+R` + bracketed paste + Enter in one stdin write
       // must never paste into an unsent `!shell` draft. Until the painted frame agrees with
       // the ref's generation the paste is consumed; once it does, a filterable picker takes
@@ -4362,9 +4260,9 @@ export function App({
       // A painted picker whose live instance was already closed: the paste belongs to neither.
       return
     }
-    if (livePanel.current === 'search') {
+    if (ui.get().panel === 'search') {
       // A paste joins the query on one line, the same way a picker's filter takes it.
-      updateSearch(liveSearch.current.query + pasted.replace(/\s+/g, ' '))
+      updateSearch(ui.get().search.query + pasted.replace(/\s+/g, ' '))
       return
     }
     insertPastedText(pasted)
