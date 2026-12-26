@@ -20,31 +20,18 @@ import {
   captureFailureFor,
   captureTurnCheckpoint,
   checkpointMissReason,
-  checkpointPinRef,
-  checkpointRewindPinKey,
-  clearPendingRewind,
   clearRewindState,
   ensureCheckpointTreeAvailable,
   isGitWorkTree,
   latestStoredCheckpoint,
   loadCheckpoints,
-  loadPendingRewind,
-  pinCheckpointTree,
-  pinRecoveryTree,
   pruneCheckpoints,
-  readCheckpointPinTree,
-  releaseRecoveryPinsForTree,
   restoreGitTree,
-  RESTORE_SNAPSHOT_PIN_KEY,
-  RESTORE_TARGET_PIN_KEY,
   saveCheckpoint,
-  savePendingRewind,
   saveRewindState,
   snapshotWorkingTree,
-  unpinCheckpointTree,
   verifyCheckpointRepoRoot,
   type CheckpointResult,
-  type PendingRewindRecord,
   type RewindState,
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
@@ -79,15 +66,6 @@ const REPLAY_PAGE_SIZE = 5_000
  * of the log must not hang startup. Reaching it is noted as truncated replay.
  */
 const REPLAY_MAX_PAGES = 200
-/**
- * How long a staged `/rewind` marker may sit on disk before recovery stops trusting it.
- *
- * A marker older than this is no longer evidence that the process died mid-restore: the
- * state directory may have been copied, restored from a backup, or simply left alone for
- * days, and auto-restoring then would revert a working tree nobody asked to move. Recovery
- * refuses the auto-restore and clears the marker instead of overwriting anything.
- */
-export const PENDING_REWIND_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 /**
  * One session-log event with the absolute index it occupies in the merged log, so a
@@ -253,12 +231,6 @@ export class SessionController {
    * {@link onChildExit}; every admission check reads it.
    */
   private childTerminated = false
-  /**
-   * How old a staged `/rewind` marker may be before recovery refuses to auto-restore it
-   * ({@link PENDING_REWIND_MAX_AGE_MS}). A field rather than a constant so a caller — a
-   * test, or a future profile knob — can tighten or widen the window without a fake clock.
-   */
-  private pendingRewindMaxAgeMs = PENDING_REWIND_MAX_AGE_MS
   /**
    * The outcome of the last `turn/end` in this session (`completed`, `interrupted`, `error`…).
    * Only a completed turn lets the queued follow-up prompts drain automatically; a failed or
@@ -2403,7 +2375,7 @@ export class SessionController {
    * `/fork` and `/rewind` both finish here: they are already the switch in progress, so
    * they must not be refused by the lock they are holding.
    */
-  private async enterSession(sessionId: string, options: { skipPendingRewind?: boolean } = {}): Promise<ResumeInfo> {
+  private async enterSession(sessionId: string): Promise<ResumeInfo> {
     const previous = this.state.sessionId
     if (previous === sessionId) {
       return { sessionId, title: this.state.title, turns: 0, hiddenTurns: 0, replayed: false }
@@ -2604,13 +2576,6 @@ export class SessionController {
     for (const event of events as Array<Record<string, any>>) {
       this.profile.onSessionEvent?.(event, this.profileHost, { replaying: true })
     }
-    // A `/rewind` stages its working-tree restore on the child's store before running it
-    // (`rewindSessionLocked`): a marker still on disk here means a previous process died
-    // between the fork and the checkout, so the restore is finished before anything else
-    // — the baseline capture below included — looks at the working tree. The rewind that
-    // staged it passes `skipPendingRewind` because it runs its own restore (and reports
-    // its own failure) right after.
-    if (options.skipPendingRewind !== true) await this.recoverPendingRewind(sessionId, cwd)
     // A session opened or resumed here may already have turns whose `turn/end` this
     // TUI never saw, so it has no checkpoints for them. The working tree as it is
     // right now is the boundary *before the next turn*: recording it for the turn
@@ -2818,7 +2783,6 @@ export class SessionController {
     // rewind touches no file, so it takes no snapshot and records no recovery point.
     let snapshotTree: string | undefined
     let snapshotRepoRoot: string | undefined
-    let snapshotInfoExclude: string | undefined
     if (restoreTree) {
       const snapshot = await snapshotWorkingTree(cwd)
       if (!snapshot.ok || snapshot.tree === undefined) {
@@ -2847,13 +2811,12 @@ export class SessionController {
       // this rewind leaves behind. A snapshot that only lives in memory is no recovery
       // point at all, so a failed save refuses the rewind here — before the fork, before
       // any checkout — exactly like a failed snapshot (audit S9).
-      const recorded = saveRewindState(from, this.turnCount, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
+      const recorded = saveRewindState(from, this.turnCount, snapshot.tree, undefined, undefined, snapshot.repoRoot)
       if (!recorded.ok) {
         throw new Error(`could not record the pre-rewind state: ${recorded.error ?? 'unknown error'}`)
       }
       snapshotTree = snapshot.tree
       snapshotRepoRoot = snapshot.repoRoot
-      snapshotInfoExclude = snapshot.infoExclude
     }
     const fork = await this.connection.client.request(BRIDGE_METHODS.sessionFork, {
       sessionId: from,
@@ -2862,32 +2825,6 @@ export class SessionController {
     }) as { sessionId?: unknown }
     const childId = typeof fork?.sessionId === 'string' && fork.sessionId.length > 0 ? fork.sessionId : ''
     if (childId.length === 0) throw new Error('session/fork returned no session id')
-    // Stage the restore on the child's store *before* running it. A crash between the
-    // fork and the checkout otherwise leaves a child whose conversation is rewound while
-    // the working tree still holds the later turns, with nothing recording what was
-    // owed: the marker (`pendingRewind`) is what a later `enterSession` reads to finish
-    // the restore. It is cleared once the restore settles in either direction, so the
-    // marker means "crashed mid-restore" and never "watched a restore fail".
-    let pendingStaged = false
-    if (restoreTree && checkpoint !== undefined && snapshotTree !== undefined) {
-      const staged = savePendingRewind(childId, {
-        fromSessionId: from,
-        childSessionId: childId,
-        targetTurn: target,
-        tree: checkpoint.tree,
-        currentTree: snapshotTree,
-        repoRoot: snapshotRepoRoot ?? checkpoint.repoRoot ?? cwd,
-        ...(checkpoint.infoExclude === undefined ? {} : { infoExclude: checkpoint.infoExclude }),
-        createdAt: Date.now(),
-      })
-      pendingStaged = staged.ok
-      if (!staged.ok) {
-        this.addNotice(
-          `rewind: the restore could not be staged (${staged.error ?? 'unknown error'}) — an interrupted restore cannot be recovered`,
-          'warn',
-        )
-      }
-    }
     // The checkpoint names the work tree it was captured in: a checkpoint from another
     // worktree of the same repository would resolve (they share the object store) but
     // restore that worktree's files over this one's, so the restore refuses instead.
@@ -2895,31 +2832,11 @@ export class SessionController {
       ? await restoreGitTree(cwd, checkpoint.tree, {
           currentTree: snapshotTree,
           ...(checkpoint.repoRoot === undefined ? {} : { expectedRepoRoot: checkpoint.repoRoot }),
-          // The patterns `.git/info/exclude` held at the target turn: that file is in no
-          // tree, so what the turn ignored has to travel with the checkpoint (audit S10).
-          ...(checkpoint.infoExclude === undefined ? {} : { targetInfoExclude: checkpoint.infoExclude }),
         })
       : undefined
-    // The live attempt has settled, so the marker must not outlive it: a restore that
-    // succeeded is done, and one that failed or was refused has already been reported
-    // (the error notice below) and answered the question the marker exists to ask. A
-    // marker still on disk means the process died between the fork and this checkout —
-    // nothing else — so a later resume never re-runs a restore the user already watched
-    // fail, and never reverts edits made after it.
-    if (restored !== undefined && pendingStaged) {
-      const cleared = clearPendingRewind(childId)
-      if (!cleared.ok) {
-        this.addNotice(
-          `rewind: the restore outcome was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may restore again`,
-          'warn',
-        )
-      }
-    }
     // As with `/fork`, the child is entered through the resume path, which clears the
-    // profile's per-session state and replays the restored log into it. The pending
-    // rewind is skipped: this rewind owns the marker and has just run the restore (and
-    // reported its own failure), so a second attempt here would only duplicate it.
-    const info = await this.enterSession(childId, { skipPendingRewind: true })
+    // profile's per-session state and replays the restored log into it.
+    const info = await this.enterSession(childId)
     // Turns at or before the restored boundary carry into the fork, so the child can
     // rewind again; the checkpoint the child starts from is the one just restored.
     for (const entry of checkpoints) {
@@ -2930,7 +2847,7 @@ export class SessionController {
     // happened, so a failure here is reported rather than thrown. A conversation-only
     // rewind leaves the tree alone, so it records nothing there either.
     if (snapshotTree !== undefined) {
-      const childRecorded = saveRewindState(childId, target, snapshotTree, undefined, undefined, snapshotRepoRoot, snapshotInfoExclude)
+      const childRecorded = saveRewindState(childId, target, snapshotTree, undefined, undefined, snapshotRepoRoot)
       if (!childRecorded.ok) {
         this.addNotice(
           `rewind: the pre-rewind state was not recorded in ${shortSessionId(childId)} (${childRecorded.error ?? 'unknown error'}) — /rewind 0 there cannot undo this`,
@@ -3062,9 +2979,6 @@ export class SessionController {
         : `nothing to restore: this session has no checkpoint (the capture for turn ${this.turnCount} failed: ${failure.error})`)
     }
     const tree = latest.rewind?.tree ?? latest.tree
-    // The exclude patterns that belong to the tree being restored: a pre-rewind state's
-    // own, when that is the tree, otherwise the checkpoint's (audit S10).
-    const targetInfoExclude = latest.rewind === undefined ? latest.infoExclude : latest.rewind.infoExclude
     const snapshot = await snapshotWorkingTree(cwd)
     if (!snapshot.ok || snapshot.tree === undefined) {
       throw new Error(`could not snapshot the working tree: ${snapshot.error ?? 'unknown error'}`)
@@ -3097,119 +3011,34 @@ export class SessionController {
     // displaced (audit B18). A failed save refuses the restore — nothing is
     // overwritten with no way back (audit S9).
     const previousRewind = latest.rewind
-    // Both swap trees stay reachable through the restore (re-audit H01). Recording the
-    // snapshot moves the entry's undo pin (`turn-<n>-rewind`) onto the snapshot, so the tree
-    // being restored — the entry's `rewind` tree, or its own tree when there is no undo
-    // state — is pinned under the temporary `restore-target` key, and the snapshot under a
-    // temporary key of its own until the entry's own undo pin really names it. Both pins are
-    // written and verified BEFORE the swap record moves: a pin that silently failed to
-    // write would otherwise leave the state this attempt displaces reachable by nothing
-    // (Round-3 R05).
-    const pinRoot = verdict.repoRoot
-    const pinTemporary = (key: string, value: string): void => {
-      if (pinRoot !== undefined) pinCheckpointTree(pinRoot, from, key, value)
-    }
-    const unpinTemporary = (key: string): void => {
-      if (pinRoot !== undefined) unpinCheckpointTree(pinRoot, from, key)
-    }
-    const pinHolds = (key: string, value: string): boolean =>
-      pinRoot === undefined || readCheckpointPinTree(pinRoot, from, key) === value
-    /** Whether the entry's own undo pin already names the snapshot this attempt saved. */
-    const entryUndoPinHoldsSnapshot = (): boolean =>
-      pinRoot !== undefined && readCheckpointPinTree(pinRoot, from, checkpointRewindPinKey(latest.turn)) === snapshot.tree
-    pinTemporary(RESTORE_TARGET_PIN_KEY, tree)
-    pinTemporary(RESTORE_SNAPSHOT_PIN_KEY, snapshot.tree)
-    if (!pinHolds(RESTORE_TARGET_PIN_KEY, tree) || !pinHolds(RESTORE_SNAPSHOT_PIN_KEY, snapshot.tree)) {
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      throw new Error('could not pin both trees this rewind swaps — refusing to restore with no way back')
-    }
-    // The durable recovery reference for the tree being restored is created and verified
-    // BEFORE the swap record moves and before a single file is written (Round-4 T06).
-    //
-    // A partial restore advertises this unique `recovery-<unique>` ref as the way back to the
-    // target tree, so the ref has to exist already: creating it only after the failure — and
-    // falling back to the temporary `restore-target` key when creation failed, which the same
-    // branch then unpinned at once — advertised a ref that did not exist while `git gc`
-    // pruned the tree it claimed to keep. `pinRecoveryTree` verifies its own write and the
-    // re-read below repeats it; a failure refuses the swap with nothing moved and no ref left.
-    const recovery: { ok: boolean; key?: string; ref?: string; error?: string } = pinRoot === undefined
-      ? { ok: true }
-      : pinRecoveryTree(pinRoot, from, tree)
-    const recoveryKey = recovery.ok ? recovery.key : undefined
-    const recoveryHolds = recovery.ok
-      && (pinRoot === undefined || (recoveryKey !== undefined && pinHolds(recoveryKey, tree)))
-    if (!recoveryHolds) {
-      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      throw new Error(`could not pin the tree this rewind restores for recovery — refusing to restore with no way back${recovery.error === undefined ? '' : ` (${recovery.error})`}`)
-    }
-    const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot, snapshot.infoExclude)
+    // The pre-restore snapshot is recorded before a single file is written: it becomes the
+    // entry's `rewind` state, which is what makes a second `/rewind 0` swap back to the
+    // state this one displaced. A failed save refuses the restore — nothing is overwritten
+    // with no way back.
+    const recorded = saveRewindState(from, latest.turn, snapshot.tree, undefined, undefined, snapshot.repoRoot)
     if (!recorded.ok) {
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
       throw new Error(`could not record the pre-restore state: ${recorded.error ?? 'unknown error'}`)
     }
-    // The entry's undo pin now keeps the snapshot reachable; the temporary pin is only kept
-    // when the store's own pin could not be written.
-    if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
     const restored = await restoreGitTree(cwd, tree, {
       currentTree: snapshot.tree,
       expectedRepoRoot: verdict.repoRoot,
-      ...(targetInfoExclude === undefined ? {} : { targetInfoExclude }),
     })
     const label = latest.rewind === undefined
       ? `turn ${latest.turn}`
       : `the state before the rewind at turn ${latest.turn}`
     if (restored.ok) {
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      // The tree was restored: a partial-restore recovery reference that was only waiting
-      // for this restore is owed to nothing any more (Round-3 R05).
-      if (pinRoot !== undefined) releaseRecoveryPinsForTree(pinRoot, from, tree)
       this.addNotice(`Restored ${label} in ${shortSessionId(from)}`, 'dim')
     } else if (restored.wroteFiles === true) {
-      // The restore wrote some paths before it failed (`checkout-index` runs path by path,
-      // and a failure after it has already changed the working tree): the tree it displaced
-      // is only reachable through the undo record, so that record is kept and both trees
-      // stay pinned — the snapshot as the entry's undo state, the restore target under a
-      // durable recovery ref of its own. Rolling the record back here would drop the only
-      // reference to the state this attempt displaced (re-audit H01).
-      //
-      // The target tree cannot keep the temporary `restore-target` pin: that name belongs
-      // to the next `/rewind 0`, which would overwrite this reference and then delete it on
-      // its own success — dropping the tree this attempt had only partly written. The unique
-      // `recovery-<unique>` ref created and verified before the swap keeps it reachable until
-      // a restore of that very tree finishes (Round-3 R05); it is kept exactly as it was
-      // pruned-free, never replaced by a temporary key that is about to be unpinned
-      // (Round-4 T06).
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      if (entryUndoPinHoldsSnapshot()) unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      // Only a verified recovery ref is advertised as the way back: a pin that could not be
-      // written refused this swap long before the checkout ran.
-      const recoveryRef = recoveryKey !== undefined
-        ? checkpointPinRef(from, recoveryKey)
-        : checkpointPinRef(from, RESTORE_TARGET_PIN_KEY)
+      // The restore wrote some paths before failing: the snapshot is kept as the entry's
+      // undo state (rolling it back would drop the only record of the displaced state).
       this.addNotice(
-        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it; the tree this attempt restored stays pinned at ${recoveryRef}`,
+        `rewind: the working tree was only partly restored (${restored.error ?? 'unknown error'}) — the state before this attempt is saved as the undo state for turn ${latest.turn}, so /rewind 0 restores it`,
         'err',
       )
     } else {
-      // The restore refused before touching the working tree (a preflight refusal, a
-      // worktree mismatch, a tree the repository does not hold): the swap record the entry
-      // held before this attempt is put back — including clearing the field entirely when
-      // there was none — so a refused `/rewind 0` leaves nothing behind, a retry restores
-      // what it should, and the transcript never claims a restore that did not happen
-      // (review S05, re-audit M02).
+      // The restore refused before touching the working tree: put back the undo record the
+      // entry held before this attempt so a retry restores what it should.
       this.restoreUndoDestination(from, latest.turn, previousRewind)
-      unpinTemporary(RESTORE_TARGET_PIN_KEY)
-      unpinTemporary(RESTORE_SNAPSHOT_PIN_KEY)
-      // Nothing was restored, so the recovery reference this attempt created is owed to
-      // nothing: exactly that one ref is dropped again. An older recovery ref naming the
-      // same tree belongs to an earlier partial restore and stays (Round-4 T06).
-      if (recoveryKey !== undefined) unpinTemporary(recoveryKey)
       this.addNotice(`rewind: the working tree was not restored (${restored.error ?? 'unknown error'})`, 'err')
     }
     return {
@@ -3248,7 +3077,7 @@ export class SessionController {
       return
     }
     const put = saveRewindState(
-      sessionId, turn, previous.tree, undefined, () => previous.createdAt, previous.repoRoot, previous.infoExclude,
+      sessionId, turn, previous.tree, undefined, () => previous.createdAt, previous.repoRoot,
     )
     if (!put.ok) {
       this.addNotice(
@@ -3368,138 +3197,6 @@ export class SessionController {
       )
     }
     return at
-  }
-
-  /**
-   * Finish — or refuse to finish — a `/rewind` that was staged on `sessionId`'s store but
-   * never completed: the process died between `session/fork` and the working-tree checkout.
-   *
-   * The marker names both trees, so recovery first snapshots the live working tree and
-   * then decides, without guessing:
-   * - the live tree already equals the marker's `tree`: the rewind finished before the
-   *   crash, so the marker is cleared quietly and nothing is checked out;
-   * - the live tree equals the marker's `currentTree`: nothing moved since staging, so the
-   *   restore the rewind owed is completed and the marker cleared;
-   * - the live tree matches neither: files changed after the crash, so the working tree is
-   *   left exactly as it is and the marker kept, with a warning naming the skipped rewind.
-   *
-   * A marker older than {@link PENDING_REWIND_MAX_AGE_MS} is stale evidence rather than a
-   * pending crash — the state directory may have been copied or left alone for days — so
-   * it is cleared with a warning instead of reverting a repository nobody asked to move.
-   * A failed snapshot or restore keeps the marker so a later resume can try again.
-   */
-  private async recoverPendingRewind(sessionId: string, cwd: string): Promise<void> {
-    const pending = loadPendingRewind(sessionId)
-    if (pending === undefined) return
-    const turn = pending.targetTurn
-    const maxAgeMs = this.pendingRewindMaxAgeMs
-    const ageMs = Date.now() - pending.createdAt
-    if (!Number.isFinite(ageMs) || Math.abs(ageMs) > maxAgeMs) {
-      const hours = Math.max(1, Math.round(maxAgeMs / 3_600_000))
-      this.addNotice(
-        `rewind recovery skipped: the staged rewind to turn ${turn} is older than the ${hours}h recovery window — the working tree was not restored; run /rewind explicitly if you still want turn ${turn}`,
-        'warn',
-      )
-      this.clearRecoveredPendingRewind(sessionId)
-      return
-    }
-    const verdict = await verifyCheckpointRepoRoot(cwd, pending.repoRoot)
-    if (!verdict.ok) {
-      this.addNotice(
-        `rewind recovery failed: ${verdict.error ?? 'the staged rewind names no work tree'} — turn ${turn} was not restored`,
-        'err',
-      )
-      return
-    }
-    // The live tree is the evidence: the marker records what the working tree held when
-    // the rewind was staged (`currentTree`) and where it was going (`tree`), so only a tree
-    // still matching one of those two is safe to move. The snapshot runs neutralised like
-    // every other checkpoint read, so a repository config cannot run code here either.
-    const live = await snapshotWorkingTree(cwd)
-    if (!live.ok || live.tree === undefined) {
-      this.addNotice(
-        `rewind recovery failed: could not snapshot the working tree (${live.error ?? 'unknown error'}) — turn ${turn} was not restored`,
-        'err',
-      )
-      return
-    }
-    const liveTree = live.tree.toLowerCase()
-    if (liveTree === pending.tree.toLowerCase()) {
-      // The restore the crash interrupted had already finished: nothing is checked out and
-      // nothing is overwritten. Only the bookkeeping the crash can also have skipped is
-      // filled in (the carried-over checkpoints and the undo point), then the marker goes.
-      this.recordRecoveredRewind(sessionId, pending)
-      this.clearRecoveredPendingRewind(sessionId)
-      return
-    }
-    if (liveTree !== pending.currentTree.toLowerCase()) {
-      // Files changed after the crash: a restore from `currentTree` would overwrite them,
-      // so the working tree is left exactly as it is. The marker stays — the rewind never
-      // ran — and the warning names the explicit `/rewind` that still can.
-      this.addNotice(
-        `rewind recovery skipped: the working tree changed since the interrupted rewind to turn ${turn} was staged — the working tree was not restored; run /rewind explicitly if you still want turn ${turn}`,
-        'warn',
-      )
-      return
-    }
-    // The staged tree has to still be in the object store: maintenance may have pruned it
-    // since the crash, and a restore that cannot find its tree must not report a recovery
-    // (review B11). The marker stays so a later resume can report it again.
-    const availability = await ensureCheckpointTreeAvailable(cwd, pending.tree)
-    if (!availability.ok || !availability.available) {
-      this.addNotice(
-        `rewind recovery failed: ${availability.error ?? 'the staged rewind tree is not in this repository any more'} — turn ${turn} was not restored`,
-        'err',
-      )
-      return
-    }
-    const restored = await restoreGitTree(cwd, pending.tree, {
-      currentTree: pending.currentTree,
-      expectedRepoRoot: pending.repoRoot,
-      ...(pending.infoExclude === undefined ? {} : { targetInfoExclude: pending.infoExclude }),
-    })
-    if (!restored.ok) {
-      this.addNotice(
-        `rewind recovery failed: ${restored.error ?? 'the working tree was not restored'} — turn ${turn} was not restored`,
-        'err',
-      )
-      return
-    }
-    this.recordRecoveredRewind(sessionId, pending)
-    this.clearRecoveredPendingRewind(sessionId)
-    this.addNotice(`Completed interrupted rewind to turn ${turn}`, 'dim')
-  }
-
-  /**
-   * The checkpoints a crashed rewind still owed: the parent's entries at or before the
-   * target turn, and the pre-rewind tree as this session's undo point. Each is written only
-   * when missing, so a recovery that runs after the rewind got further never overwrites
-   * newer state.
-   */
-  private recordRecoveredRewind(sessionId: string, pending: PendingRewindRecord): void {
-    const have = new Set(loadCheckpoints(sessionId).map(entry => entry.turn))
-    if (!have.has(pending.targetTurn)) {
-      for (const entry of loadCheckpoints(pending.fromSessionId)) {
-        if (entry.turn > pending.targetTurn || have.has(entry.turn)) continue
-        saveCheckpoint({ ...entry, sessionId })
-        have.add(entry.turn)
-      }
-    }
-    const target = loadCheckpoints(sessionId).find(entry => entry.turn === pending.targetTurn)
-    if (target?.rewind === undefined) {
-      saveRewindState(sessionId, pending.targetTurn, pending.currentTree, undefined, undefined, pending.repoRoot, pending.infoExclude)
-    }
-  }
-
-  /** Clear a recovery marker whose outcome is known, warning when the clear itself fails. */
-  private clearRecoveredPendingRewind(sessionId: string): void {
-    const cleared = clearPendingRewind(sessionId)
-    if (!cleared.ok) {
-      this.addNotice(
-        `rewind: the recovery outcome was not recorded (${cleared.error ?? 'unknown error'}) — a later resume may act on the marker again`,
-        'warn',
-      )
-    }
   }
 
   async listPresets(): Promise<PresetList> {
