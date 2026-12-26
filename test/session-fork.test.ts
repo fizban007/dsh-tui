@@ -4,6 +4,8 @@ import { forkStoredSession, type ForkSourceLike, type SessionDataServiceLike } f
 interface FakeOptions {
   /** Events in the stored log (`seq` of the read snapshot). */
   total?: number
+  /** Stored-event count dsh 0.4.0+ exposes separately from `seq` (read-time repairs excluded). */
+  persistedEventCount?: number
   cwd?: string
   /** Replace the fork's rejection (e.g. a `SessionForkError` with a code). */
   forkError?: unknown
@@ -60,6 +62,7 @@ function fakeSessionData(options: FakeOptions = {}) {
   const source: ForkSourceLike = {
     header: { cwd: options.cwd ?? '/work' },
     seq: total,
+    ...(options.persistedEventCount === undefined ? {} : { persistedEventCount: options.persistedEventCount }),
     async fork(childId, forkOptions) {
       state.events.push('fork')
       state.forks.push({ childId, at: forkOptions.at, meta: forkOptions.meta })
@@ -99,6 +102,27 @@ describe('session/fork', () => {
     expect(state.flushed).toBe(1)
     expect(state.closed).toBe(1)
     expect(state.appended).toEqual([])
+  })
+
+  it('forks at the newest stored event when a snapshot has read-time repair closers', async () => {
+    const { sessionData, state } = fakeSessionData({ total: 16, persistedEventCount: 14 })
+    const result = await forkStoredSession(sessionData, { sessionId: 'sess' }, { newId: () => 'child-1' })
+    expect(result).toEqual({ sessionId: 'child-1', at: 13 })
+    expect(state.forks[0]?.at).toBe(13)
+  })
+
+  it('treats a zero stored-event count as empty even when read-time repairs make seq positive', async () => {
+    const { sessionData, state } = fakeSessionData({ total: 2, persistedEventCount: 0 })
+    await expect(forkStoredSession(sessionData, { sessionId: 'sess' }, { newId: () => 'c' }))
+      .rejects.toThrow(/has no events to fork yet/)
+    expect(state.forks).toEqual([])
+  })
+
+  it('falls back to seq when persistedEventCount is absent (dsh 0.3.x snapshots)', async () => {
+    const { sessionData, state } = fakeSessionData({ total: 5 })
+    const result = await forkStoredSession(sessionData, { sessionId: 'sess' }, { newId: () => 'c' })
+    expect(result).toEqual({ sessionId: 'c', at: 4 })
+    expect(state.forks[0]?.at).toBe(4)
   })
 
   it('passes an explicit fork point and origin through', async () => {

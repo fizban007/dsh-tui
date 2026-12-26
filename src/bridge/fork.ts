@@ -48,8 +48,19 @@ export interface ForkChildLike {
 /** The slice of a stored session's read-only data that forking needs. */
 export interface ForkSourceLike {
   readonly header?: { cwd?: unknown }
-  /** Number of events in the log: an inclusive fork point is `< seq`. */
+  /**
+   * Number of events in the log: an inclusive fork point is `< seq`.
+   * On dsh 0.4.0+ a read-only snapshot may include in-memory interrupted-turn
+   * closers that `seq` counts but storage does not; use
+   * {@link persistedEventCount} for the stored log length when available.
+   */
   readonly seq?: number
+  /**
+   * Number of events stored in the persistence log, excluding in-memory
+   * interrupted-turn closers added when opening a crashed session for reading
+   * (dsh 0.4.0+). Absent on older dsh builds, where {@link seq} is the only count.
+   */
+  readonly persistedEventCount?: number
   fork(childId: string, options: { at: number; meta?: Record<string, unknown> }): Promise<ForkChildLike>
   /**
    * Release hook for the read snapshot, when a backend offers one.
@@ -103,11 +114,22 @@ function forkTitle(value: unknown): string | undefined {
   return one.length > MAX_TITLE_CHARS ? one.slice(0, MAX_TITLE_CHARS - 1).trimEnd() + '…' : one
 }
 
-/** The newest event index of a read snapshot: `seq` counts the log's events. */
+/**
+ * The newest event index to fork at by default.
+ *
+ * dsh 0.4.0+ rejects a fork boundary at or past `persistedEventCount`, while
+ * `seq` can include read-time interrupted-turn closers that are not stored yet.
+ * Prefer `persistedEventCount` when it is a finite number so a default fork
+ * lands on a stored event, falling back to `seq` for dsh 0.3.x where
+ * `persistedEventCount` is absent. Zero stored events yields no fork point.
+ */
 function newestEventIndex(source: ForkSourceLike): number | undefined {
-  if (typeof source.seq !== 'number' || !Number.isFinite(source.seq)) return undefined
-  const count = Math.floor(source.seq)
-  return count > 0 ? count - 1 : undefined
+  const count = typeof source.persistedEventCount === 'number' && Number.isFinite(source.persistedEventCount)
+    ? source.persistedEventCount
+    : source.seq
+  if (typeof count !== 'number' || !Number.isFinite(count)) return undefined
+  const events = Math.floor(count)
+  return events > 0 ? events - 1 : undefined
 }
 
 /**

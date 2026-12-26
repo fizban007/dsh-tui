@@ -675,6 +675,7 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
 
       checkCancelled()
       handle = await agents.createFromData(data, {
+        // Required by dsh 0.3.x; cleanly ignored by dsh 0.4.0+.
         mode: 'create',
         agentOptions,
         setup: async (childCtx: any, child: any) => {

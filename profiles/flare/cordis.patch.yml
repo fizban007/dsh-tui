@@ -61,6 +61,9 @@
     personaPrefix: ''
 - id: working-directory-context
   disabled: true
+# 0.4.0+ session-environment:other-directories context breaks Flare prompt parity; disable (harmless no-op on 0.3.x).
+- id: session-environment
+  disabled: true
 - id: agent-instructions
   disabled: true
 - id: plan-mode

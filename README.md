@@ -18,7 +18,7 @@ See [docs/architecture.md](docs/architecture.md) for the overlay, bridge, profil
 Requirements:
 
 - **Node.js ≥ 24**
-- **`dsh`** on `PATH` (tested against `@deepseek-ai/dsh` `0.3.0-rc.4` and `0.3.0-rc.5`; `DSH_HOME` defaults to `~/.dsh`)
+- **`dsh`** on `PATH` (tested against `@deepseek-ai/dsh` `0.3.0-rc.4`, `0.3.0-rc.5`, and `0.4.0-rc.1`; `DSH_HOME` defaults to `~/.dsh`)
 
 ```sh
 # Install globally from GitHub (npm 12+ requires --allow-git=root for git specs):
