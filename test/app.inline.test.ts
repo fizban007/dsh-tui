@@ -24,6 +24,7 @@ import { ALIASES } from '../src/core/commands.js'
 import type { ProfileExtension, ProfilePickerSpec } from '../src/profiles/types.js'
 import { cellWidth, plain } from '../src/ui/lines.js'
 import { selectionText } from '../src/ui/selection.js'
+import * as searchModule from '../src/ui/search.js'
 
 /** A non-TTY stdout: Ink then writes only new `<Static>` rows per frame and the last frame at unmount. */
 class Capture extends Writable {
@@ -1683,6 +1684,62 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const escapedOut = escaped.stdout.text()
     expect(escapedOut).not.toContain('/ needle')
     expect(escapedOut).toContain('? for shortcuts')
+  })
+
+  it('scans the transcript once per typed query and reuses the result across ticks (v0.5.6 Phase 2)', async () => {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'alpha prompt' },
+      { id: 2, kind: 'assistant', text: 'the needle is here\nand another needle too' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false }))
+    const open = mountFull(controller, 100, 20)
+    await tick()
+    open.stdin.write('\x06')
+    await tick()
+    const spy = vi.spyOn(searchModule, 'findMatches')
+    try {
+      // One stdin chunk `needle`: `updateSearch` scans once to pick and jump to the newest
+      // match, and the render `setSearchQuery` schedules answers from the same memo instead
+      // of scanning the transcript a second time. Unrelated re-renders (pressing a key that
+      // does not change the query) hit the `useMemo` and scan nothing at all.
+      open.stdin.write('needle')
+      await tick()
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy).toHaveBeenLastCalledWith(expect.any(Array), 'needle')
+      // Unrelated re-renders (another tick, no query change) hit the `useMemo`: no rescan.
+      await tick()
+      expect(spy).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
+    open.app.unmount()
+    await tick()
+    // The search still works: two matches were counted and the newest was active.
+    const painted = open.stdout.text()
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    expect(painted).toContain('/ needle')
+    expect(painted).toContain('2/2')
+
+    // A changed query scans exactly once more, and a query that matches nothing too.
+    const second = mountFull(controller, 100, 20)
+    await tick()
+    second.stdin.write('\x06')
+    await tick()
+    const spy2 = vi.spyOn(searchModule, 'findMatches')
+    try {
+      second.stdin.write('needle')
+      await tick()
+      expect(spy2).toHaveBeenCalledTimes(1)
+      second.stdin.write('x')
+      await tick()
+      expect(spy2).toHaveBeenCalledTimes(2)
+      expect(spy2).toHaveBeenLastCalledWith(expect.any(Array), 'needlex')
+    } finally {
+      spy2.mockRestore()
+    }
+    second.app.unmount()
+    await tick()
   })
 })
 

@@ -75,7 +75,7 @@ marked.use({ extensions: [...CJK_EMPHASIS_EXTENSIONS] })
 // ---- lexer cache + plain-text fast path ------------------------------------------------------ //
 
 /** Bound on the block-token LRU: entry count and total source characters held. */
-const LEX_CACHE_MAX_ENTRIES = 200
+const LEX_CACHE_MAX_ENTRIES = 1000
 const LEX_CACHE_MAX_CHARS = 200 * 1024
 /** Sources longer than this are lexed but never cached (a streaming answer would thrash it). */
 const LEX_CACHE_MAX_SOURCE = 20 * 1024
@@ -190,9 +190,46 @@ function isInside(root: string, candidate: string): boolean {
  * alike) open a `file://` URL with a `#L` fragment inconsistently, while the bare URL always
  * lands on the file.
  */
-export function resolveFileHref(token: string, cwd: string | undefined): string | undefined {
-  const raw = String(token ?? '').trim()
-  if (raw.length === 0) return undefined
+/**
+ * Bound on the caches behind {@link resolveFileHref}: the `realpathSync(cwd)` answers (one per
+ * workspace) and the resolved `(cwd, token)` answers. Both are bounded LRU maps, because a
+ * session can visit many working directories and a transcript can name thousands of distinct
+ * code spans (v0.5.6 Phase 2).
+ */
+const REAL_ROOT_CACHE_MAX_ENTRIES = 64
+const FILE_HREF_CACHE_MAX_ENTRIES = 2000
+
+/** `resolve(cwd)` → `realpathSync(cwd)`, refreshed on use, evicted oldest-first. */
+const realRootCache = new Map<string, string>()
+
+/** Real path of a workspace root, cached: the formatter resolves this once per file, not per render. */
+function realRootOf(root: string): string {
+  const hit = realRootCache.get(root)
+  if (hit !== undefined) {
+    // Refresh recency: re-insert so the LRU's first key is the oldest.
+    realRootCache.delete(root)
+    realRootCache.set(root, hit)
+    return hit
+  }
+  const real = realpathSync(root)
+  realRootCache.set(root, real)
+  while (realRootCache.size > REAL_ROOT_CACHE_MAX_ENTRIES) {
+    const oldest = realRootCache.keys().next().value
+    if (oldest === undefined) break
+    realRootCache.delete(oldest)
+  }
+  return real
+}
+
+/**
+ * `(cwd, token)` → resolved href, or `null` for "not a linkable workspace file". The negative
+ * answers are cached too: most code spans are not file paths, and re-`stat`ing every one of
+ * them on every render was the cost this removes.
+ */
+const fileHrefCache = new Map<string, string | null>()
+
+/** The expensive half of {@link resolveFileHref}: confinement, real paths and the file check. */
+function resolveFileHrefUncached(raw: string, cwd: string): string | undefined {
   // Whitespace and control bytes can never be part of a terminal hyperlink target.
   if (/[\s\x00-\x1f\x7f-\x9f]/.test(raw)) return undefined
   // `:42` / `:42:10` is an editor position, not part of the path (the hyperlink opens the file).
@@ -206,9 +243,6 @@ export function resolveFileHref(token: string, cwd: string | undefined): string 
   // An extension is what separates a file (`App.tsx`, `notes.md`) from a directory or a word.
   if (!/\.[A-Za-z][A-Za-z0-9]*$/.test(base)) return undefined
   if (/^\.+$/.test(base)) return undefined
-  // Every reference is resolved against the workspace: without one there is nothing to be
-  // confined to, so nothing is linked.
-  if (cwd === undefined || cwd.trim().length === 0) return undefined
   const root = resolve(cwd)
   const candidate = isAbsolute(pathPart) ? resolve(pathPart) : resolve(root, pathPart)
   // Lexical confinement FIRST: an absolute path outside the workspace (or one climbing out
@@ -216,7 +250,7 @@ export function resolveFileHref(token: string, cwd: string | undefined): string 
   // touch an automounter and `/etc/passwd` never even gets stat'ed.
   if (!isInside(root, candidate)) return undefined
   try {
-    const realRoot = realpathSync(root)
+    const realRoot = realRootOf(root)
     const real = realpathSync(candidate)
     // A symlink inside the workspace may still point out of it: the real target must stay
     // inside the real workspace too.
@@ -227,6 +261,32 @@ export function resolveFileHref(token: string, cwd: string | undefined): string 
   } catch {
     return undefined
   }
+}
+
+export function resolveFileHref(token: string, cwd: string | undefined): string | undefined {
+  const raw = String(token ?? '').trim()
+  if (raw.length === 0) return undefined
+  // Every reference is resolved against the workspace: without one there is nothing to be
+  // confined to, so nothing is linked.
+  if (cwd === undefined || cwd.trim().length === 0) return undefined
+  // Memoised per (workspace, token): every settled render asks about the same code spans, and
+  // each uncached answer costs a `realpathSync` + `statSync` pair.
+  const key = `${cwd}\u0000${raw}`
+  const hit = fileHrefCache.get(key)
+  if (hit !== undefined) {
+    // Refresh recency: re-insert so the LRU's first key is the oldest.
+    fileHrefCache.delete(key)
+    fileHrefCache.set(key, hit)
+    return hit === null ? undefined : hit
+  }
+  const resolved = resolveFileHrefUncached(raw, cwd)
+  fileHrefCache.set(key, resolved ?? null)
+  while (fileHrefCache.size > FILE_HREF_CACHE_MAX_ENTRIES) {
+    const oldest = fileHrefCache.keys().next().value
+    if (oldest === undefined) break
+    fileHrefCache.delete(oldest)
+  }
+  return resolved
 }
 
 // ---- inline rendering ------------------------------------------------------------------------ //

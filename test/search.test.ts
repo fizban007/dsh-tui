@@ -46,6 +46,89 @@ describe('findMatches', () => {
     expect(findMatches([line('anything')], '')).toEqual([])
     expect(findMatches([], 'anything')).toEqual([])
   })
+
+  /**
+   * The per-character reference matcher `findMatches` has always used, kept verbatim as the
+   * oracle for its fast paths (lowercase pre-filter, ASCII substring scan): the optimised
+   * version must report exactly the same rows and cell columns for every input.
+   */
+  const referenceFindMatches = (lines: readonly RenderedLine[], query: string): Array<{ row: number; start: number; end: number }> => {
+    const needle = [...query.toLowerCase()]
+    if (needle.length === 0) return []
+    const out: Array<{ row: number; start: number; end: number }> = []
+    lines.forEach((row, index) => {
+      const text = row.spans.map(span => span.text).join('')
+      if (text.length === 0) return
+      const chars = [...text]
+      const lower = chars.map(ch => ch.toLowerCase())
+      const columns: number[] = [0]
+      for (const ch of chars) columns.push((columns[columns.length - 1] ?? 0) + cellWidth(ch))
+      const decor = typeof row.decor === 'number' && row.decor > 0 ? Math.floor(row.decor) : 0
+      for (let start = 0; start + needle.length <= chars.length; start += 1) {
+        let hit = true
+        for (let offset = 0; offset < needle.length; offset += 1) {
+          if (lower[start + offset] !== needle[offset]) { hit = false; break }
+        }
+        if (!hit) continue
+        const from = columns[start] ?? 0
+        const to = columns[start + needle.length] ?? from
+        if (to <= decor) continue
+        out.push({ row: index, start: Math.max(from, decor), end: to })
+      }
+    })
+    return out
+  }
+
+  it('matches wide, emoji and case-insensitive rows with exact cell columns', () => {
+    // CJK is two cells, an emoji (astral, emoji presentation) is two cells, ASCII one.
+    expect(findMatches([line('日本語 needle')], 'NEEDLE')).toEqual([{ row: 0, start: 7, end: 13 }])
+    expect(findMatches([line('🚀 needle 🚀 needle')], 'needle')).toEqual([
+      { row: 0, start: 3, end: 9 },
+      { row: 0, start: 13, end: 19 },
+    ])
+    // Multi-match rows report every hit, overlapping ones included, and non-matching rows
+    // contribute nothing.
+    const rows = [line('nothing here'), line('AbC abc ABC'), line('unrelated'), line('abcabc')]
+    expect(findMatches(rows, 'abc')).toEqual([
+      { row: 1, start: 0, end: 3 },
+      { row: 1, start: 4, end: 7 },
+      { row: 1, start: 8, end: 11 },
+      { row: 3, start: 0, end: 3 },
+      { row: 3, start: 3, end: 6 },
+    ])
+  })
+
+  it('keeps context-sensitive and expanding Unicode case mappings exact', () => {
+    // Final sigma: `'ΑΣ'.toLowerCase()` is `'ας'`, while lowercasing per character keeps
+    // `'σ'` — the row therefore must not be dropped by the lowercase pre-filter when the
+    // query is `'Ασ'` (whose lowercase is `'ασ'`).
+    expect(findMatches([line('ΑΣ')], 'Ασ')).toEqual([{ row: 0, start: 0, end: 2 }])
+    // `İ` lowercases to two code points (`i̇`), which never equals the single code point `i`
+    // the per-character matcher compares against — no match for `'i'` on `'İ'`.
+    expect(findMatches([line('İ')], 'i')).toEqual([])
+    // …while a de-composed `i` + combining dot matches the two code points of `'İ'`.
+    expect(findMatches([line(`i${'\u0307'}x`)], 'İ')).toEqual([{ row: 0, start: 0, end: 1 }])
+  })
+
+  it('agrees with the per-character reference matcher on every corpus entry', () => {
+    const rows: RenderedLine[] = [
+      line('plain ascii row with needle and NEEDLE'),
+      line('日本語 needle テスト'),
+      line('🚀🚀 needle 🚀'),
+      line('e\u0301 combining needle'), // e + combining acute
+      line('ΑΣ needle ας'), // final sigma in the row
+      line('İstanbul needle'),
+      line(' │ needle in body', { decor: 3 }),
+      line(' │ │ needle', { decor: 3 }),
+      line('aaa'),
+      line('no hit at all'),
+      { spans: [{ text: 'styled nee', bold: true }, { text: 'dle tail', color: 'accent' }] },
+    ]
+    const queries = ['needle', 'NEEDLE', 'NeEdLe', 'aaa', 'aa', '日', '🚀', 'İ', 'i', 'Ασ', 'ας', 'σ', ' ', 'zzz', '', 'e\u0301', 'missing']
+    for (const query of queries) {
+      expect(findMatches(rows, query), `query ${JSON.stringify(query)}`).toEqual(referenceFindMatches(rows, query))
+    }
+  })
 })
 
 describe('highlightMatches', () => {

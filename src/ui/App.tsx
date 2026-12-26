@@ -32,7 +32,7 @@ import {
   profileShortcuts, queuedPromptLines, statusInfoLines, type Picker, type PickerRow, type PickerView,
 } from './chrome.js'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH } from './rail.js'
-import { findMatches, highlightMatches, searchBarLine } from './search.js'
+import { findMatches, highlightMatches, searchBarLine, type SearchMatch } from './search.js'
 import type { ApprovalCustomization, ProfileController, ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
@@ -829,6 +829,16 @@ export function App({
    */
   const staticPrefixCache = useRef<LogRenderCache | undefined>(undefined)
   staticPrefixCache.current ??= createLogRenderCache()
+  /**
+   * One-entry memo for the Ctrl+F search: the matches of the last (transcript, query) pair.
+   *
+   * Typing in the search bar runs `findMatches` synchronously (`updateSearch`) to jump to
+   * the newest match, and the render that `setSearchQuery` schedules then asks the same
+   * question again. Keying this synchronous cache on the transcript array identity and the
+   * query lets that render reuse the pass `updateSearch` just ran, so a keystroke scans the
+   * transcript once instead of twice (v0.5.6 Phase 2).
+   */
+  const searchMemo = useRef<{ lines: readonly RenderedLine[]; query: string; matches: SearchMatch[] } | undefined>(undefined)
   const { exit, suspendTerminal } = useApp()
   /**
    * Ink's stdin context. `internal_eventEmitter` is the emitter Ink dispatches every parsed
@@ -2322,9 +2332,30 @@ export function App({
   // No copy when nothing is live: the cached transcript array is used as-is, so a frame
   // that only moved the clock touches no transcript rows at all.
   const logLines = transcript.lines
+  /**
+   * The matches of `query` over `lines`, answered from {@link searchMemo} when the very same
+   * pair was just scanned: `updateSearch` computes the matches of the query it is about to
+   * set, so the render that follows reuses that pass instead of scanning the transcript a
+   * second time for the same query (v0.5.6 Phase 2). The transcript's rows are the cache
+   * key too: a render whose rows changed (a new item, a fold, a resize) rescans.
+   */
+  const matchesFor = (lines: readonly RenderedLine[], query: string): SearchMatch[] => {
+    if (query.length === 0) return []
+    const cached = searchMemo.current
+    if (cached !== undefined && cached.lines === lines && cached.query === query) return cached.matches
+    const matches = findMatches(lines, query)
+    searchMemo.current = { lines, query, matches }
+    return matches
+  }
   // Ctrl+F: matches across the whole transcript. The visible window is highlighted, and
-  // the active one is scrolled to the middle by the jump helpers below.
-  const searchMatches = searchOpen && searchQuery.length > 0 ? findMatches(logLines, searchQuery) : []
+  // the active one is scrolled to the middle by the jump helpers below. Memoised on the
+  // transcript rows and the query: the 50 ms activity tick and every unrelated keystroke
+  // re-render this component, and a full-transcript scan on each of those would cost more
+  // than the search itself (v0.5.6 Phase 2).
+  const searchMatches = useMemo(
+    () => (searchOpen && searchQuery.length > 0 ? matchesFor(logLines, searchQuery) : []),
+    [searchOpen, searchQuery, logLines],
+  )
   let lastUserId: number | undefined
   for (const item of state.items) if (item.kind === 'user') lastUserId = item.id
   const activeTurnCollapsed = lastUserId !== undefined && turnOpen.get(lastUserId) === false
@@ -2597,7 +2628,9 @@ export function App({
   /** Type into the search: the newest match (the one nearest the tail) becomes active. */
   const updateSearch = (next: string): void => {
     setSearchQuery(next)
-    const matches = next.length === 0 ? [] : findMatches(logLines, next)
+    // Through the memo: the render `setSearchQuery` schedules asks for the same query over
+    // the same rows, and `matchesFor` hands it this pass instead of scanning again.
+    const matches = matchesFor(logLines, next)
     const index = Math.max(0, matches.length - 1)
     setSearchIndex(index)
     const match = matches[index]
@@ -3787,16 +3820,19 @@ export function App({
 
   // Selection first (so a drag-copy never carries rail glyphs or a search highlight),
   // then the search highlights, then the rail appended into the reserved columns. The
-  // finished rows go through `sanitizeRow` at the paint site: one terminal-safe screen row
-  // each, never wider than the terminal, so nothing upstream can break the 1-row invariant.
+  // content rows are sanitized at the content width BEFORE `applyRail`: they are the stable
+  // objects the render cache hands back, so `sanitizedRowCache` answers each one from its
+  // WeakMap instead of re-sanitizing a fresh rail row on every frame. `applyRail` appends
+  // the static 2-cell rail cell (and pads with plain spaces) to those already-safe rows, so
+  // its output is final: one terminal-safe screen row each, never wider than the terminal,
+  // and nothing upstream can break the 1-row invariant (v0.5.6 Phase 2).
   const shapedLines = selection === undefined ? visibleLines : applySelection(visibleLines, selection)
   const highlightedLines = searchMatches.length > 0
     ? highlightMatches(shapedLines, searchMatches, searchIndex, slice.above)
     : shapedLines
-  const displayedLines = safeRows(
-    rail === undefined ? highlightedLines : applyRail(highlightedLines, rail, contentWidth),
-    width,
-  )
+  const displayedLines = rail === undefined
+    ? safeRows(highlightedLines, width)
+    : applyRail(safeRows(highlightedLines, contentWidth), rail, contentWidth)
   // ---- inline `<Static>` feed (review S11) ---------------------------------------------------
   // `<Static>` prints each row once and keeps its own printed-row index, so the list it is
   // given must only ever grow. Rows already printed stay exactly as printed — rewrapping them

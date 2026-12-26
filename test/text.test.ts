@@ -423,3 +423,92 @@ describe('hyperlinks: structural targets emitted only at paint time (Wave 1C)', 
     expect(plain(rows[0]?.spans ?? [])).toBe('docs')
   })
 })
+
+describe('measurement and wrapping fast paths (v0.5.6 Phase 2)', () => {
+  /** The grapheme-segmenter reference: whatever `cellWidth` must answer for any input. */
+  const slowCellWidth = (text: string): number =>
+    [...graphemeSegments(text)].reduce((sum, segment) => sum + graphemeWidth(segment), 0)
+
+  /** The single-cell markers `cellWidth`'s char-code fast scan accepts beyond printable ASCII. */
+  const SAFE_UI_GLYPHS = ['·', '…', '›', '▸', '▾', '◇', '●', '✓', '✗']
+
+  it('measures every fast-scan glyph as one cell, matching Ink and the segmenter', () => {
+    for (let code = 0x20; code <= 0x7e; code += 1) {
+      const ch = String.fromCodePoint(code)
+      expect(cellWidth(ch), `U+${code.toString(16)}`).toBe(1)
+      expect(graphemeWidth(ch), `U+${code.toString(16)}`).toBe(1)
+    }
+    for (const glyph of SAFE_UI_GLYPHS) {
+      expect(cellWidth(glyph), glyph).toBe(1)
+      expect(graphemeWidth(glyph), glyph).toBe(1)
+    }
+    // Box drawing (2500–257f), block elements (2580–259f) and braille (2800–28ff) are all
+    // single-width under Ink's `string-width` (verified for every code point in the ranges).
+    for (const [from, to] of [[0x2500, 0x259f], [0x2800, 0x28ff]] as const) {
+      for (let code = from; code <= to; code += 1) {
+        const ch = String.fromCodePoint(code)
+        expect(cellWidth(ch), `U+${code.toString(16)}`).toBe(1)
+        expect(graphemeWidth(ch), `U+${code.toString(16)}`).toBe(1)
+      }
+    }
+  })
+
+  it('agrees with the grapheme segmenter on mixed text, never counting a cluster twice', () => {
+    const corpus = [
+      'plain ascii', '', '───┼───', '┌─ ts ────┐', ' │    ✓ Run pnpm test (exit 0)  155ms',
+      '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ Thinking…', '▸ Thought (4 lines) · Ctrl-T to expand', '▾ Thought (1 line)',
+      '│ › prompt', '· … › ▸ ▾ ◇ ● ✓ ✗', '⚠️', 'a👨‍👩‍👧‍👦b', 'cafe\u0301', 'हिन्दी में परीक्षण', '日本',
+      'a\u0007b', 'a\tb', 'a\nb', '👩‍💻 abc', '🇺🇸🇺🇸', '1️⃣x', 'ab❤️', 'a👍🏽',
+    ]
+    for (const text of corpus) {
+      expect(cellWidth(text), JSON.stringify(text)).toBe(slowCellWidth(text))
+    }
+    // A safe glyph beside a combining mark, variation selector or ZWJ drops to the segmenter:
+    // the fast scan must never claim the whole string is one cell per code unit.
+    for (const text of ['●\u0301', '✓\uFE0F', '─\u200D─', '▸\uFE0E', '●\u20E3']) {
+      expect(cellWidth(text), JSON.stringify(text)).toBe(slowCellWidth(text))
+    }
+    // A row built only from safe glyphs is exactly its length: box frames, braille and markers.
+    expect(cellWidth('───┼───')).toBe(7)
+    expect(cellWidth('┌─ ts ──────┐')).toBe(13)
+    expect(cellWidth('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')).toBe(10)
+  })
+
+  it('wraps overflowing printable-ASCII spans in whole chunks without changing the rows', () => {
+    const rows = wrapSpans([{ text: 'abcdefghij' }], 4)
+    expect(rows.map(row => plain(row.spans))).toEqual(['abcd', 'efgh', 'ij'])
+    expect(rows.map(row => row.softWrap === true)).toEqual([false, true, true])
+    // One merged span per row: the chunk slices fold back to the run the per-character path
+    // produced through `mergeSpans`.
+    expect(rows.map(row => row.spans.length)).toEqual([1, 1, 1])
+
+    // A span starting mid-row fills the room left, then continues on a fresh row.
+    const mixed = wrapSpans([{ text: 'ab' }, { text: 'cdefgh', color: 'accent' }], 5)
+    expect(mixed.map(row => plain(row.spans))).toEqual(['abcde', 'fgh'])
+    expect(mixed[0]?.spans.map(span => [span.text, span.color])).toEqual([['ab', undefined], ['cde', 'accent']])
+    expect(mixed[1]?.spans.map(span => [span.text, span.color])).toEqual([['fgh', 'accent']])
+
+    // A span that fills the row exactly puts the next span on a fresh row.
+    const exact = wrapSpans([{ text: 'abcd' }, { text: 'ef' }], 4)
+    expect(exact.map(row => plain(row.spans))).toEqual(['abcd', 'ef'])
+
+    // Chunked ASCII rows stay inside every width 4..120 and reassemble to the input.
+    const longAscii = 'the quick brown fox jumps over the lazy dog '.repeat(4)
+    for (let width = 4; width <= 120; width += 1) {
+      const wrapped = wrapSpans([{ text: longAscii }], width)
+      expect(wrapped.map(row => plain(row.spans)).join(''), `width ${width}`).toBe(longAscii)
+      for (const row of wrapped) {
+        expect(cellWidth(plain(row.spans)), `width ${width}`).toBeLessThanOrEqual(width)
+      }
+    }
+    // Mixed ASCII + UI glyphs wrap and reassemble the same way on the segmenter path.
+    const longMixed = '├─ ✓ Scout find the parsers · ───┼─── · ' + '⠋⠙⠹⠸'.repeat(8)
+    for (let width = 4; width <= 120; width += 1) {
+      const wrapped = wrapSpans([{ text: longMixed }], width)
+      expect(wrapped.map(row => plain(row.spans)).join(''), `width ${width}`).toBe(longMixed)
+      for (const row of wrapped) {
+        expect(cellWidth(plain(row.spans)), `width ${width}`).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+})

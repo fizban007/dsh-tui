@@ -29,19 +29,54 @@ function plainText(line: RenderedLine): string {
  * chrome, so a match never starts inside it. Matching is per row — the search does
  * not span a soft wrap — and overlapping hits are all reported.
  */
+/** Printable ASCII: one UTF-16 unit per character, one cell each. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
+/**
+ * `Σ` is the only code point whose default lowercase depends on its neighbours (final sigma:
+ * `'ΑΣ'.toLowerCase()` is `'ας'`, while lowercasing character by character keeps `'σ'`).
+ */
+const FINAL_SIGMA_BASE = '\u03a3'
+
 export function findMatches(lines: readonly RenderedLine[], query: string): SearchMatch[] {
-  const needle = [...query.toLowerCase()]
+  const queryLower = query.toLowerCase()
+  const needle = [...queryLower]
   if (needle.length === 0) return []
+  const asciiQuery = PRINTABLE_ASCII.test(queryLower)
   const out: SearchMatch[] = []
   lines.forEach((line, row) => {
     const text = plainText(line)
     if (text.length === 0) return
+    // Fast negative (v0.5.6 Phase 2): a row whose lowercased text does not contain the
+    // lowercased query cannot hold a match, so it is dropped before its code points are
+    // spread and every character's cell width is measured — the whole cost of a search over
+    // a long transcript is then paid only by rows that can actually match. Lowercasing is
+    // context-free for every code point except `Σ` (final sigma), so a row carrying one
+    // skips the pre-filter and reaches the exact per-character loop, where the two can
+    // disagree. Whole-string lowercasing may expand a character (`İ` → `i̇`), which only
+    // makes `includes` answer true, never falsely false.
+    const lowerText = text.toLowerCase()
+    const contains = lowerText.includes(queryLower)
+    if (!contains && !text.includes(FINAL_SIGMA_BASE)) return
+    const decor = decorOf(line)
+    // Printable-ASCII row and query: every character is exactly one cell, so the cell column
+    // equals the character index and the per-character loop reduces to overlapping substrings
+    // of the lowercased text. Reports exactly the matches the general path finds.
+    if (asciiQuery && contains && PRINTABLE_ASCII.test(text) && needle.length === queryLower.length) {
+      let from = 0
+      for (;;) {
+        const index = lowerText.indexOf(queryLower, from)
+        if (index < 0) break
+        const end = index + needle.length
+        if (end > decor) out.push({ row, start: Math.max(index, decor), end })
+        from = index + 1
+      }
+      return
+    }
     const chars = [...text]
     const lower = chars.map(ch => ch.toLowerCase())
     // Cell column at every character boundary: `columns[i]` is where char `i` starts.
     const columns: number[] = [0]
     for (const ch of chars) columns.push((columns[columns.length - 1] ?? 0) + cellWidth(ch))
-    const decor = decorOf(line)
     for (let index = 0; index + needle.length <= chars.length; index += 1) {
       let hit = true
       for (let offset = 0; offset < needle.length; offset += 1) {

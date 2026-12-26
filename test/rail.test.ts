@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { applyRail, computeRail, railEligible, RAIL_WIDTH, type RailCell, type RailTurn } from '../src/ui/rail.js'
-import { cellWidth, plain, type RenderedLine } from '../src/ui/lines.js'
+import { cellWidth, plain, sanitizeRow, type RenderedLine, type Span } from '../src/ui/lines.js'
+import { safeRows } from '../src/ui/App.js'
 
 const turnsAt = (...lines: number[]): RailTurn[] => lines.map(line => ({ line }))
 
@@ -139,5 +140,114 @@ describe('applyRail', () => {
     expect(lastSpan?.text).toBe('━━')
     expect(lastSpan?.color).toBe('accent')
     expect(out[0]?.spans[out[0].spans.length - 1]?.text).toBe(' ▴')
+  })
+})
+
+describe('applyRail over pre-sanitized rows (v0.5.6 Phase 2)', () => {
+  const row = (spans: Span[], extra: Partial<RenderedLine> = {}): RenderedLine => ({ spans, ...extra })
+  /** No control bytes, no embedded newline: a row that is final for the terminal. */
+  const expectTerminalSafe = (rows: readonly RenderedLine[], width: number): void => {
+    for (const line of rows) {
+      for (const span of line.spans) {
+        // eslint-disable-next-line no-control-regex
+        expect(/[\x00-\x1f\x7f-\x9f]/.test(span.text)).toBe(false)
+        expect(span.text.includes('\n')).toBe(false)
+      }
+      expect(cellWidth(plain(line.spans))).toBeLessThanOrEqual(width)
+    }
+  }
+
+  it('matches the old sanitize-after-rail pipeline row for row', () => {
+    const rail = computeRail(turnsAt(0, 10), 0, 5, 50)
+    const contentWidth = 18
+    const width = contentWidth + RAIL_WIDTH
+    const click = { kind: 'tool', key: 'k', expanded: false } as const
+    const rows: RenderedLine[] = [
+      row([{ text: 'plain ascii' }], { decor: 2 }),
+      row([{ text: 'bold', bold: true }, { text: ' and ' }, { text: 'dim', dim: true }], { click, softWrap: true }),
+      row([{ text: 'box ── ▸ ✓ ok' }]),
+      // A zero-width control byte that fits the content column: stripped by the sanitize pass,
+      // whichever side of the rail it runs on, and it never changes the cell count.
+      row([{ text: 'bell \x07 ok' }]),
+      row([{ text: 'wide 日本語 ok' }]),
+      row([{ text: 'link', href: 'https://example.test/x' }, { text: ' text' }]),
+      row([{ text: 'unsafe', href: 'javascript:alert(1)' }]),
+      row([{ text: 'x'.repeat(40) }]),
+      row([{ text: 'short' }, { text: 'é' }]),
+    ]
+    const oldPipeline = safeRows(applyRail(rows, rail, contentWidth), width)
+    const newPipeline = applyRail(safeRows(rows, contentWidth), rail, contentWidth)
+    expect(newPipeline).toHaveLength(oldPipeline.length)
+    for (let index = 0; index < oldPipeline.length; index += 1) {
+      const before = oldPipeline[index]!
+      const after = newPipeline[index]!
+      expect(after.spans, `row ${index}`).toEqual(before.spans)
+      expect(after.decor, `row ${index}`).toBe(before.decor)
+      expect(after.click, `row ${index}`).toEqual(before.click)
+      expect(after.softWrap, `row ${index}`).toBe(before.softWrap)
+    }
+    expectTerminalSafe(newPipeline, width)
+    for (const line of newPipeline) expect(cellWidth(plain(line.spans))).toBe(width)
+  })
+
+  it('returns rows that need no further sanitizeRow pass', () => {
+    const rail = computeRail(turnsAt(0, 10), 0, 4, 50)
+    const contentWidth = 20
+    const width = contentWidth + RAIL_WIDTH
+    const rows: RenderedLine[] = [
+      row([{ text: 'hello' }]),
+      row([{ text: 'ctrl \x1b[31m', color: 'accent' }]),
+      row([{ text: 'wide 日本語' }]),
+      row([{ text: 'link', href: 'https://example.test/x' }]),
+    ]
+    const out = applyRail(safeRows(rows, contentWidth), rail, contentWidth)
+    for (const line of out) {
+      // Running the last gate again is a no-op: spans (already merged) and decor are unchanged.
+      const resanitized = sanitizeRow(line, width)
+      expect(resanitized.spans).toEqual(line.spans)
+      expect(resanitized.decor).toBe(line.decor)
+    }
+    expectTerminalSafe(out, width)
+  })
+
+  it('pads an ANSI-sequence row to the full content column before the rail', () => {
+    const rail = computeRail(turnsAt(0, 10), 0, 3, 50)
+    const contentWidth = 18
+    const width = contentWidth + RAIL_WIDTH
+    // The old order padded before stripping the escape, so the visible cells came up short and
+    // the rail glyph sat left of every other row's. Sanitizing first measures the real text.
+    const line = row([{ text: 'ansi \x1b[31mred\x1b[0m' }])
+    const out = applyRail(safeRows([line], contentWidth), rail, contentWidth)
+    expect(plain(out[0]!.spans)).toBe(`ansi red${' '.repeat(contentWidth - 'ansi red'.length)} ▴`)
+    expect(cellWidth(plain(out[0]!.spans))).toBe(width)
+    expect(plain(out[0]!.spans)).not.toContain('\x1b')
+    expect(/[\x00-\x1f\x7f-\x9f]/.test(plain(out[0]!.spans))).toBe(false)
+  })
+
+  it('keeps sanitizeRowCached WeakMap hits for the stable content rows every frame', () => {
+    const contentWidth = 20
+    const rows: RenderedLine[] = [
+      row([{ text: 'plain ascii row' }]),
+      row([{ text: 'styled', color: 'accent', bold: true }, { text: ' tail' }]),
+      row([{ text: 'wide 日本語' }]),
+      row([{ text: 'ctrl \x1b[31mred', dim: true }]),
+    ]
+    const first = safeRows(rows, contentWidth)
+    const second = safeRows(rows, contentWidth)
+    // Every row is answered from the WeakMap on the second pass: the very same objects come
+    // back (a re-sanitize would build new rows for anything the slow path touched).
+    for (let index = 0; index < first.length; index += 1) expect(second[index]).toBe(first[index])
+    // Pure ASCII rows that already fit need no sanitizing at all: the original row is the hit.
+    expect(first[0]).toBe(rows[0])
+    // The slow-path rows were sanitized once and cached (the CSI sequence is removed whole).
+    expect(plain(first[3]!.spans)).toBe('ctrl red')
+    expect(second[3]).toBe(first[3])
+    // The rail is laid over those cached rows without touching the cache or mutating them.
+    const rail = computeRail(turnsAt(0, 10), 0, rows.length, 50)
+    const framed = applyRail(first, rail, contentWidth)
+    expect(framed).toHaveLength(rows.length)
+    for (const line of framed) expect(cellWidth(plain(line.spans))).toBe(contentWidth + RAIL_WIDTH)
+    expect(rows[3]!.spans.map(span => span.text).join('')).toBe('ctrl \x1b[31mred')
+    expectTerminalSafe(framed, contentWidth + RAIL_WIDTH)
   })
 })

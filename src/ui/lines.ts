@@ -1,5 +1,5 @@
 /** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
-import { diffCounts, diffLines, parseArgs, toolArgSummary, type FileDiff } from '../core/tools.js'
+import { diffCounts, diffLines, parseArgs, toolArgSummary, type DiffLine, type FileDiff } from '../core/tools.js'
 import {
   BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRows, railOf, type Palette, type TurnRail,
 } from './theme.js'
@@ -205,12 +205,32 @@ export function headerSpans(name: string, argsJson: string, width: number, meta?
   return spans
 }
 
+/**
+ * Per-`FileDiff` memo of its LCS diff and added/removed counts (v0.5.6 Phase 2).
+ *
+ * A collapsed tool group only wants `+N −M`, yet it ran `diffLines` (an O(n·m) LCS over the two
+ * texts) for every file of every entry on every rebuild — the file diffs ride on the tool-result
+ * items, so a `WeakMap` keyed by the `FileDiff` object caches that work for as long as the
+ * result lives and lets the render reuse the same diff rows when the group is expanded.
+ */
+const fileDiffCache = new WeakMap<FileDiff, { diff: DiffLine[]; added: number; removed: number }>()
+
+/** The cached diff and counts for one file diff (computed once per `FileDiff` object). */
+function fileDiffSummary(file: FileDiff): { diff: DiffLine[]; added: number; removed: number } {
+  const hit = fileDiffCache.get(file)
+  if (hit !== undefined) return hit
+  const diff = diffLines(file.oldText, file.newText)
+  const counts = diffCounts(diff)
+  const summary = { diff, added: counts.added, removed: counts.removed }
+  fileDiffCache.set(file, summary)
+  return summary
+}
+
 export function diffViewLines(files: FileDiff[], width: number, expanded: boolean, rail: TurnRail = FREEHAND_RAIL): RenderedLine[] {
   const out: RenderedLine[] = []
   for (const file of files) {
-    const diff = diffLines(file.oldText, file.newText)
-    const counts = diffCounts(diff)
-    out.push({ spans: [...rail.subrow(), { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${counts.added}`, color: 'ok' }, { text: ` −${counts.removed}`, color: 'err' }], decor: rail.subrowWidth })
+    const { diff, added, removed } = fileDiffSummary(file)
+    out.push({ spans: [...rail.subrow(), { text: fitText(sanitizeTerminalText(file.path), Math.max(width - 16, 16)), bold: true }, { text: ` +${added}`, color: 'ok' }, { text: ` −${removed}`, color: 'err' }], decor: rail.subrowWidth })
     const cap = expanded ? 400 : 24
     const diffRoom = Math.max(8, width - rail.subrowWidth - 2)
     const rows = diff.slice(0, cap)
@@ -354,7 +374,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
       }
       if (!shell && result.diffs !== undefined) {
         for (const line of diffViewLines(result.diffs, width, open, rail)) out.push(line)
-        const hiddenDiffs = result.diffs.some(file => diffLines(file.oldText, file.newText).length > 400)
+        const hiddenDiffs = result.diffs.some(file => fileDiffSummary(file).diff.length > 400)
         if (hiddenDiffs) out.push({ spans: [...rail.subrow(), { text: '… more diff lines', dim: true }], decor: rail.subrowWidth })
       }
     })
@@ -372,7 +392,7 @@ function toolGroupLines(entries: ToolEntry[], ctx: LogContext, open: boolean, ke
     let removed = 0
     for (const entry of entries) {
       for (const file of entry.result?.diffs ?? []) {
-        const counts = diffCounts(diffLines(file.oldText, file.newText))
+        const counts = fileDiffSummary(file)
         added += counts.added
         removed += counts.removed
       }

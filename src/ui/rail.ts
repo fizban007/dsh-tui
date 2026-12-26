@@ -4,7 +4,7 @@
  * the viewport top sits in highlighted. Pure: it takes the transcript geometry and
  * returns the cells plus the click targets App routes.
  */
-import { cellWidth, fitText, type RenderedLine, type Span } from './text.js'
+import { cellWidth, fitText, mergeSpans, type RenderedLine, type Span } from './text.js'
 
 /** A user turn as the rail sees it: the transcript row its prompt starts on. */
 export interface RailTurn {
@@ -111,6 +111,15 @@ export function computeRail(
  * `contentWidth + 2 === width` cells wide on every row and the rail can never wrap a row
  * into a second screen line. Row metadata (click, decor, softWrap) is preserved; the
  * rail cell itself is decoration, added after the selection highlight is painted.
+ *
+ * The rows handed in are expected to be **already sanitized at `contentWidth`**
+ * (`safeRows(rows, contentWidth)`): the padding is plain spaces and the rail cell is one of
+ * the static, control-free glyphs this module owns, so the returned rows are final —
+ * terminal-safe, `contentWidth + 2` cells wide, no embedded newline — and the paint site
+ * does not need to run `sanitizeRow` over every viewport row again on each frame (v0.5.6
+ * Phase 2). Spans are merged exactly as `sanitizeRow` would, so the row structure matches
+ * the previous `safeRows(applyRail(…), width)` pipeline. A row wider than `contentWidth`
+ * (an unsanitized caller) is still clamped with {@link fitText} instead of overflowing.
  */
 export function applyRail(lines: readonly RenderedLine[], rail: Rail, contentWidth: number): RenderedLine[] {
   const width = Math.max(4, Math.floor(contentWidth))
@@ -127,8 +136,10 @@ export function applyRail(lines: readonly RenderedLine[], rail: Rail, contentWid
       used = cellWidth(clamped[0]?.text ?? '')
     }
     if (used < width) spans.push({ text: ' '.repeat(width - used) })
+    // The rail cell is static chrome: ` ▴`, ` ▾`, `━━`, ` ─` or two spaces, all single-cell
+    // glyphs with no control bytes, so it can never need sanitizing.
     spans.push({ text: cell.text, color: cell.color })
-    out.push({ ...line, spans })
+    out.push({ ...line, spans: mergeSpans(spans) })
   }
   return out
 }

@@ -229,6 +229,32 @@ const VARIATION_SELECTOR_EMOJI = '\uFE0F'
 const ZERO_WIDTH_JOINER = '\u200D'
 /** Printable ASCII (0x20–0x7E): one cell per character, no segmenter or glyph table needed. */
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
+/**
+ * One UTF-16 code unit that is always exactly one terminal cell on its own and never
+ * combines with a neighbour: printable ASCII plus the single-width UI glyphs this TUI draws
+ * (box drawing, block elements, braille, `·` `…` `›` and the `▸ ▾ ◇ ● ✓ ✗` markers).
+ *
+ * Every code point in this set was verified to measure 1 cell under Ink's `string-width`
+ * (v8 and v4) and under {@link graphemeWidth}, so a string built only from these units is
+ * `text.length` cells wide and {@link cellWidth} answers it with one char-code scan. Anything
+ * outside the set — combining marks, variation selectors, ZWJ, keycaps, flags, CJK/fullwidth
+ * forms, surrogates — drops straight to the grapheme segmenter, so a cluster is never split
+ * or miscounted by the fast scan.
+ */
+function isSingleCellCodeUnit(code: number): boolean {
+  if (code >= 0x20 && code <= 0x7e) return true
+  if (code >= 0x2500 && code <= 0x259f) return true // box drawing (2500–257f) + block elements (2580–259f)
+  if (code >= 0x2800 && code <= 0x28ff) return true // braille patterns
+  return code === 0x00b7 // ·
+    || code === 0x2026 // …
+    || code === 0x203a // ›
+    || code === 0x25b8 // ▸
+    || code === 0x25be // ▾
+    || code === 0x25c7 // ◇
+    || code === 0x25cf // ●
+    || code === 0x2713 // ✓
+    || code === 0x2717 // ✗
+}
 /** Grapheme clusters: the same segmentation Ink's `string-width` uses to measure a terminal row. */
 const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' })
 
@@ -287,6 +313,12 @@ function trailingSpacingWidth(rest: string): number {
  */
 export function graphemeWidth(segment: string): number {
   if (segment.length === 0) return 0
+  // Fast path: a single printable-ASCII code unit is one cell. A lone ASCII unit carries no
+  // variation selector, ZWJ, keycap or wide base, so none of the cluster rules below apply.
+  if (segment.length === 1) {
+    const only = segment.charCodeAt(0)
+    if (only >= 0x20 && only <= 0x7e) return 1
+  }
   let baseCode = -1
   let rest = ''
   {
@@ -310,7 +342,14 @@ export function graphemeWidth(segment: string): number {
 
 export function cellWidth(text: string): number {
   if (text.length === 0) return 0
-  if (PRINTABLE_ASCII.test(text)) return text.length
+  // Fast scan: while every UTF-16 unit is a verified single-cell glyph (printable ASCII and
+  // the common UI markers, box drawing, block elements and braille) the width is exactly the
+  // length — no regex, no segmenter, no glyph table. The first unit outside that safe set
+  // (a combining mark, variation selector, ZWJ, surrogate, CJK/fullwidth form, control)
+  // drops to the grapheme path, so parity with `string-width` is never traded for speed.
+  let index = 0
+  while (index < text.length && isSingleCellCodeUnit(text.charCodeAt(index))) index += 1
+  if (index === text.length) return text.length
   let width = 0
   for (const { segment } of graphemeSegmenter.segment(text)) width += graphemeWidth(segment)
   return width
@@ -404,10 +443,16 @@ export function wrapSpans(spans: Span[], width: number): RenderedLine[] {
         used += text.length
         continue
       }
-      for (const ch of text) {
-        if (used + 1 > w && used > 0) { lines.push([]); used = 0 }
-        lines[lines.length - 1]!.push({ ...span, text: ch })
-        used += 1
+      // Overflow: fill each row with one sliced chunk of the room left instead of allocating
+      // a span object per character. `mergeSpans` below folds adjacent same-style chunks back
+      // into the very runs the per-character path produced, so the rows are identical.
+      let pos = 0
+      while (pos < text.length) {
+        if (used >= w) { lines.push([]); used = 0 }
+        const take = Math.min(w - used, text.length - pos)
+        lines[lines.length - 1]!.push({ ...span, text: text.slice(pos, pos + take) })
+        used += take
+        pos += take
       }
       continue
     }

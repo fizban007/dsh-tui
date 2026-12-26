@@ -1691,6 +1691,39 @@ describe('one-row invariant at the root (Wave B1 part 2)', () => {
     }
   })
 
+  it('memoises a file diff per FileDiff object across renders (v0.5.6 Phase 2)', () => {
+    // A collapsed edit group shows only `+N −M`, but it used to re-run the LCS diff for every
+    // file of every entry on every rebuild. The FileDiff object rides the tool-result item, so
+    // its diff and counts are cached by identity: mutating the text in place after the first
+    // render does not change the answer, while a fresh object computes its own.
+    const file = { path: 'src/a.ts', oldText: 'old\nkeep', newText: 'new\nkeep' }
+    const items: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'e', name: 'edit', args: '{"file_path":"src/a.ts"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'e', name: 'edit', status: 'ok', output: 'Updated file', diffs: [file] },
+    ]
+    const state = stateWith(items)
+    expect(textOf(buildLogLines(state, 80, false, p))).toEqual([' ├─ Edited 1 file +1 −1'])
+    // Same object, new text: the memoised count is reused (a fresh diff would say +4 −2).
+    file.newText = 'a\nb\nc\nd'
+    expect(textOf(buildLogLines(state, 80, false, p))).toEqual([' ├─ Edited 1 file +1 −1'])
+    // Expanded rows come from the same memoised diff: the original old → new edit.
+    const expanded = textOf(buildLogLines(state, 80, true, p))
+    expect(expanded.filter(row => row.includes('+ new'))).toHaveLength(1)
+    expect(expanded.filter(row => row.includes('- old'))).toHaveLength(1)
+    expect(expanded.some(row => row.includes('+ a'))).toBe(false)
+    // diffViewLines over the same object reuses the cached diff as well.
+    const view = textOf(diffViewLines([file], 60, false))
+    expect(view[0]).toContain('+1')
+    expect(view[0]).toContain('−1')
+    // A fresh FileDiff carrying the mutated text gets its own diff and counts.
+    const fresh = { path: 'src/a.ts', oldText: 'old\nkeep', newText: 'a\nb\nc\nd' }
+    const freshItems: Item[] = [
+      { id: 1, kind: 'tool-call', callId: 'e', name: 'edit', args: '{"file_path":"src/a.ts"}', startedAt: 0 },
+      { id: 2, kind: 'tool-result', callId: 'e', name: 'edit', status: 'ok', output: 'Updated file', diffs: [fresh] },
+    ]
+    expect(textOf(buildLogLines(stateWith(freshItems), 80, false, p))).toEqual([' ├─ Edited 1 file +4 −2'])
+  })
+
   it('keeps a folded failed-tool header inside the width', () => {
     const items: Item[] = [
       { id: 1, kind: 'tool-call', callId: 'f1', name: 'edit', args: `{"path":"${'deep/'.repeat(30)}file.ts"}`, startedAt: 0 },

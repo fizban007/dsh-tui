@@ -915,6 +915,49 @@ describe('clickable links (Wave 1C)', () => {
   })
 })
 
+describe('resolveFileHref caching (v0.5.6 Phase 2)', () => {
+  it('memoises answers per (cwd, token) and keeps distinct workspaces apart', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-tui-md-href-cache-'))
+    const other = mkdtempSync(join(tmpdir(), 'dsh-tui-md-href-other-'))
+    try {
+      mkdirSync(join(workspace, 'src'), { recursive: true })
+      mkdirSync(join(other, 'src'), { recursive: true })
+      // A negative answer is cached: resolving a path that does not exist yet, creating the
+      // file afterwards, and asking again still returns the cached `undefined` (no re-stat).
+      expect(resolveFileHref('src/later.ts', workspace)).toBeUndefined()
+      writeFileSync(join(workspace, 'src', 'later.ts'), 'export {}\n', 'utf8')
+      expect(resolveFileHref('src/later.ts', workspace)).toBeUndefined()
+
+      // A positive answer is cached too: the href survives the file being removed.
+      const file = join(workspace, 'src', 'a.ts')
+      writeFileSync(file, 'export {}\n', 'utf8')
+      const href = resolveFileHref('src/a.ts', workspace)
+      expect(href).toBe(pathToFileURL(file).href)
+      expect(resolveFileHref('src/a.ts', workspace)).toBe(href)
+      // The editor-position form is a separate cache key, answered while the file exists.
+      expect(resolveFileHref('src/a.ts:42', workspace)).toBe(href)
+      // Surrounding whitespace trims to the same key as the plain token.
+      expect(resolveFileHref('  src/a.ts  ', workspace)).toBe(href)
+      rmSync(file)
+      expect(resolveFileHref('src/a.ts', workspace)).toBe(href)
+      // A token whose cache entry was never populated sees the removal.
+      expect(resolveFileHref('src/a.ts:7', workspace)).toBeUndefined()
+
+      // Another workspace is a distinct entry: the same relative token resolves against its
+      // own root, and its `realpathSync(cwd)` is cached separately.
+      const otherFile = join(other, 'src', 'a.ts')
+      writeFileSync(otherFile, 'export {}\n', 'utf8')
+      const otherHref = resolveFileHref('src/a.ts', other)
+      expect(otherHref).toBe(pathToFileURL(otherFile).href)
+      expect(otherHref).not.toBe(href)
+      expect(resolveFileHref('src/a.ts', other)).toBe(otherHref)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+      rmSync(other, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('module wiring', () => {
   it('re-exports the renderer from lines.ts so existing importers are unchanged', () => {
     expect(linesMarkdownLines).toBe(markdownLines)
