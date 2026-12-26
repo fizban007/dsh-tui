@@ -14,7 +14,7 @@ const MAX_CANDIDATE_LEAF_BYTES = 255;
  * (Round-3 R17): a directory with 100 pre-existing `<rel>.conflict.<n>` files must still
  * preserve the content instead of giving up.
  */
-const CANDIDATE_UNIQUE_ATTEMPTS = 8;
+export const CANDIDATE_UNIQUE_ATTEMPTS = 8;
 
 async function lstatOrUndefined(target) {
   try {
@@ -468,7 +468,7 @@ function boundedCandidateLeaf(leaf, trailing) {
  * @param {string} candidateRel
  * @param {string} [trailing]
  */
-function boundedCandidateName(candidateRel, trailing = '') {
+export function boundedCandidateName(candidateRel, trailing = '') {
   const slash = candidateRel.lastIndexOf('/');
   const dir = slash === -1 ? '' : candidateRel.slice(0, slash + 1);
   const leaf = slash === -1 ? candidateRel : candidateRel.slice(slash + 1);
@@ -483,7 +483,7 @@ function boundedCandidateName(candidateRel, trailing = '') {
  * file) stands in the way of.
  * @param {string} rel
  */
-function flattenedCandidateName(rel) {
+export function flattenedCandidateName(rel) {
   return String(rel ?? '').split('/').join('~');
 }
 
@@ -514,7 +514,7 @@ function preservedLabel(candidates, subject) {
  * @param {string} dirRel repository-relative directory (`.` or `''` for the root)
  * @returns {Promise<boolean>}
  */
-async function candidateParentObstructed(canonicalRoot, dirRel) {
+export async function candidateParentObstructed(canonicalRoot, dirRel) {
   const rel = String(dirRel ?? '');
   if (rel.length === 0 || rel === '.') return false;
   let current = canonicalRoot;
@@ -545,7 +545,7 @@ async function candidateParentObstructed(canonicalRoot, dirRel) {
  * @param {string} dir absolute directory the candidate goes in
  * @returns {Promise<boolean>}
  */
-async function createCandidateDirs(canonicalRoot, dir) {
+export async function createCandidateDirs(canonicalRoot, dir) {
   const rel = path.relative(canonicalRoot, dir);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
     await fs.mkdir(dir, { recursive: true });
@@ -615,8 +615,11 @@ export async function atomicReplaceFile(dest, content, mode) {
   let lastError;
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const tmp = path.join(dir, `.dsh-apply-${randomBytes(8).toString('hex')}`);
+    // Born private (`0600`), never the umask-derived `0666 & ~umask`: the temp exists before
+    // the final mode lands, and a tight destination (0600) must not have a world-readable
+    // window (v0.6.5 N22).
     try {
-      await fs.writeFile(tmp, content, { flag: 'wx' });
+      await fs.writeFile(tmp, content, { flag: 'wx', mode: 0o600 });
     } catch (error) {
       if (error?.code === 'EEXIST') {
         lastError = error;
@@ -626,7 +629,9 @@ export async function atomicReplaceFile(dest, content, mode) {
       throw error;
     }
     try {
-      if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
+      // The final mode is mandatory: a failed `chmod` (EACCES/EPERM) must clean the temp up
+      // and reject instead of publishing a wrong-mode file over `dest` (v0.6.5 N22).
+      if (mode !== undefined) await fs.chmod(tmp, mode);
       await fs.rename(tmp, dest);
       return;
     } catch (error) {
@@ -676,8 +681,15 @@ async function writeRepoFile(canonicalRoot, dest, content, mode) {
     await atomicReplaceFile(dest, content, mode);
     return;
   }
-  await fs.writeFile(dest, content);
-  if (mode !== undefined) await fs.chmod(dest, mode).catch(() => {});
+  // A brand-new file (nothing in place after any rm above) with an explicit mode is born
+  // private `0600`, so a tight mode never has a world-readable window before `chmod`
+  // (v0.6.5 N22).
+  const fresh = existing === undefined || existing.isSymbolicLink() === true || existing.isDirectory() === true;
+  if (fresh && mode !== undefined) await fs.writeFile(dest, content, { mode: 0o600 });
+  else await fs.writeFile(dest, content);
+  // The final mode is mandatory on every path: a silently swallowed `chmod` failure would
+  // publish a wrong-mode file (the caller's `mutateOrConflict` turns a throw into a conflict).
+  if (mode !== undefined) await fs.chmod(dest, mode);
 }
 
 /**
@@ -1094,7 +1106,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     const dest = path.join(canonicalRoot, candidateRel);
     if (!(await createCandidateDirs(canonicalRoot, path.dirname(dest)))) return false;
     try {
-      await fs.writeFile(dest, bytes, { flag: 'wx' });
+      // Conflict candidates may carry private file content: created `0600`, never the
+      // umask-derived default (v0.6.5 N22).
+      await fs.writeFile(dest, bytes, { flag: 'wx', mode: 0o600 });
     } catch (error) {
       const code = error?.code;
       // A name this process may not write (a `0555` parent answering EACCES/EPERM) is not
@@ -2171,23 +2185,39 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       }
     }
   }
-  // Every candidate a conflict reports has to be on disk when the merge returns (re-audit
-  // H11): the reservation above keeps the siblings' own proposals off a candidate name, and
-  // this pass checks what was written anyway — a change this call could not reserve (a
-  // landed entry, an earlier merge's write) may still have taken the name. A displaced
-  // candidate is written again at a free suffixed name, and every record naming it — the
-  // `candidates` list and the reason text — is updated to the name that survives.
+  // Every candidate a conflict reports has to be on disk, byte-for-byte, when the merge
+  // returns (re-audit H11, v0.6.5 N25): the reservation above keeps the siblings' own
+  // proposals off a candidate name, and this pass checks the bytes that actually landed
+  // anyway — a change this call could not reserve (a landed entry, an earlier merge's
+  // write) may still have taken the name or altered the file. A missing, unreadable or
+  // altered candidate is written again at a fresh name (`wx` skips the taken/altered name),
+  // and every record naming it — the `candidates` list and the reason text — is updated to
+  // the name that survives. When no fresh name can hold the expected bytes the candidate is
+  // dropped from the conflict and the settlement is flagged `unpreserved` so the batch keeps
+  // the workspace's overlay instead of trusting a false claim.
   const displacedCandidates = new Map();
+  /** Candidates whose expected bytes could not be restored at any fresh name. */
+  const failedCandidates = new Set();
+  let verificationUnpreserved = false;
   for (const conflict of conflicts) {
     if (!Array.isArray(conflict.candidates)) continue;
     for (const candidate of conflict.candidates) {
-      if (displacedCandidates.has(candidate)) continue;
-      const stat = await lstatOrUndefined(path.join(canonicalRoot, candidate));
-      if (stat?.isFile() === true) continue;
-      const bytes = candidateBytes.get(candidate);
-      if (bytes === undefined) continue;
-      const replacement = await allocateCandidate(candidate, bytes);
-      if (replacement === undefined || replacement === candidate) continue;
+      if (displacedCandidates.has(candidate) || failedCandidates.has(candidate)) continue;
+      const expected = candidateBytes.get(candidate);
+      if (expected === undefined) continue;
+      const candidatePath = path.join(canonicalRoot, candidate);
+      const stat = await lstatOrUndefined(candidatePath);
+      const liveBytes = stat?.isFile() === true ? await fs.readFile(candidatePath).catch(() => undefined) : undefined;
+      // Only the exact expected bytes prove the candidate still carries this merge's content.
+      if (liveBytes !== undefined && liveBytes.equals(expected)) continue;
+      const replacement = await allocateCandidate(candidate, expected);
+      if (replacement === undefined || replacement === candidate) {
+        // Nothing fresh could hold the bytes: never claim they are at `candidate`.
+        failedCandidates.add(candidate);
+        verificationUnpreserved = true;
+        candidateBytes.delete(candidate);
+        continue;
+      }
       displacedCandidates.set(candidate, replacement);
       // The displaced name no longer holds this candidate: the map handed to the single
       // workspace's apply names only candidates that are expected on disk (v0.6.4 H13).
@@ -2196,8 +2226,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       addModified(replacement, modifiedOwners.get(candidate));
     }
   }
-  if (displacedCandidates.size > 0) {
-    for (const from of displacedCandidates.keys()) {
+  if (displacedCandidates.size > 0 || failedCandidates.size > 0) {
+    for (const from of [...displacedCandidates.keys(), ...failedCandidates]) {
       // A name a sibling itself proposed is reported as that sibling's change, whatever
       // became of this merge's candidate there.
       if (!proposedEntries.has(from)) {
@@ -2207,11 +2237,20 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     }
     for (const conflict of conflicts) {
       if (!Array.isArray(conflict.candidates)) continue;
-      conflict.candidates = conflict.candidates.map(candidate => displacedCandidates.get(candidate) ?? candidate);
+      conflict.candidates = conflict.candidates
+        .filter(candidate => !failedCandidates.has(candidate))
+        .map(candidate => displacedCandidates.get(candidate) ?? candidate);
       if (typeof conflict.reason !== 'string') continue;
       for (const [from, to] of displacedCandidates) {
         const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         conflict.reason = conflict.reason.replace(new RegExp(`${escaped}(?![A-Za-z0-9._-])`, 'g'), to);
+      }
+      for (const failed of failedCandidates) {
+        const escaped = failed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        conflict.reason = conflict.reason.replace(
+          new RegExp(`${escaped}(?![A-Za-z0-9._-])`, 'g'),
+          `${failed} (missing or altered after apply)`,
+        );
       }
     }
   }
@@ -2230,7 +2269,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   // A conflict that could not preserve its content at all leaves the workspace's overlay
   // upper layer as the only copy of it: the settlement is flagged so the batch keeps that
   // workspace alive for recovery instead of disposing it (Round-4 T16/T20).
-  const unpreserved = conflicts.some(conflict =>
+  const unpreserved = verificationUnpreserved || conflicts.some(conflict =>
     Array.isArray(conflict.candidates) && conflict.candidates.length === 0
     && typeof conflict.reason === 'string' && conflict.reason.includes('could not preserve'));
   // The single workspace's apply keeps walking its raw upper layer after this merge returns

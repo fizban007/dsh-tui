@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -1067,6 +1068,41 @@ test('a thrown settlement leaves the real overlay upper layer on disk (U15)', as
     );
     // The overlay upper layer - the only copy of the staged change - is still on disk.
     assert.equal(await fs.readFile(path.join(workspace.upper, 'f'), 'utf8'), 'staged bytes\n');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a skipped staged ignored directory keeps the batch overlay alive (v0.6.5 N24)', async () => {
+  // The worker staged a directory `d/a/x` over the ignored file `d/a` while the editor edited
+  // the live file. The single apply cannot land the subtree, so it reports `unpreserved` and
+  // the batch must retain the overlay — the only remaining copy of `d/a/x` — instead of
+  // disposing it.
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-n24-')));
+  const workspace = makeWorkspace(repo);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await fs.writeFile(path.join(repo, '.gitignore'), 'd/a\n');
+    await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'd', 'a'), 'old\n');
+    assert.equal((await workspace.write('d/a', 'old\n')).isError, false);
+    const upperLeaf = path.join(workspace.upper, 'd', 'a');
+    await fs.rm(upperLeaf);
+    await fs.mkdir(upperLeaf);
+    await fs.writeFile(path.join(upperLeaf, 'x'), 'X\n');
+    await fs.writeFile(path.join(repo, 'd', 'a'), 'user\n');
+
+    const batcher = createModifyBatcher({
+      apply: async (ws) => await ws.applyToRepo(),
+      merge: async (workspaces) => await workspaces[0].applyToRepo(),
+    });
+    const context = { repoRoot: repo, sessionId: 's-n24' };
+    const applied = await batcher.join({ key: 's-n24:c', expected: 1, workspace, context });
+    assert.equal(applied.unpreserved, true);
+    assert.deepEqual(applied.retained_overlays, [workspace.root]);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'user\n', 'the live file stays');
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'd', 'a', 'x'), 'utf8'), 'X\n',
+      'the worker subtree survives in the retained overlay');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

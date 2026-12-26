@@ -5,7 +5,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
-import { ancestorObstruction, resolveEffectiveEntry } from '../src/workspaces.js';
+import { ancestorObstruction, resolveEffectiveEntry, writeRepoConflictCandidate } from '../src/workspaces.js';
+import { atomicReplaceFile } from '../src/merge.js';
 
 /**
  * F01, F07, F08, F09 of the v0.5.3 review, H07 of the re-audit, M07/M08 of the second one and
@@ -1883,6 +1884,248 @@ test('an unchanged 0444 ignored output applies without re-copying, and a mode-on
     assert.equal((await fs.lstat(path.join(repo, 'backup.bin'))).mode & 0o777, 0o644,
       'the hardlinked backup keeps its mode');
     assert.equal((await fs.lstat(path.join(repo, 'backup.bin'))).nlink, 1);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('ignored-file conflict candidates are created 0600 under umask 022 (v0.6.5 N22)', async () => {
+  // A candidate copy of a private ignored file used to be created with the umask default
+  // (`0644`), publishing its bytes world-readable beside the original.
+  const repo = await makeRepo();
+  const previousUmask = process.umask(0o022);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'secret.env\n', 'secret.env': 'base\n' });
+    await fs.chmod(path.join(repo, 'secret.env'), 0o600);
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('secret.env', 'worker\n')).isError, false);
+    await fs.writeFile(path.join(repo, 'secret.env'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'secret.env');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.deepEqual(conflict.candidates, ['secret.env.conflict']);
+    const candidate = path.join(repo, 'secret.env.conflict');
+    assert.equal((await fs.lstat(candidate)).mode & 0o777, 0o600, 'the candidate is born private');
+    assert.equal(await fs.readFile(candidate, 'utf8'), 'worker\n');
+    assert.equal(await fs.readFile(path.join(repo, 'secret.env'), 'utf8'), 'user\n');
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('atomicReplaceFile creates a 0600 temp and rejects when the final chmod fails (v0.6.5 N22)', async () => {
+  // The temp was created with the umask default and its `chmod` failure was swallowed, so a
+  // private replacement could silently publish a `0644` file.
+  const repo = await makeRepo();
+  try {
+    await writeFiles(repo, { 'secret.txt': 'old\n' });
+    const dest = path.join(repo, 'secret.txt');
+    await fs.chmod(dest, 0o600);
+    const originalWriteFile = fs.writeFile;
+    const originalChmod = fs.chmod;
+    try {
+      let bornMode;
+      fs.writeFile = async (target, data, options) => {
+        if (String(target).includes('.dsh-apply-')) bornMode = options?.mode;
+        return originalWriteFile.call(fs, target, data, options);
+      };
+      await atomicReplaceFile(dest, 'new\n', 0o600);
+      assert.equal(bornMode, 0o600, 'the temp file is created 0600');
+      assert.equal(await fs.readFile(dest, 'utf8'), 'new\n');
+      assert.equal((await fs.lstat(dest)).mode & 0o777, 0o600);
+
+      fs.chmod = async (target, mode) => {
+        if (String(target).includes('.dsh-apply-')) {
+          const error = new Error('permission denied');
+          error.code = 'EACCES';
+          throw error;
+        }
+        return originalChmod.call(fs, target, mode);
+      };
+      await assert.rejects(atomicReplaceFile(dest, 'newer\n', 0o600), /permission denied/);
+      assert.equal(await fs.readFile(dest, 'utf8'), 'new\n', 'a failed chmod never publishes the temp');
+      const leftovers = (await fs.readdir(repo)).filter(name => name.startsWith('.dsh-apply-'));
+      assert.deepEqual(leftovers, [], 'the temp is cleaned up on failure');
+    } finally {
+      fs.writeFile = originalWriteFile;
+      fs.chmod = originalChmod;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a 250-character ignored filename gets a bounded 0600 conflict candidate (v0.6.5 N29)', async () => {
+  // `<250-char leaf>.conflict` used to fail with ENAMETOOLONG under NAME_MAX 255.
+  const repo = await makeRepo();
+  const previousUmask = process.umask(0o022);
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const name = `${'a'.repeat(246)}.ign`;
+    assert.equal(name.length, 250);
+    await writeFiles(repo, { '.gitignore': '*.ign\n', [name]: 'old\n' });
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write(name, 'worker\n')).isError, false);
+    await fs.writeFile(path.join(repo, name), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === name);
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.candidates.length, 1, JSON.stringify(conflict));
+    const candidate = conflict.candidates[0];
+    const leaf = candidate.split('/').pop();
+    assert.ok(Buffer.byteLength(leaf) <= 255, `the candidate leaf is ${Buffer.byteLength(leaf)} bytes`);
+    assert.equal(await fs.readFile(path.join(repo, candidate), 'utf8'), 'worker\n');
+    assert.equal((await fs.lstat(path.join(repo, candidate))).mode & 0o777, 0o600);
+    assert.equal(await fs.readFile(path.join(repo, name), 'utf8'), 'user\n', 'the live file stays');
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('writeRepoConflictCandidate flattens to the repository root when the nested parent is obstructed or unwritable (v0.6.5 N29)', async () => {
+  const repo = await makeRepo();
+  try {
+    // A live regular file at `f` obstructs any candidate beneath it.
+    await writeFiles(repo, { f: 'live file\n' });
+    const obstructed = await writeRepoConflictCandidate(repo, 'f/g.conflict', Buffer.from('A\n'));
+    assert.equal(obstructed, 'f~g.conflict');
+    assert.equal(await fs.readFile(path.join(repo, obstructed), 'utf8'), 'A\n');
+    assert.equal((await fs.lstat(path.join(repo, obstructed))).mode & 0o777, 0o600);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'live file\n', 'the obstructing file is untouched');
+
+    // A nested parent this process may not write (EACCES) falls back to the flattened root name.
+    await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+    const originalWriteFile = fs.writeFile;
+    fs.writeFile = async (target, data, options) => {
+      if (String(target).startsWith(`${path.join(repo, 'd')}${path.sep}`)) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalWriteFile.call(fs, target, data, options);
+    };
+    try {
+      const fallback = await writeRepoConflictCandidate(repo, 'd/e.conflict', Buffer.from('B\n'), new Set());
+      assert.equal(fallback, 'd~e.conflict');
+      assert.equal(await fs.readFile(path.join(repo, fallback), 'utf8'), 'B\n');
+      assert.equal((await fs.lstat(path.join(repo, fallback))).mode & 0o777, 0o600);
+    } finally {
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a failed ignored symlink write reports a conflict and preserves the target as a flattened 0600 candidate (v0.6.5 N23)', async () => {
+  // `fsp.rm`/`fsp.symlink` failures were swallowed with `.catch(() => {})`, so an ignored
+  // symlink the filesystem refused (a `0555` parent answered EACCES) reported a clean apply
+  // and the live file stayed silently. Nothing is swallowed now: the target is preserved
+  // beside the live entry and the failure is reported.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/a\n', 'd/a': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('d/a', 'old\n')).isError, false);
+    // The worker replaces the ignored file with a symlink to `b`.
+    const upperLeaf = path.join(workspace.upper, 'd', 'a');
+    await fs.rm(upperLeaf);
+    await fs.symlink('b', upperLeaf);
+
+    // A `0555` parent refuses both the unlink and a candidate write inside it (the tests run
+    // as root, which ignores mode bits, so the two refused operations are stubbed).
+    const originalRm = fs.rm;
+    const originalWriteFile = fs.writeFile;
+    fs.rm = async (target, options) => {
+      if (String(target) === path.join(repo, 'd', 'a')) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalRm.call(fs, target, options);
+    };
+    fs.writeFile = async (target, data, options) => {
+      if (String(target).startsWith(`${path.join(repo, 'd')}${path.sep}`)) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalWriteFile.call(fs, target, data, options);
+    };
+    try {
+      const applied = await workspace.applyToRepo();
+      const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+      assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+      assert.equal(conflict.kind, 'structural');
+      assert.match(conflict.reason, /could not be written/);
+      assert.deepEqual(conflict.candidates, ['d~a.conflict']);
+      assert.equal(await fs.readFile(path.join(repo, 'd~a.conflict'), 'utf8'), 'b');
+      assert.equal((await fs.lstat(path.join(repo, 'd~a.conflict'))).mode & 0o777, 0o600);
+      assert.equal(applied.unpreserved, undefined, 'the target was preserved as a candidate');
+      const live = await fs.lstat(path.join(repo, 'd', 'a'));
+      assert.equal(live.isFile(), true, 'the live entry stays');
+      assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'old\n');
+    } finally {
+      fs.rm = originalRm;
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a staged ignored symlink over an unchanged live file lands and verifies (v0.6.5 N23 control)', async () => {
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n', 'd/a': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('d/a', 'old\n')).isError, false);
+    const upperLeaf = path.join(workspace.upper, 'd', 'a');
+    await fs.rm(upperLeaf);
+    await fs.symlink('../b', upperLeaf);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    const live = await fs.lstat(path.join(repo, 'd', 'a'));
+    assert.equal(live.isSymbolicLink(), true);
+    assert.equal(await fs.readlink(path.join(repo, 'd', 'a')), '../b');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a staged ignored directory skipped over a changed live file retains the workspace (v0.6.5 N24)', async () => {
+  // The worker replaced the ignored file `d/a` with a directory `d/a/x`; the editor edited
+  // the live file meanwhile. The walk kept the live file but left `unpreserved` false, so
+  // the batch disposed the overlay — the only remaining copy of `d/a/x`.
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/a\n', 'd/a': 'old\n' });
+    const workspace = makeWorkspace(repo);
+    assert.equal((await workspace.write('d/a', 'old\n')).isError, false);
+    const upperLeaf = path.join(workspace.upper, 'd', 'a');
+    await fs.rm(upperLeaf);
+    await fs.mkdir(upperLeaf);
+    await fs.writeFile(path.join(upperLeaf, 'x'), 'X\n');
+    await fs.writeFile(path.join(repo, 'd', 'a'), 'user\n');
+
+    const applied = await workspace.applyToRepo();
+    const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /retained the workspace for recovery/);
+    assert.equal(applied.unpreserved, true, 'the skipped staged directory keeps the overlay alive');
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'user\n', 'the live file stays');
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'd', 'a', 'x'), 'utf8'), 'X\n',
+      'the worker subtree is still in the overlay upper layer');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

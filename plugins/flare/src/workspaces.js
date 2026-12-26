@@ -8,7 +8,10 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
 import { CANDIDATE_SUFFIX_LIMIT, flattenedConflictCandidate } from './conflicts.js';
-import { applyRepoFileMode, atomicReplaceFile, liveEntryChangedFromBase, mergeModifyWorkspaces, mergedMode } from './merge.js';
+import {
+  CANDIDATE_UNIQUE_ATTEMPTS, applyRepoFileMode, atomicReplaceFile, boundedCandidateName, candidateParentObstructed,
+  createCandidateDirs, flattenedCandidateName, liveEntryChangedFromBase, mergeModifyWorkspaces, mergedMode,
+} from './merge.js';
 
 const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
@@ -2324,17 +2327,29 @@ function runGitCommand(repoRoot, args) {
 async function copyAppliedFile(upperPath, dest, rel, stat, targetMode = undefined) {
   const existing = await lstatOrUndefined(dest);
   if (isGitObject(rel) && existing !== undefined) return;
-  const mode = targetMode ?? stat.mode;
+  const mode = (targetMode ?? stat.mode) & 0o777;
   try {
     if (existing?.isFile() === true && (existing.nlink ?? 1) > 1) {
       // A copy in place would rewrite every hard link that shares `dest`'s inode (v0.6.4
       // H14): replace through a fresh sibling temp so only this name takes the new bytes.
       const content = await fsp.readFile(upperPath);
-      await atomicReplaceFile(dest, content, mode & 0o777);
+      await atomicReplaceFile(dest, content, mode);
+      return;
+    }
+    // A brand-new private file (`0600` and tighter, e.g. an ignored key or credential) is
+    // created through the private `0600` temp-and-rename path: a plain `copyFile` would be
+    // born `0644` under the usual umask before the `chmod` (v0.6.5 N22). Ordinary copies
+    // keep `copyFile` so its failure modes stay exactly as tested.
+    if (existing === undefined && (mode & 0o077) === 0) {
+      const content = await fsp.readFile(upperPath);
+      await atomicReplaceFile(dest, content, mode);
       return;
     }
     await fsp.copyFile(upperPath, dest);
-    await fsp.chmod(dest, mode).catch(() => {});
+    // The staged mode is mandatory on a working-tree file: a silently swallowed `chmod`
+    // failure would publish wrong permissions (v0.6.5 N22). Only `.git` internals tolerate
+    // an unwritable destination.
+    await fsp.chmod(dest, mode);
   } catch (error) {
     if (!isGitInternal(rel) || !isTolerableGitCopyError(error)) throw error;
   }
@@ -2437,9 +2452,16 @@ async function gitMergeText(base, ours, theirs) {
 const CANDIDATE_RANDOM_SUFFIX_LIMIT = 16;
 
 /**
- * Preserve incoming bytes at `candidateRel` inside the repository — `wx`, so nothing
- * already there is overwritten, with a numbered suffix on collision, never through a
- * symlink that leaves the repository. A change that could not land is never lost.
+ * Preserve incoming bytes at `candidateRel` inside the repository — `wx` and `0600`, so
+ * nothing already there is overwritten and a private file's copy is never born
+ * world-readable, with a numbered suffix on collision, never through a symlink that leaves
+ * the repository. A change that could not land is never lost.
+ *
+ * Names are bounded to `NAME_MAX` and flattened to the repository root when the nested
+ * parent is obstructed by a live non-directory or unwritable (v0.6.4 L03, v0.6.5 N29): a
+ * 250-character ignored basename plus `.conflict` would otherwise fail with `ENAMETOOLONG`,
+ * and a `0555` parent would drop the copy instead of falling back to `<rel-with-~>.conflict`.
+ *
  * @param {string} repoRoot
  * @param {string} candidateRel repository-relative candidate name
  * @param {Buffer | undefined} bytes
@@ -2448,30 +2470,61 @@ const CANDIDATE_RANDOM_SUFFIX_LIMIT = 16;
  *   of landing where the walk would immediately copy over it (v0.6.4 H12)
  * @returns {Promise<string | undefined>} the name actually written
  */
-async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes, blocked = undefined) {
+export async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes, blocked = undefined) {
   if (bytes === undefined) return undefined;
   const freeName = rel => !(blocked?.has?.(rel) === true) && !writeEscapesRepo(repoRoot, rel, true);
-  await fsp.mkdir(path.dirname(path.join(repoRoot, candidateRel)), { recursive: true });
-  for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
-    const rel = attempt === 0 ? candidateRel : `${candidateRel}.${attempt}`;
-    if (!freeName(rel)) continue;
+  /**
+   * Attempt one bounded candidate name under `baseRel` with `trailing` appended.
+   * `true` only when the file landed: a name this process may not use (taken, obstructed, a
+   * `0555` parent answering EACCES/EPERM, or still too long) is simply not this attempt's
+   * name, so the caller moves on to the next suffix or the flattened root-level form.
+   */
+  const tryWrite = async (baseRel, trailing) => {
+    const rel = boundedCandidateName(baseRel, trailing);
+    if (rel.length === 0 || !freeName(rel)) return undefined;
+    const dest = path.join(repoRoot, rel);
+    if (!(await createCandidateDirs(repoRoot, path.dirname(dest)))) return undefined;
     try {
-      await fsp.writeFile(path.join(repoRoot, rel), bytes, { flag: 'wx' });
+      await fsp.writeFile(dest, bytes, { flag: 'wx', mode: 0o600 });
       return rel;
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
+      const code = error?.code;
+      if (code === 'EEXIST' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ENAMETOOLONG'
+        || code === 'EACCES' || code === 'EPERM') return undefined;
+      throw error;
     }
+  };
+  /** One base name's whole suffix family: plain, `.1`…`.100`, then bounded random suffixes. */
+  const writeUnderBase = async (baseRel) => {
+    for (let attempt = 0; attempt <= CANDIDATE_SUFFIX_LIMIT; attempt += 1) {
+      const written = await tryWrite(baseRel, attempt === 0 ? '' : `.${attempt}`);
+      if (written !== undefined) return written;
+    }
+    // Every numbered slot was already taken: fall back to bounded unique random suffixes so
+    // the bytes are still preserved instead of being dropped (v0.6.4 L03).
+    for (let attempt = 0; attempt < CANDIDATE_RANDOM_SUFFIX_LIMIT; attempt += 1) {
+      const written = await tryWrite(baseRel, `.${randomBytes(6).toString('hex')}`);
+      if (written !== undefined) return written;
+    }
+    return undefined;
+  };
+  // The candidate's own (bounded) path first, then the flattened root-level name — the
+  // repository root only has to exist, so it can always be attempted where a nested
+  // candidate's parent directories are obstructed or unwritable (v0.6.5 N29).
+  const flat = flattenedCandidateName(candidateRel);
+  const bases = flat === candidateRel ? [candidateRel] : [candidateRel, flat];
+  for (const baseRel of bases) {
+    if (await candidateParentObstructed(repoRoot, path.dirname(baseRel))) continue;
+    const written = await writeUnderBase(baseRel);
+    if (written !== undefined) return written;
   }
-  // Every numbered slot was already taken: fall back to bounded unique random suffixes so
-  // the bytes are still preserved instead of being dropped (v0.6.4 L03).
-  for (let attempt = 0; attempt < CANDIDATE_RANDOM_SUFFIX_LIMIT; attempt += 1) {
-    const rel = `${candidateRel}.${randomBytes(6).toString('hex')}`;
-    if (!freeName(rel)) continue;
-    try {
-      await fsp.writeFile(path.join(repoRoot, rel), bytes, { flag: 'wx' });
-      return rel;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
+  // A family whose random slots were all taken as well still gets the merge engine's bounded
+  // `.u<hex>` unique form, flattened if the nested path is unavailable.
+  for (const baseRel of bases) {
+    if (await candidateParentObstructed(repoRoot, path.dirname(baseRel))) continue;
+    for (let attempt = 0; attempt < CANDIDATE_UNIQUE_ATTEMPTS; attempt += 1) {
+      const written = await tryWrite(baseRel, `.u${randomBytes(3).toString('hex')}`);
+      if (written !== undefined) return written;
     }
   }
   return undefined;
@@ -5253,15 +5306,59 @@ export class OverlayWorkspace {
         if (record.digest !== undefined) return sha256Hex(liveBytes) === record.digest;
         return false;
       };
+      /**
+       * Land the worker's symlink at `dest`, verifying the link really exists afterwards
+       * (v0.6.5 N23).
+       *
+       * `rm` and `symlink` failures used to be swallowed with `.catch(() => {})`, so a link
+       * that could not be written (a `0555` parent answered EACCES) reported a clean apply
+       * while the live entry stayed. Nothing is swallowed here: an unreadable worker target,
+       * a failed `mkdir`/`rm`/`symlink`, or a link that does not read back with the worker's
+       * target keeps the live entry and goes through {@link keepWalkConflict}, which
+       * preserves the target as a `0600` conflict candidate (root-flattened when the parent
+       * refuses writes) and flags the workspace unpreserved when even that fails.
+       * @param {string} rel repository-relative path
+       * @param {string} upperPath upper-layer path
+       * @param {import('node:fs').Stats} stat upper-layer lstat
+       * @param {string} dest absolute destination path
+       * @param {string | undefined} workerLink the worker's symlink target
+       * @returns {Promise<boolean>} true when the symlink landed and verified
+       */
+      const writeWalkSymlink = async (rel, upperPath, stat, dest, workerLink) => {
+        if (workerLink === undefined) {
+          await keepWalkConflict(rel, upperPath, stat, `structural conflict — this worker's symlink at ${rel} has no readable target; kept the repository's entry`);
+          return false;
+        }
+        try {
+          await fsp.mkdir(path.dirname(dest), { recursive: true });
+          try {
+            await fsp.rm(dest, { force: true });
+          } catch (error) {
+            // Absent destination is the only benign failure; a directory or permission error
+            // must surface as a conflict, never as a silent skip.
+            if (error?.code !== 'ENOENT') throw error;
+          }
+          await fsp.symlink(workerLink, dest);
+          const after = await lstatOrUndefined(dest);
+          const landed = after?.isSymbolicLink() === true && (await fsp.readlink(dest)) === workerLink;
+          if (landed) return true;
+          throw new Error('the link did not read back with the worker target');
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await keepWalkConflict(
+            rel, upperPath, stat,
+            `structural conflict — the worker's symlink at ${rel} could not be written (${message}); kept the repository's entry`,
+          );
+          return false;
+        }
+      };
       /** Land the worker's file or symlink at `dest`. */
       const writeWorker = async () => {
-        await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
         if (isLink) {
-          if (workerLink === undefined) return;
-          await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-          await fsp.symlink(workerLink, dest).catch(() => {});
+          await writeWalkSymlink(rel, upperPath, stat, dest, workerLink);
           return;
         }
+        await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
         await copyAppliedFile(upperPath, dest, rel, stat);
       };
       if (record?.kind === 'unknown' && destStat !== undefined) {
@@ -5330,9 +5427,7 @@ export class OverlayWorkspace {
         }
         // The worker staged a symlink over a live regular file.
         if (liveIsBase(liveBytes)) {
-          await fsp.mkdir(path.dirname(dest), { recursive: true }).catch(() => {});
-          await fsp.rm(dest, { force: true }).catch(() => {});
-          if (workerLink !== undefined) await fsp.symlink(workerLink, dest).catch(() => {});
+          await writeWalkSymlink(rel, upperPath, stat, dest, workerLink);
           return;
         }
         await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a regular file at ${rel} that this worker's symlink cannot replace; kept the repository's file`);
@@ -5342,7 +5437,23 @@ export class OverlayWorkspace {
         const liveLink = await fsp.readlink(dest).catch(() => undefined);
         if (isLink && workerLink !== undefined && liveLink === workerLink) return;
         if (record?.kind === 'symlink' && record.linkTarget !== undefined && liveLink === record.linkTarget) {
-          await fsp.rm(dest, { force: true }).catch(() => {});
+          if (isLink) {
+            await writeWalkSymlink(rel, upperPath, stat, dest, workerLink);
+            return;
+          }
+          // A matching live symlink replaced by the worker's regular file: unlink the link
+          // itself first (never write through it to its target). A refused unlink is a
+          // conflict, not a silent write-through (v0.6.5 N23).
+          try {
+            await fsp.rm(dest, { force: true });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            await keepWalkConflict(
+              rel, upperPath, stat,
+              `structural conflict — the repository's symlink at ${rel} could not be replaced by this worker's file (${message}); kept the repository's entry`,
+            );
+            return;
+          }
           await writeWorker();
           return;
         }
@@ -5502,11 +5613,15 @@ export class OverlayWorkspace {
           if (this.writeEscapesRepo(rel)) { block(rel); continue; }
           if (candidateOwnsLeaf(rel)) {
             // A conflict candidate already stands at this name as a file: the staged
-            // directory cannot replace it (v0.6.4 H13).
+            // directory cannot replace it, so the worker's proposed subtree never lands
+            // (v0.6.4 H13). The overlay's upper layer is then the only copy of that
+            // subtree: retain the workspace for recovery rather than disposing it
+            // (v0.6.5 N24).
+            walkUnpreserved = true;
             conflicts.push({
               rel,
               kind: 'structural',
-              reason: `structural conflict — the repository holds a conflict candidate at ${rel} that this worker's directory cannot replace; kept the candidate`,
+              reason: `structural conflict — the repository holds a conflict candidate at ${rel} that this worker's directory cannot replace; kept the candidate and retained the workspace for recovery`,
               candidates: [],
             });
             continue;
@@ -5536,12 +5651,16 @@ export class OverlayWorkspace {
                   : kind === 'symlink' ? 'a symlink'
                     : kind === 'dir' ? 'a directory'
                       : kind === 'other' ? 'a special file' : 'absent';
+                // The staged directory is skipped, so the worker's proposed subtree never
+                // lands: keep the workspace so its upper layer remains for recovery
+                // (v0.6.5 N24).
+                walkUnpreserved = true;
                 conflicts.push({
                   rel,
                   kind: 'structural',
                   reason: record.kind === live.kind
-                    ? `structural conflict — the repository entry ${rel} changed after this worker staged a directory there; kept the repository's entry`
-                    : `structural conflict — the repository entry ${rel} is ${label(live.kind)} now but was ${label(record.kind)} when this worker staged a directory there; kept the repository's entry`,
+                    ? `structural conflict — the repository entry ${rel} changed after this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`
+                    : `structural conflict — the repository entry ${rel} is ${label(live.kind)} now but was ${label(record.kind)} when this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`,
                   candidates: [],
                 });
                 continue;

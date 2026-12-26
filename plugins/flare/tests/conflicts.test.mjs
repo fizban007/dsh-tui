@@ -2716,3 +2716,179 @@ test('an editor edit to an ignored build output during a rebuild conflicts on bo
     t,
   );
 });
+
+test('a merge file write rejects a failed final chmod and keeps the candidate private (v0.6.5 N22)', async () => {
+  // `writeRepoFile` used to swallow a `chmod` failure, so the merged file landed `0644` with
+  // no conflict. The failure now reaches `mutateOrConflict`, and the preserved candidate is
+  // born `0600`.
+  const repo = await makeRepo('flare-n22-chmod-strict-');
+  const previousUmask = process.umask(0o022);
+  try {
+    const workspace = makeWorkspace(repo);
+    await fs.writeFile(path.join(workspace.upper, 'fresh.txt'), 'staged\n');
+    const dest = path.join(repo, 'fresh.txt');
+    const originalChmod = fs.chmod;
+    fs.chmod = async (target, mode) => {
+      if (String(target) === dest) {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return originalChmod.call(fs, target, mode);
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [workspace]);
+      const conflict = merged.conflicts.find(entry => entry.rel === 'fresh.txt');
+      assert.ok(conflict !== undefined, `a failed chmod must conflict: ${JSON.stringify(merged)}`);
+      assert.equal(conflict.kind, 'structural');
+      assert.match(conflict.reason, /could not write fresh\.txt/);
+      assert.deepEqual(conflict.candidates, ['fresh.txt.conflict']);
+      const candidate = path.join(repo, 'fresh.txt.conflict');
+      assert.equal(await fs.readFile(candidate, 'utf8'), 'staged\n');
+      assert.equal((await fs.lstat(candidate)).mode & 0o777, 0o600, 'the candidate is born private');
+      assert.equal(merged.modified_paths.includes('fresh.txt'), false, 'the failed write is not reported as landed');
+    } finally {
+      fs.chmod = originalChmod;
+    }
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a structural candidate altered after the merge writes it is reallocated and verified (v0.6.5 N25)', async () => {
+  // The merge used to trust `lstat().isFile()` alone: a candidate whose bytes were changed
+  // after the write still counted as preserved. Verification now compares the live bytes
+  // against the expected content and rewrites an altered candidate at a fresh name.
+  const repo = await makeRepo('flare-n25-structural-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const fileWorkspace = makeWorkspace(repo);
+    const childWorkspace = makeWorkspace(repo);
+    assert.equal((await fileWorkspace.write('f', 'from the file sibling\n')).isError, false);
+    assert.equal((await childWorkspace.write('f/child', 'from the child sibling\n')).isError, false);
+    const tampered = path.join(repo, 'f.conflict');
+    const originalWriteFile = fs.writeFile;
+    let tamperedOnce = false;
+    fs.writeFile = async (target, data, options) => {
+      const result = await originalWriteFile.call(fs, target, data, options);
+      if (!tamperedOnce && String(target) === tampered) {
+        tamperedOnce = true;
+        await originalWriteFile.call(fs, tampered, 'tampered bytes\n');
+      }
+      return result;
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [fileWorkspace, childWorkspace]);
+      assert.equal(tamperedOnce, true, 'the candidate was written once before it was altered');
+      const conflict = merged.conflicts.find(entry => entry.rel === 'f' && entry.kind === 'structural');
+      assert.ok(conflict !== undefined, JSON.stringify(merged.conflicts));
+      assert.deepEqual(conflict.candidates, ['f.conflict.1'],
+        'the altered candidate is reallocated to a fresh intact name');
+      assert.match(conflict.reason, /preserved this file as f\.conflict\.1$/);
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict.1'), 'utf8'), 'from the file sibling\n');
+      assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'tampered bytes\n',
+        'the altered file is never treated as the preserved candidate');
+      assert.equal(merged.modified_paths.includes('f.conflict.1'), true);
+      assert.equal(merged.modified_paths.includes('f.conflict'), false);
+      assert.equal(merged.unpreserved, undefined, 'a fresh intact candidate is a full preservation');
+    } finally {
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a binary `theirs` candidate altered after the merge writes it is reallocated and verified (v0.6.5 N25)', async () => {
+  // The same byte-level check applies to the binary conflict candidates (`.base` and
+  // `.theirs`): `.theirs` altered after write must not be reported as the preserved incoming
+  // bytes at that name.
+  const repo = await makeRepo('flare-n25-binary-');
+  try {
+    const filler = Buffer.from('a'.repeat(8200), 'ascii');
+    const nul = Buffer.from([0]);
+    const base = Buffer.concat([filler, nul, Buffer.from('base\n', 'ascii')]);
+    const ours = Buffer.concat([filler, nul, Buffer.from('ours\n', 'ascii')]);
+    const theirs = Buffer.concat([filler, nul, Buffer.from('theirs\n', 'ascii')]);
+    await fs.writeFile(path.join(repo, 'late.bin'), base);
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
+    await fs.writeFile(path.join(first.upper, 'late.bin'), ours);
+    await fs.writeFile(path.join(second.upper, 'late.bin'), theirs);
+    const tampered = path.join(repo, 'late.bin.theirs');
+    const originalWriteFile = fs.writeFile;
+    let tamperedOnce = false;
+    fs.writeFile = async (target, data, options) => {
+      const result = await originalWriteFile.call(fs, target, data, options);
+      if (!tamperedOnce && String(target) === tampered) {
+        tamperedOnce = true;
+        await originalWriteFile.call(fs, tampered, Buffer.from('tampered\n', 'utf8'));
+      }
+      return result;
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [first, second]);
+      assert.equal(tamperedOnce, true);
+      assert.equal(merged.conflicts.length, 1, JSON.stringify(merged.conflicts));
+      const conflict = merged.conflicts[0];
+      assert.equal(conflict.kind, 'binary');
+      assert.deepEqual(conflict.candidates, ['late.bin.base', 'late.bin.theirs.1']);
+      assert.equal((await fs.readFile(path.join(repo, 'late.bin.base'))).equals(base), true);
+      assert.equal((await fs.readFile(path.join(repo, 'late.bin.theirs.1'))).equals(theirs), true);
+      assert.equal(merged.modified_paths.includes('late.bin.theirs.1'), true);
+      assert.equal(merged.modified_paths.includes('late.bin.theirs'), false);
+      assert.equal(merged.unpreserved, undefined);
+    } finally {
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a candidate that cannot be reallocated drops the claim and flags unpreserved (v0.6.5 N25)', async () => {
+  // When every fresh candidate name refuses the write, the merge must not keep claiming the
+  // altered file holds the worker's bytes: the candidate is stripped from the conflict, the
+  // reason names the miss, and `unpreserved: true` keeps the overlay for recovery.
+  const repo = await makeRepo('flare-n25-unpreserved-');
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const fileWorkspace = makeWorkspace(repo);
+    const childWorkspace = makeWorkspace(repo);
+    assert.equal((await fileWorkspace.write('f', 'from the file sibling\n')).isError, false);
+    assert.equal((await childWorkspace.write('f/child', 'from the child sibling\n')).isError, false);
+    const candidate = path.join(repo, 'f.conflict');
+    const originalWriteFile = fs.writeFile;
+    let first = true;
+    fs.writeFile = async (target, data, options) => {
+      const targetString = String(target);
+      if (targetString === candidate && first) {
+        first = false;
+        await originalWriteFile.call(fs, target, data, options);
+        await originalWriteFile.call(fs, candidate, 'tampered bytes\n');
+        return;
+      }
+      if (path.dirname(targetString) === repo && path.basename(targetString).startsWith('f.conflict')) {
+        const error = new Error('file exists');
+        error.code = 'EEXIST';
+        throw error;
+      }
+      return originalWriteFile.call(fs, target, data, options);
+    };
+    try {
+      const merged = await mergeModifyWorkspaces(repo, [fileWorkspace, childWorkspace]);
+      const conflict = merged.conflicts.find(entry => entry.rel === 'f' && entry.kind === 'structural');
+      assert.ok(conflict !== undefined, JSON.stringify(merged.conflicts));
+      assert.deepEqual(conflict.candidates, [], 'the unverifiable candidate is stripped from the conflict');
+      assert.match(conflict.reason, /f\.conflict \(missing or altered after apply\)/);
+      assert.equal(merged.unpreserved, true, 'failed candidate recovery flags the merge unpreserved');
+      assert.equal(merged.modified_paths.includes('f.conflict'), false);
+      assert.equal(await fs.readFile(candidate, 'utf8'), 'tampered bytes\n');
+    } finally {
+      fs.writeFile = originalWriteFile;
+    }
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
