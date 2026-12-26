@@ -7999,3 +7999,268 @@ describe('v0.6.3 audit fixes: env theme override, preview gating, canonical mark
     await tick()
   })
 })
+
+describe('v0.6.4 Piece 1: synchronous approval inspect, panel and preference refs (H01, H02, L01)', () => {
+  /** Ink buffers a lone ESC until its escape-sequence timeout flushes it. */
+  const escSettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 80) })
+
+  const approvalOf = (callId = 'c1', id = 'a1'): NonNullable<SessionState['pendingApproval']> => ({
+    id, callId, toolName: 'bash', reason: 'needs your approval', resolve: () => {},
+  })
+
+  /** Strip SGR/OSC so a debug frame reads as plain screen rows (blank rows kept). */
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  /** The last debug frame that painted anything, as plain text. */
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  /** A fullscreen `debug` mount: every frame is the whole screen. */
+  function mountScreen(
+    state: SessionState,
+    options: {
+      columns?: number
+      rows?: number
+      fullscreen?: boolean
+      initialPreferences?: TuiPreferences
+      persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+      runShell?: typeof runLocalShell
+    } = {},
+  ): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+    sent: string[]
+    answers: string[]
+  } {
+    const { controller, sent, answers } = fakeController(state)
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = options.columns ?? 100
+    stdout.rows = options.rows ?? 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: options.fullscreen !== false,
+      ...(options.initialPreferences === undefined ? {} : { initialPreferences: options.initialPreferences }),
+      ...(options.persistPreferences === undefined ? {} : { persistPreferences: options.persistPreferences }),
+      ...(options.runShell === undefined ? {} : { runShell: options.runShell }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout, sent, answers }
+  }
+
+  const LONG_ECHO = 'echo hello '.repeat(180)
+
+  function longApprovalState(): SessionState {
+    return baseState([
+      { id: 1, kind: 'user', text: 'run it' },
+      { id: 2, kind: 'tool-call', callId: 'c1', name: 'bash', args: JSON.stringify({ command: LONG_ECHO }), startedAt: 0 },
+    ], { status: 'idle', inFlight: false, pendingApproval: approvalOf('c1') })
+  }
+
+  it('never approves when v, End and Enter arrive in one stdin write (H01)', async () => {
+    const { app, stdin, stdout, answers } = mountScreen(longApprovalState(), { columns: 60, rows: 20 })
+    await tick()
+    const before = screenRows(stdout.frames().at(-1) ?? '')
+    expect(before.some(row => row.includes('❯ Allow once')), `modal: ${JSON.stringify(before)}`).toBe(true)
+    // One stdin write: `v` opens the full-command inspect view, End scrolls to its tail and
+    // Enter lands before React repaints — it must not approve the request being read.
+    stdin.write('v\x1b[F\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual([])
+  }, 20_000)
+
+  it('leaves the inspect view with Esc and approves the selected choice on the next Enter (H01)', async () => {
+    const { app, stdin, answers } = mountScreen(longApprovalState(), { columns: 60, rows: 20 })
+    await tick()
+    stdin.write('v')
+    await tick()
+    stdin.write('\x1b')
+    await escSettle()
+    expect(answers).toEqual([])
+    stdin.write('\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+  }, 20_000)
+
+  it('ignores a pointer confirmation while the inspect view is open (H01)', async () => {
+    const { app, stdin, stdout, answers } = mountScreen(longApprovalState(), { columns: 60, rows: 20 })
+    await tick()
+    stdin.write('v')
+    await tick()
+    const frame = screenRows(stdout.frames().at(-1) ?? '')
+    const allowRow = frame.findIndex(row => row.includes('Allow once'))
+    expect(allowRow, `inspect frame: ${JSON.stringify(frame)}`).toBeGreaterThan(-1)
+    // Press and release on the Allow once row while the inspect view is open: the choices
+    // are behind the command, so the click confirms nothing (H01).
+    stdin.write(`\x1b[<0;7;${allowRow + 1}M\x1b[<0;7;${allowRow + 1}m`)
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(answers).toEqual([])
+  }, 20_000)
+
+  it('keeps a coalesced Ctrl+F chunk inside the search bar instead of running the draft shell (H02)', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'alpha' },
+      { id: 2, kind: 'assistant', text: 'the needle is here' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false })
+    const shellCommands: string[] = []
+    const runShell: typeof runLocalShell = async (command) => {
+      shellCommands.push(command)
+      return { output: 'ran\n', exitCode: 0, signal: null, cancelled: false, truncated: false, durationMs: 0 }
+    }
+    const { app, stdin, stdout, sent } = mountScreen(state, { runShell })
+    await tick()
+    // An unsent `!pwd` in the composer: a coalesced Enter used to fall through and run it.
+    stdin.write('!pwd')
+    await tick()
+    // One stdin write: Ctrl+F opens the search bar, Down steps, Enter resolves inside the
+    // search bar — never to the shell.
+    stdin.write('\x06\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(shellCommands).toEqual([])
+    expect(sent).toEqual([])
+    expect(lastScreen(stdout)).toContain('type to search')
+  }, 20_000)
+
+  it('keeps a coalesced Ctrl+F chunk from submitting a plain draft (H02)', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'alpha' },
+      { id: 2, kind: 'assistant', text: 'the needle is here' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false })
+    const { app, stdin, stdout, sent } = mountScreen(state)
+    await tick()
+    stdin.write('hello world')
+    await tick()
+    stdin.write('\x06\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    expect(lastScreen(stdout)).toContain('type to search')
+  }, 20_000)
+
+  it('edits the query and steps matches for keys coalesced with Ctrl+F (H02)', async () => {
+    const state = baseState([
+      { id: 1, kind: 'user', text: 'alpha' },
+      { id: 2, kind: 'assistant', text: 'the needle is here\nand another needle too' },
+      { id: 3, kind: 'turn-end', outcome: 'completed' },
+    ], { status: 'idle', inFlight: false })
+    const { app, stdin, stdout } = mountScreen(state)
+    await tick()
+    // One write: Ctrl+F, a Down arrow, the query, another Down and Enter (Ink's parser
+    // splits at each escape sequence). The query lands in the search bar and the arrows and
+    // Enter step the matches it found, never the composer (H02).
+    stdin.write('\x06\x1b[Bneedle\x1b[B\r')
+    await tick()
+    const typed = lastScreen(stdout)
+    expect(typed).toContain('/ needle')
+    // 'needle' typed into the search selects the newest match (2/2); Down wraps to 1/2 and
+    // Enter steps back to 2/2 — all against the live query.
+    expect(typed).toContain('2/2')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('closes help for a coalesced ? and Enter without submitting (H02)', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const { app, stdin, stdout, sent } = mountScreen(state)
+    await tick()
+    // One write: `?` opens the help grid, an End lands on it and Enter arrives before the
+    // repaint — it must close help again rather than leave the grid open over the composer.
+    stdin.write('?\x1b[F\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(sent).toEqual([])
+    const screen = lastScreen(stdout)
+    expect(screen).toContain('? for shortcuts')
+    expect(screen).not.toContain('mention a file')
+  }, 20_000)
+
+  it('persists both knobs for two rapid /config toggles in one stdin write (L01)', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const saved: TuiPreferences[] = []
+    const { app, stdin } = mountScreen(state, {
+      fullscreen: false,
+      initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
+      persistPreferences: prefs => { saved.push(prefs); return { ok: true } },
+    })
+    await tick()
+    stdin.write('/config')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    // One stdin write: Down to Turn rail, Enter (spineless), Down to Timeline rail, Enter
+    // (off). The second write must build on the first change, not revert it (L01).
+    stdin.write('\x1b[B\r\x1b[B\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(saved.length).toBe(2)
+    expect(saved[0]).toMatchObject({ rail: 'spineless', timelineRail: 'auto' })
+    expect(saved[1]).toMatchObject({ rail: 'spineless', timelineRail: 'off' })
+    expect(saved.at(-1)).toMatchObject({
+      theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
+      rail: 'spineless', timelineRail: 'off', banner: 'full', density: 'comfortable', footer: 'full',
+    })
+  }, 20_000)
+
+  it('cycles twice for two Enters on the same /config row in one stdin write (L01)', async () => {
+    const state = baseState([], { status: 'idle', inFlight: false })
+    const saved: TuiPreferences[] = []
+    const { app, stdin } = mountScreen(state, {
+      fullscreen: false,
+      initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
+      persistPreferences: prefs => { saved.push(prefs); return { ok: true } },
+    })
+    await tick()
+    stdin.write('/config')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    // Two Enters on the Turn rail row in one write (an arrow between them keeps Ink from
+    // folding the two CRs into one text event): freehand -> spineless -> freehand.
+    stdin.write('\r\x1b[B\x1b[A\r')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    expect(saved.map(entry => entry.rail)).toEqual(['spineless', 'freehand'])
+  }, 20_000)
+})

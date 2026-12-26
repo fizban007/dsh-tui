@@ -749,6 +749,22 @@ export function App({
   /** `v` in the approval modal: the full-command inspect view (scrollable preview). */
   const [approvalInspect, setApprovalInspect] = useState(false)
   const [approvalInspectScroll, setApprovalInspectScroll] = useState(0)
+  /**
+   * The inspect view's live state, readable synchronously.
+   *
+   * `v` used to update only the painted `approvalInspect` state, so a coalesced chunk
+   * (`v`, `End`, `Enter` in one stdin write) had the Enter resolve against the frame before
+   * the toggle and approve the request the user was still reading. This ref is the
+   * authority for every keyboard and pointer decision: `v`, Esc, the scroll keys and the
+   * approval-id reset all write it in the same tick, and it names the approval it belongs to
+   * so a replaced or dismissed request can never leave the view open (v0.6.4 H01).
+   */
+  const liveApprovalInspect = useRef<{ id: string | undefined; open: boolean; scroll: number }>({ id: undefined, open: false, scroll: 0 })
+  /**
+   * The wrapped preview-row count of the last painted approval modal: the `v` view only
+   * opens when there are rows to inspect, and both dispatch paths read the same count.
+   */
+  const approvalPreviewRowsRef = useRef(0)
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
@@ -768,6 +784,16 @@ export function App({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex, setSearchIndex] = useState(0)
+  /**
+   * The search bar's live query and active match, readable synchronously.
+   *
+   * `Ctrl+F` opens the search bar through a ref transition (`livePanel`), but the query and
+   * match used to live only in React state: a coalesced chunk (`Ctrl+F`, typing, `↓`,
+   * `Enter`, `Esc` in one stdin write) read the empty pre-open query and fell through to
+   * the composer — running `!shell` commands or submitting the draft (v0.6.4 H02). Both
+   * `updateSearch` and `stepSearch` read and write this ref before scheduling the repaint.
+   */
+  const liveSearch = useRef<{ query: string; index: number }>({ query: '', index: 0 })
   /** `/diff`: the working-tree diff overlay, the tab it is showing and its scroll offset. */
   const [diffOverlay, setDiffOverlay] = useState<{ data: WorkingTreeDiffOk; tab: DiffTab; scroll: number } | undefined>(undefined)
   /** Theme choice (`auto` follows the terminal); `DSH_TUI_THEME` wins over the saved file. */
@@ -795,6 +821,38 @@ export function App({
   const [selection, setSelection] = useState<TextSelection | undefined>(undefined)
   /** The saved mouse-capture preference; inline mode never turns terminal tracking on. */
   const [mousePref, setMousePref] = useState(initialPreferences?.mouse ?? true)
+  /**
+   * Every live preference value, readable synchronously.
+   *
+   * `persistPrefs` used to build its snapshot from the render closure's state, so two keys
+   * delivered in one stdin write both started from the value before either landed: two
+   * rapid Enters in `/config` persisted the second row's change while re-writing the first
+   * row's old value, and two Enters on the same row wrote the same value twice instead of
+   * cycling (v0.6.4 L01). Every preference change — the persisting transitions and the
+   * view-local ones (`Ctrl+O`, `/mouse`) — writes this ref in the same tick, and
+   * `persistPrefs` plus the `/config` `cycleValue` calls read it instead of React state.
+   */
+  const livePrefs = useRef<{
+    theme: ThemePreference
+    thinking: ThinkingMode
+    mouse: boolean
+    expanded: boolean
+    rail: TurnRailStyle
+    timelineRail: TimelineRailMode
+    banner: BannerStyle
+    density: DensityStyle
+    footer: FooterStyle
+  }>({
+    theme: themePref,
+    thinking: state.thinking,
+    mouse: mousePref,
+    expanded,
+    rail: railStyle,
+    timelineRail: timelineRailMode,
+    banner: bannerStyle,
+    density,
+    footer: footerStyle,
+  })
   const mouseCapture = fullscreen ? mousePref : false
   /** Whether this mount actually turned terminal mouse tracking on (`/mouse`, startup, `/config`). */
   const mouseTracking = useRef(fullscreen && mousePref)
@@ -1041,6 +1099,7 @@ export function App({
     setPreviewTheme(undefined)
     if (livePicker.current?.action === 'theme') setPicker(undefined)
     setRewindChoice(undefined); lastEsc.current = undefined
+    liveSearch.current = { query: '', index: 0 }
     setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
     setDiffOverlay(undefined)
@@ -1071,7 +1130,10 @@ export function App({
   }, [state.sessionId])
   useEffect(() => {
     // The selection itself resets synchronously in the render body (`approvalChoice`), so a
-    // key that arrives before this effect can never act on the previous request's row.
+    // key that arrives before this effect can never act on the previous request's row. The
+    // inspect view resets the same way (`liveApprovalInspect`), both in the render body and
+    // here, so the synchronous ref and the painted state always agree.
+    liveApprovalInspect.current = { id: state.pendingApproval?.id, open: false, scroll: 0 }
     setApprovalInspect(false)
     setApprovalInspectScroll(0)
   }, [state.pendingApproval])
@@ -1394,18 +1456,35 @@ export function App({
   const themeFromEnv = useRef(envThemeOverride(process.env, registry) !== undefined).current
   /** Persist the live values plus one change; a write failure warns once and never interrupts. */
   const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
+    // Merge against the synchronous snapshot, not the render closure's state: two keys in
+    // one stdin write (a coalesced `/config` chunk) must build on the change the previous
+    // key just made, or the second write reverted the first to the value it had before the
+    // chunk (v0.6.4 L01).
+    const current = livePrefs.current
+    const next = {
+      theme: overrides.theme ?? current.theme,
+      thinking: overrides.thinking ?? current.thinking,
+      mouse: overrides.mouse ?? current.mouse,
+      expanded: overrides.expanded ?? current.expanded,
+      rail: overrides.rail ?? current.rail,
+      timelineRail: overrides.timelineRail ?? current.timelineRail,
+      banner: overrides.banner ?? current.banner,
+      density: overrides.density ?? current.density,
+      footer: overrides.footer ?? current.footer,
+    }
+    livePrefs.current = next
     const result = persistPreferences({
       // An env-pinned theme is only written when the user changes the theme itself
       // (`/theme`, the `/config` Theme row): `overrides` then carries the new value.
-      ...(themeFromEnv ? {} : { theme: themePref }),
-      thinking: state.thinking,
-      mouse: mousePref,
-      expanded,
-      rail: railStyle,
-      timelineRail: timelineRailMode,
-      banner: bannerStyle,
-      density,
-      footer: footerStyle,
+      ...(themeFromEnv && overrides.theme === undefined ? {} : { theme: next.theme }),
+      thinking: next.thinking,
+      mouse: next.mouse,
+      expanded: next.expanded,
+      rail: next.rail,
+      timelineRail: next.timelineRail,
+      banner: next.banner,
+      density: next.density,
+      footer: next.footer,
       ...overrides,
     })
     if (result?.ok !== true && !prefsWarned.current) {
@@ -1731,6 +1810,12 @@ export function App({
       const approvalId = current.approvalId
       const live = controller.getSnapshot().pendingApproval
       if (approvalId === undefined || live === undefined || live.id !== approvalId) return
+      // The full-command inspect view hides the choices behind the command: a confirmation
+      // landing in the same tick `v` opened it — a pointer press/release or Enter — must not
+      // answer the request the user is still inspecting (v0.6.4 H01). Read synchronously:
+      // the painted `approvalInspect` state has not updated yet in that tick.
+      const inspecting = liveApprovalInspect.current
+      if (inspecting.id === approvalId && inspecting.open && approvalPreviewRowsRef.current > 0) return
       // A profile may add its own choices (Flare's `Allow for session`) and handles
       // them itself; anything else is one of the protocol's outcomes. The id rides along
       // into the profile hook so a grant that awaited the bridge still answers the request
@@ -1855,38 +1940,41 @@ export function App({
         // palette from a list of 14+ beats cycling blind through the old three-value ring.
         openThemePicker()
       } else if (row.value === 'rail') {
-        const next = cycleValue(TURN_RAIL_STYLES, railStyle)
+        // Cycle from the synchronous snapshot (`livePrefs`): two Enters on this row in one
+        // stdin write must step freehand -> spineless -> freehand, not write spineless twice
+        // (v0.6.4 L01).
+        const next = cycleValue(TURN_RAIL_STYLES, livePrefs.current.rail)
         setRailStyle(next)
         persistPrefs({ rail: next })
         showFlash(`Turn rail: ${next}`, 2)
       } else if (row.value === 'timelineRail') {
-        const next = cycleValue(TIMELINE_RAIL_MODES, timelineRailMode)
+        const next = cycleValue(TIMELINE_RAIL_MODES, livePrefs.current.timelineRail)
         setTimelineRailMode(next)
         persistPrefs({ timelineRail: next })
         showFlash(`Timeline rail: ${next}`, 2)
       } else if (row.value === 'banner') {
-        const next = cycleValue(BANNER_STYLES, bannerStyle)
+        const next = cycleValue(BANNER_STYLES, livePrefs.current.banner)
         setBannerStyle(next)
         persistPrefs({ banner: next })
         showFlash(`Header banner: ${next}`, 2)
       } else if (row.value === 'density') {
-        const next = cycleValue(DENSITY_STYLES, density)
+        const next = cycleValue(DENSITY_STYLES, livePrefs.current.density)
         setDensity(next)
         persistPrefs({ density: next })
         showFlash(`Density: ${next}`, 2)
       } else if (row.value === 'footer') {
-        const next = cycleValue(FOOTER_STYLES, footerStyle)
+        const next = cycleValue(FOOTER_STYLES, livePrefs.current.footer)
         setFooterStyle(next)
         persistPrefs({ footer: next })
         showFlash(`Footer: ${next}`, 2)
       } else if (row.value === 'thinking') {
         const modes: ThinkingMode[] = ['titles', 'full', 'off']
-        const next = modes[(modes.indexOf(state.thinking) + 1) % modes.length] ?? 'titles'
+        const next = modes[(modes.indexOf(livePrefs.current.thinking) + 1) % modes.length] ?? 'titles'
         controller.setThinking(next)
         persistPrefs({ thinking: next })
         showFlash(`Reasoning summaries: ${next}`, 2)
       } else if (row.value === 'expanded') {
-        const next = !expanded
+        const next = !livePrefs.current.expanded
         setExpanded(next)
         persistPrefs({ expanded: next })
         showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
@@ -1894,7 +1982,7 @@ export function App({
         if (!fullscreen) {
           showFlash('Mouse capture is only available in fullscreen mode', 2)
         } else {
-          const next = !mousePref
+          const next = !livePrefs.current.mouse
           setMousePref(next)
           mouseTracking.current = next
           process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
@@ -2070,7 +2158,7 @@ export function App({
           controller.addNotice('Mouse capture is only available in fullscreen mode', 'dim')
           break
         }
-        const next = !mousePref
+        const next = !livePrefs.current.mouse
         setMousePref(next)
         mouseTracking.current = next
         process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
@@ -2391,6 +2479,11 @@ export function App({
     // the replacement are a different target even where they line up (Round-4 T03).
     pickerPress.current = undefined
   }
+  // The inspect view belongs to one request: a replaced or dismissed approval closes it
+  // synchronously, before any key in the same tick can read the previous request's view.
+  if (liveApprovalInspect.current.id !== approval?.id) {
+    liveApprovalInspect.current = { id: approval?.id, open: false, scroll: 0 }
+  }
   /**
    * The id of the approval the controller is asking about *right now*. A key handled in the
    * same tick as a replaced or newly arrived approval still closes over the previous
@@ -2494,6 +2587,9 @@ export function App({
   // control characters) and any wrapping of it included. Counting the normalised preview
   // alone was short by those painted rows, so `End` stopped one or two rows before the tail.
   const approvalPreviewRowsTotal = activePicker === undefined ? 0 : pickerPreviewRowCount(activePicker, width)
+  // Both dispatch paths (keyboard and pointer confirmation) read this count synchronously;
+  // the painted frame's count is the authority the inspect view was opened against.
+  approvalPreviewRowsRef.current = approvalPreviewRowsTotal
   const approvalInspectActive = approval !== undefined && approvalInspect && approvalPreviewRowsTotal > 0
   const pickerMaxLines = activePicker === undefined ? undefined : pickerLineBudget(activePicker, width, rows)
   const pickerViewOptions: PickerView = {
@@ -2835,11 +2931,15 @@ export function App({
 
   /** Type into the search: the newest match (the one nearest the tail) becomes active. */
   const updateSearch = (next: string): void => {
+    // The ref updates in this same tick, so a coalesced chunk typing several characters
+    // reads the query each previous character produced instead of the pre-open '' (H02).
+    liveSearch.current = { query: next, index: liveSearch.current.index }
     setSearchQuery(next)
     // Through the memo: the render `setSearchQuery` schedules asks for the same query over
     // the same rows, and `matchesFor` hands it this pass instead of scanning again.
     const matches = matchesFor(logLines, next)
     const index = Math.max(0, matches.length - 1)
+    liveSearch.current = { query: next, index }
     setSearchIndex(index)
     const match = matches[index]
     if (match !== undefined) jumpToRow(match.row)
@@ -2847,11 +2947,16 @@ export function App({
 
   /** Enter / Ctrl+N / ↓ (step 1) or Ctrl+P / ↑ (step -1) through the matches. */
   const stepSearch = (step: number): void => {
-    const count = searchMatches.length
+    // The live query and active match, not the painted ones: a coalesced `Ctrl+F` + `↓` +
+    // `Enter` chunk steps the matches the search bar now shows (H02).
+    const { query, index: current } = liveSearch.current
+    const matches = matchesFor(logLines, query)
+    const count = matches.length
     if (count === 0) return
-    const next = (searchIndex + step + count) % count
+    const next = (current + step + count) % count
+    liveSearch.current = { query, index: next }
     setSearchIndex(next)
-    const match = searchMatches[next]
+    const match = matches[next]
     if (match !== undefined) jumpToRow(match.row)
   }
 
@@ -3499,23 +3604,41 @@ export function App({
         // keys scroll the command and Esc returns to the modal (it does not cancel the
         // approval). Enter does nothing there — approving needs a look at the choices, so
         // leave the inspect view first.
+        // The inspect view's live state, read synchronously: `v`, Esc and the scroll keys
+        // below all write `liveApprovalInspect` in the same tick, so a coalesced chunk
+        // (`v`, `End`, `Enter` in one stdin write) cannot have Enter resolve against the
+        // frame before `v` toggled and approve the request being inspected (v0.6.4 H01).
+        const inspectNow = liveApprovalInspect.current
+        const inspectId = approval?.id
+        const inspectOpen = inspectId !== undefined && inspectNow.id === inspectId
+          && inspectNow.open && approvalPreviewRowsTotal > 0
         if (approvalPreviewRowsTotal > 0 && !key.ctrl && !key.meta && chunk === 'v') {
           // The inspect view repaints the modal's rows, so a press armed on the choice
           // rows ends here instead of confirming whatever lands in the same position
           // (Round-4 T03).
           invalidatePointerPresses()
-          setApprovalInspect(current => !current)
+          liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: !inspectOpen, scroll: 0 }
+          setApprovalInspect(!inspectOpen)
           setApprovalInspectScroll(0)
           return
         }
-        if (approvalInspectActive) {
+        if (inspectOpen) {
           const windowRows = Math.max(1, pickerInspectWindow(pickerNow, width, pickerMaxLines ?? Math.max(1, rows - 1)))
           const maxScroll = Math.max(0, approvalPreviewRowsTotal - windowRows)
           // Clamp the stored scroll before applying a delta: a terminal resized larger after
-          // `End` leaves the state past the new end, and the first `↑` must move at once.
-          const currentScroll = Math.min(approvalInspectScroll, maxScroll)
-          const scrollTo = (next: number): void => { setApprovalInspectScroll(Math.max(0, Math.min(maxScroll, next))) }
-          if (key.escape) { setApprovalInspect(false); setApprovalInspectScroll(0); return }
+          // `End` leaves the scroll past the new end, and the first `↑` must move at once.
+          const currentScroll = Math.min(inspectNow.scroll, maxScroll)
+          const scrollTo = (next: number): void => {
+            const clamped = Math.max(0, Math.min(maxScroll, next))
+            liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: true, scroll: clamped }
+            setApprovalInspectScroll(clamped)
+          }
+          if (key.escape) {
+            liveApprovalInspect.current = { id: inspectId ?? inspectNow.id, open: false, scroll: 0 }
+            setApprovalInspect(false)
+            setApprovalInspectScroll(0)
+            return
+          }
           if (key.upArrow || chunk === 'k') { scrollTo(currentScroll - 1); return }
           if (key.downArrow || chunk === 'j') { scrollTo(currentScroll + 1); return }
           if (key.pageUp) { scrollTo(currentScroll - windowRows); return }
@@ -3616,29 +3739,43 @@ export function App({
       }
       return
     }
-    if (helpOpen) {
+    // Help and search own the keyboard from the synchronous panel mirror, not the painted
+    // `helpOpen`/`searchOpen` state: `?` and `Ctrl+F` record their panel in `livePanel` in
+    // the same tick, so a coalesced chunk (`Ctrl+F`, `↓`, `Enter` — or `?`, `Enter`) is
+    // handled by the panel it opened instead of falling through to the composer, where it
+    // would run a `!shell` command or submit the draft (v0.6.4 H02).
+    const panelNow = livePanel.current
+    if (panelNow === 'help') {
       if (key.upArrow || (key.ctrl && chunk === 'p')) { setHelpPage(page => Math.max(0, page - 1)); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { setHelpPage(page => Math.min(helpGrid.pages - 1, page + 1)); return }
       if (key.escape || key.return || chunk === '?') {
+        // Closing resets the mirror synchronously, so the very next key in this chunk is
+        // handled by the composer the frame is about to paint.
         beginPanelTransition(undefined)
         setHelpOpen(false)
         return
       }
       return
     }
-    if (searchOpen) {
+    if (panelNow === 'search') {
       // Search mode owns the keyboard until Esc (or Ctrl+F again) closes it: typing edits
-      // the query, Enter / Ctrl+N / ↓ step forward and Ctrl+P / ↑ back.
+      // the query, Enter / Ctrl+N / ↓ step forward and Ctrl+P / ↑ back. The query and active
+      // match come from `liveSearch`, so coalesced typing and stepping see each other.
       if (key.escape || (key.ctrl && chunk === 'f')) {
         beginPanelTransition(undefined)
+        liveSearch.current = { query: '', index: 0 }
         setSearchOpen(false); setSearchQuery(''); setSearchIndex(0)
         return
       }
       if (key.return || (key.ctrl && chunk === 'n') || key.downArrow) { stepSearch(1); return }
       if ((key.ctrl && chunk === 'p') || key.upArrow) { stepSearch(-1); return }
-      if (key.backspace || key.delete) { updateSearch(deleteBackward(searchQuery, searchQuery.length).value); return }
+      if (key.backspace || key.delete) {
+        const query = liveSearch.current.query
+        updateSearch(deleteBackward(query, query.length).value)
+        return
+      }
       if (!key.ctrl && !key.meta && !key.tab && chunk.length > 0 && !/[\r\n]/.test(chunk)) {
-        updateSearch(searchQuery + chunk)
+        updateSearch(liveSearch.current.query + chunk)
         return
       }
       return
@@ -3732,11 +3869,12 @@ export function App({
       setToolOpen(new Map())
       setReasoningOpen(new Map())
       setTurnOpen(new Map())
-      setExpanded(current => {
-        const next = !current
-        showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
-        return next
-      })
+      // Toggle from the synchronous snapshot so two Ctrl+O chords in one stdin write flip
+      // twice instead of reading the same painted `expanded` value twice (v0.6.4 L01).
+      const next = !livePrefs.current.expanded
+      livePrefs.current = { ...livePrefs.current, expanded: next }
+      setExpanded(next)
+      showFlash(next ? 'Showing every command and its output · ctrl+o to fold' : 'Commands folded · ctrl+o to show them')
       return
     }
     if (key.ctrl && chunk === 't') {
@@ -3744,7 +3882,7 @@ export function App({
       // and expanded `▾ Thought (N lines)` on the main thread, and a running Flare worker's
       // fixed-height thinking preview between its 1-row and 5-row windows. The expanded flag
       // starts from the mode in force, so a per-block click override is cleared by the flip.
-      const next: ThinkingMode = state.thinking === 'full' ? 'titles' : 'full'
+      const next: ThinkingMode = livePrefs.current.thinking === 'full' ? 'titles' : 'full'
       controller.setThinking(next)
       persistPrefs({ thinking: next })
       setReasoningOpen(new Map())
@@ -3755,8 +3893,10 @@ export function App({
     if (fullscreen && key.ctrl && chunk === 'f') {
       // The search bar takes the bottom rows over: any press armed on the view it replaces
       // ends in this same tick, and bottom-row hits stay off until the search bar's own
-      // frame paints (Round-4 T03, T04).
+      // frame paints (Round-4 T03, T04). The live query starts empty in this same tick so
+      // keys coalesced behind the opening chord edit the new search (H02).
       beginPanelTransition('search')
+      liveSearch.current = { query: '', index: 0 }
       setSearchOpen(true); setSearchQuery(''); setSearchIndex(0); return
     }
     if (key.meta && chunk === 'p') { void openModelPicker(); return }
@@ -4010,9 +4150,9 @@ export function App({
       }
       return
     }
-    if (searchOpen) {
+    if (livePanel.current === 'search') {
       // A paste joins the query on one line, the same way a picker's filter takes it.
-      updateSearch(searchQuery + pasted.replace(/\s+/g, ' '))
+      updateSearch(liveSearch.current.query + pasted.replace(/\s+/g, ' '))
       return
     }
     insertPastedText(pasted)
