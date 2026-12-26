@@ -6149,20 +6149,23 @@ export class OverlayWorkspace {
             await writeWalkSymlink(rel, upperPath, stat, dest, workerLink);
             return;
           }
-          // A matching live symlink replaced by the worker's regular file: unlink the link
-          // itself first (never write through it to its target). A refused unlink is a
-          // conflict, not a silent write-through (v0.6.5 N23).
+          // A matching live symlink replaced by the worker's regular file: replace it
+          // atomically through a private temp (v0.6.6 Piece 5 review, matching `merge.js`'s
+          // `writeRepoFile`). Unlinking first left the live entry deleted when the copy then
+          // ran out of space (`ENOSPC`), and writing in place would follow the link into its
+          // target (v0.6.5 N23); the rename replaces the link itself only after the
+          // replacement file exists and carries its final mode.
           try {
-            await fsp.rm(dest, { force: true });
+            if (workerBytes === undefined) throw new Error('the worker file could not be read');
+            await fsp.mkdir(path.dirname(dest), { recursive: true });
+            await atomicReplaceFile(dest, workerBytes, stat.mode & 0o777);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             await keepWalkConflict(
               rel, upperPath, stat,
               `structural conflict — the repository's symlink at ${rel} could not be replaced by this worker's file (${message}); kept the repository's entry`,
             );
-            return;
           }
-          await writeWorker();
           return;
         }
         await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds the symlink ${rel} that this worker's change cannot replace; kept the repository's symlink`);

@@ -2416,6 +2416,48 @@ test('an ignored directory replaced by a symlink or file survives a late ENOSPC 
   }
 });
 
+test('an ignored symlink replaced by a regular file survives a late ENOSPC during apply (v0.6.6 Piece 5 review)', async (t) => {
+  // The ignored-output walk used to `rm` a matching live symlink and then copy the worker's
+  // file into place: an `ENOSPC` during that copy left the live entry deleted. It now goes
+  // through `atomicReplaceFile`, so the link is replaced by one rename only after the
+  // replacement temp exists (matching `merge.js`'s `writeRepoFile`).
+  const originalWriteFile = fs.writeFile;
+  const repo = await makeRepo();
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    await writeFiles(repo, { '.gitignore': 'd/a\n', b: 'target\n' });
+    await fs.mkdir(path.join(repo, 'd'), { recursive: true });
+    await fs.symlink('../b', path.join(repo, 'd', 'a'));
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const shelled = await workspace.shell('rm d/a && echo NEW > d/a', '.', 30);
+    assert.equal(shelled.isError, false, shelled.content);
+    assert.equal(workspace.baseSnapshots.get('d/a')?.kind, 'symlink',
+      'the base records the live symlink');
+    const inside = `${path.join(repo, 'd')}${path.sep}`;
+    fs.writeFile = async (target, data, options) => {
+      if (String(target).startsWith(inside) && path.basename(String(target)).startsWith('.dsh-apply-')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+      }
+      return await originalWriteFile.call(fs, target, data, options);
+    };
+    const applied = await workspace.applyToRepo();
+    fs.writeFile = originalWriteFile;
+    const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.match(conflict.reason, /ENOSPC/);
+    const live = await fs.lstat(path.join(repo, 'd', 'a'));
+    assert.equal(live.isSymbolicLink(), true, 'the live ignored symlink survives a late ENOSPC');
+    assert.equal(await fs.readlink(path.join(repo, 'd', 'a')), '../b');
+    assert.ok(conflict.candidates.length >= 1, JSON.stringify(conflict));
+    assert.equal(await fs.readFile(path.join(repo, conflict.candidates[0]), 'utf8'), 'NEW\n');
+    assert.deepEqual((await fs.readdir(path.join(repo, 'd'))).filter(name => name.startsWith('.dsh-')), []);
+  } finally {
+    fs.writeFile = originalWriteFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a directory the worker created 0700 lands 0700 after its children are written (v0.6.6 A06)', async (t) => {
   // Under `umask 022`, `mkdir d` in the merge engine used `0755` (and the walk did too), so
   // a worker's `mkdir -m 0700 d && echo private > d/x` landed `d` world-readable. New
