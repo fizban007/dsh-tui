@@ -995,6 +995,20 @@ describe('store helpers, pins and failure reasons', () => {
     expect(git(repo, 'for-each-ref', '--format=%(refname)', `${CHECKPOINT_PIN_REF_NAMESPACE}/s-pin/`)).toBe('')
   })
 
+  it('pins into the requested repository even when GIT_DIR points at another one (v0.7.0 Pass 3 review)', async () => {
+    const repo = gitRepo()
+    const other = gitRepo()
+    const tree = (await gitTreeSnapshot(repo)) ?? ''
+    // A parent environment that would redirect an unscrubbed `git update-ref` into `other`.
+    const hostileEnv = { ...process.env, GIT_DIR: join(other, '.git'), GIT_WORK_TREE: other }
+    expect(pinCheckpointTree(repo, 's-env', 'turn-1', tree, hostileEnv)).toEqual({ ok: true })
+    expect(git(repo, 'rev-parse', '--verify', '--quiet', checkpointPinRef('s-env', 'turn-1'))).toBe(tree)
+    expect(git(other, 'for-each-ref', '--format=%(refname)', CHECKPOINT_PIN_REF_NAMESPACE)).toBe('')
+    expect(unpinSessionCheckpointTrees(repo, 's-env', hostileEnv)).toEqual({ ok: true })
+    expect(git(repo, 'for-each-ref', '--format=%(refname)', `${CHECKPOINT_PIN_REF_NAMESPACE}/s-env/`)).toBe('')
+    expect(git(other, 'for-each-ref', '--format=%(refname)', CHECKPOINT_PIN_REF_NAMESPACE)).toBe('')
+  })
+
   it('reports repo inspection and a one-line failure reason for a failed capture', async () => {
     const repo = gitRepo()
     const plain = tempDir('dsh-tui-checkpoint-plain-')

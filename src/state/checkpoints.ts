@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -44,27 +44,45 @@ function lstatOrUndefined(target: string) {
 
 // One turn boundary: the tree the repository had when turn `turn` finished.
 export interface TurnCheckpoint {
-  sessionId: string; turn: number; seq?: number; tree: string; createdAt: number; repoRoot?: string;
-  rewind?: RewindState;
+  sessionId: string
+  turn: number
+  seq?: number
+  tree: string
+  createdAt: number
+  repoRoot?: string
+  rewind?: RewindState
 }
 
 // The pre-rewind working tree recorded on a turn's checkpoint.
 export interface RewindState {
-  tree: string; createdAt: number; repoRoot?: string;
+  tree: string
+  createdAt: number
+  repoRoot?: string
 }
 
 // A capture that failed, recorded so `/rewind` can say why a turn has no checkpoint.
 export interface CaptureFailure {
-  turn: number; error: string; at: number;
+  turn: number
+  error: string
+  at: number
 }
 
 export interface CaptureInput {
-  sessionId: string; turn: number; seq?: number; cwd: string; env?: NodeJS.ProcessEnv; now?: () => number;
-  signal?: AbortSignal;
+  sessionId: string
+  turn: number
+  seq?: number
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  now?: () => number
+  signal?: AbortSignal
 }
 
 export interface CheckpointResult {
-  ok: boolean; checkpoint?: TurnCheckpoint; error?: string; aborted?: boolean; skipped?: boolean;
+  ok: boolean
+  checkpoint?: TurnCheckpoint
+  error?: string
+  aborted?: boolean
+  skipped?: boolean
 }
 
 // Why a turn has no checkpoint.
@@ -98,7 +116,8 @@ export function checkpointMetaPath(sessionId: string, env: NodeJS.ProcessEnv = p
 }
 
 interface StoreMeta {
-  droppedThrough?: number; failures: CaptureFailure[];
+  droppedThrough?: number
+  failures: CaptureFailure[]
 }
 
 function parseMeta(parsed: unknown): StoreMeta {
@@ -234,10 +253,12 @@ export const GIT_ENV_PREFIXES = ['GIT_CONFIG'] as const
 
 // One git configuration entry: a key and a value, kept apart (`GIT_CONFIG_COUNT`).
 export interface GitConfigEntry {
-  key: string; value: string;
+  key: string
+  value: string
 }
 
-// Config entries every neutralised git call carries: `core.fsmonitor=false`, `diff.external=`,…
+// Config entries every neutralised git call carries: `core.fsmonitor=false`, `diff.external=`,
+// `core.pager=cat` and `core.hooksPath=/dev/null`.
 export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
   { key: 'core.fsmonitor', value: 'false' },
   { key: 'diff.external', value: '' },
@@ -246,10 +267,14 @@ export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
 ]
 
 export interface CleanGitEnvOptions {
-  env?: NodeJS.ProcessEnv; indexPath?: string; terminalPrompt?: boolean;
+  env?: NodeJS.ProcessEnv
+  indexPath?: string
+  terminalPrompt?: boolean
 }
 
-// A clean environment for a background `git` call: no inherited repository pointers, no injected config…
+// A clean environment for a background `git` call: no inherited repository pointers
+// (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, …), no injected `GIT_CONFIG*` variables,
+// replace refs and lazy fetches disabled, and a non-interactive terminal prompt.
 export function cleanGitEnv(options: CleanGitEnvOptions = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) }
   for (const key of GIT_ENV_KEYS) delete env[key]
@@ -279,21 +304,30 @@ export function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitC
 
 // Options accepted for compatibility by {@link neutralGitEnv}.
 export interface NeutralConfigOptions {
-  signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number;
+  signal?: AbortSignal
+  timeoutMs?: number
+  maxBuffer?: number
 }
 
-// The environment a neutralised git call runs with: the fixed {@link BASE_NEUTRAL_CONFIG} entries through…
+// The environment a neutralised git call runs with: the fixed {@link BASE_NEUTRAL_CONFIG}
+// entries carried through `GIT_CONFIG_COUNT`, with no subprocess needed to read git config.
 export async function neutralGitEnv(_cwd: string, env: NodeJS.ProcessEnv, _options: NeutralConfigOptions = {}): Promise<NodeJS.ProcessEnv> {
   return withNeutralConfig(env, BASE_NEUTRAL_CONFIG)
 }
 
 interface GitRunCode {
-  ok: boolean; code: number | null; stdout: string; stderr: string; overflow?: boolean; aborted?: boolean;
-  enoent?: boolean;
+  ok: boolean
+  code: number | null
+  stdout: string
+  stderr: string
+  overflow?: boolean
+  aborted?: boolean
+  enoent?: boolean
 }
 
 interface GitRunOptions {
-  maxBuffer?: number; signal?: AbortSignal;
+  maxBuffer?: number
+  signal?: AbortSignal
 }
 
 // Run `git -C <cwd> …` asynchronously with the given (already neutralised) environment.
@@ -316,11 +350,78 @@ function gitRun(args: string[], cwd: string, env: NodeJS.ProcessEnv, options: Gi
   })
 }
 
-// Blocking git call (`spawnSync`) with the neutral environment and optional stdin.
-function gitSync(args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string): GitRunCode {
+// Async git call that pipes `input` to stdin: used for index-info, check-ignore and
+// checkout-index so the TUI event loop is never blocked and `signal` can cancel the child.
+function gitWithInput(args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string, signal?: AbortSignal): Promise<GitRunCode> {
+  if (signal?.aborted === true) return Promise.resolve({ ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true })
+  const neutral = withNeutralConfig(env, BASE_NEUTRAL_CONFIG)
+  return new Promise((done) => {
+    let settled = false
+    let overflow = false
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    const finish = (value: GitRunCode): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      done(value)
+    }
+    const child = spawn('git', ['-C', cwd, ...args], { cwd, env: neutral, stdio: ['pipe', 'pipe', 'pipe'] })
+    const onAbort = (): void => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish({ ok: false, code: null, stdout: '', stderr: ABORTED_CAPTURE, aborted: true })
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish({ ok: false, code: null, stdout: Buffer.concat(stdout).toString('utf8'), stderr: 'git timed out' })
+    }, GIT_TIMEOUT_MS)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    let received = 0
+    child.stdout.on('data', (chunk: Buffer) => {
+      received += chunk.length
+      if (received > GIT_DEFAULT_MAX_BYTES) {
+        overflow = true
+        try { child.kill('SIGKILL') } catch { /* already gone */ }
+        return
+      }
+      stdout.push(chunk)
+    })
+    child.stderr.on('data', (chunk: Buffer) => { stderr.push(chunk) })
+    child.on('error', (error: Error & { code?: unknown }) => {
+      const out = Buffer.concat(stdout).toString('utf8')
+      const text = Buffer.concat(stderr).toString('utf8')
+      if (error.code === 'ENOENT') {
+        finish({ ok: false, code: null, stdout: out, stderr: text || error.message, enoent: true })
+        return
+      }
+      finish({ ok: false, code: typeof error.code === 'number' ? error.code : null, stdout: out, stderr: text || error.message })
+    })
+    child.on('close', (code) => {
+      const out = Buffer.concat(stdout).toString('utf8')
+      const text = Buffer.concat(stderr).toString('utf8')
+      if (overflow) {
+        finish({ ok: false, code: null, stdout: out, stderr: text, overflow: true })
+        return
+      }
+      if (code === 0) {
+        finish({ ok: true, code: 0, stdout: out, stderr: text })
+        return
+      }
+      finish({ ok: false, code: typeof code === 'number' ? code : null, stdout: out, stderr: text })
+    })
+    // Git may exit before consuming stdin (an error, or nothing to match): ignore the EPIPE.
+    child.stdin.on('error', () => { /* git closed stdin early */ })
+    child.stdin.end(input)
+  })
+}
+
+// Blocking git call (`spawnSync`) for the fast pin helpers, with a scrubbed environment so a
+// parent `GIT_DIR`/`GIT_WORK_TREE` can never redirect the pin ref into another repository.
+function gitSync(args: string[], cwd: string, env: NodeJS.ProcessEnv): GitRunCode {
   const result = spawnSync('git', ['-C', cwd, ...args], {
-    cwd, env: withNeutralConfig(env, BASE_NEUTRAL_CONFIG), timeout: GIT_TIMEOUT_MS,
-    maxBuffer: GIT_DEFAULT_MAX_BYTES, encoding: 'utf8', ...(input === undefined ? {} : { input }),
+    cwd, env: withNeutralConfig(cleanGitEnv({ env }), BASE_NEUTRAL_CONFIG), timeout: GIT_TIMEOUT_MS,
+    maxBuffer: GIT_DEFAULT_MAX_BYTES, encoding: 'utf8',
   })
   const stdout = String(result.stdout ?? '')
   const stderr = String(result.stderr ?? '')
@@ -380,7 +481,8 @@ export type GitRepoInspection =
 // Git's own wording when a directory really holds no work tree.
 const NOT_A_REPO_MESSAGES = [/not a git repository/i, /must be run in a work tree/i, /bare repository/i]
 
-// Classify `cwd` for a snapshot or restore: a work tree with its root, a directory that is not one (or a…
+// Classify `cwd` for a snapshot or restore: a work tree with its root, a directory that is not one
+// (or a plain `rev-parse` failure), an aborted probe, or a real git error.
 export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Promise<GitRepoInspection> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { kind: 'not-repo' }
   const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, cleanGitEnv(), signal === undefined ? {} : { signal })
@@ -404,10 +506,14 @@ export async function gitRepoRoot(cwd: string, signal?: AbortSignal): Promise<st
 export type CheckpointRepoRootReason = 'missing' | 'not-repo' | 'mismatch'
 
 export interface CheckpointRepoRootCheck {
-  ok: boolean; repoRoot?: string; reason?: CheckpointRepoRootReason; error?: string;
+  ok: boolean
+  repoRoot?: string
+  reason?: CheckpointRepoRootReason
+  error?: string
 }
 
-// Whether a checkpoint's recorded work tree is the work tree a restore would run in (worktrees share the…
+// Whether a checkpoint's recorded work tree is the work tree a restore would run in (worktrees share
+// the same commit store but have distinct roots, so the canonical root must match exactly).
 export async function verifyCheckpointRepoRoot(cwd: string, checkpointRepoRoot: string | undefined): Promise<CheckpointRepoRootCheck> {
   if (typeof checkpointRepoRoot !== 'string' || checkpointRepoRoot.length === 0) {
     return { ok: false, reason: 'missing', error: 'the checkpoint records no worktree root (older store format)' }
@@ -421,12 +527,16 @@ export async function verifyCheckpointRepoRoot(cwd: string, checkpointRepoRoot: 
 }
 
 export interface SnapshotResult {
-  ok: boolean; tree?: string; repoRoot?: string; error?: string; aborted?: boolean;
-  notGitWorkTree?: boolean;
+  ok: boolean
+  tree?: string
+  repoRoot?: string
+  error?: string
+  aborted?: boolean
+  notGitWorkTree?: boolean
 }
 
 export interface SnapshotOptions {
-  signal?: AbortSignal;
+  signal?: AbortSignal
 }
 
 function abortedSnapshot(): SnapshotResult {
@@ -438,14 +548,17 @@ function snapshotFailure(cwd: string, snapshot: SnapshotResult): string {
   return detail.endsWith('is not a git work tree') ? `${cwd} is not a git work tree: no snapshot taken` : detail
 }
 
-// Re-enter the temporary index's entries without any stat cache (`ls-files -s -z` → `update-index -z…
+// Re-enter the temporary index's entries without any stat cache (`ls-files -s -z` piped into
+// `update-index -z --index-info`), so tracked files matching `.gitignore` still reach the
+// snapshot while git has to re-hash their working-tree content.
 async function clearStatCache(root: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
   const listed = await gitChecked(['ls-files', '-s', '-z'], root, env, signal === undefined ? {} : { signal })
   if (!listed.ok || listed.stdout.length === 0) return
-  gitSync(['update-index', '-z', '--index-info'], root, env, listed.stdout)
+  await gitWithInput(['update-index', '-z', '--index-info'], root, env, listed.stdout, signal)
 }
 
-// Seed the temporary index from the repository's own index (so tracked files matching `.gitignore` still…
+// Seed the temporary index from the repository's own index (so tracked files matching `.gitignore`
+// still reach the snapshot), falling back to `read-tree HEAD` when no index exists.
 async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<void> {
   const gitPath = await gitStdout(['rev-parse', '--git-path', 'index'], root, cleanGitEnv(), signal)
   const repoIndex = gitPath === undefined ? undefined : resolve(root, gitPath.trim())
@@ -460,7 +573,8 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
   await gitChecked(['read-tree', 'HEAD'], root, env, signal === undefined ? {} : { signal })
 }
 
-// Snapshot the working tree at `cwd`: `git add -A` + `git write-tree` through a temporary index, leaving…
+// Snapshot the working tree at `cwd`: `git add -A` + `git write-tree` through a temporary index,
+// leaving the user's own `.git/index` untouched.
 export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions = {}): Promise<SnapshotResult> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
   const signal = options.signal
@@ -534,7 +648,8 @@ function parseEntries(list: readonly unknown[], sessionId: string): TurnCheckpoi
 }
 
 interface ParsedStore {
-  entries: TurnCheckpoint[]; unsupportedVersion?: number;
+  entries: TurnCheckpoint[]
+  unsupportedVersion?: number
 }
 
 // Parse a store file: the versioned envelope (v2) or a legacy bare array.
@@ -550,7 +665,9 @@ function parseStore(parsed: unknown, sessionId: string): ParsedStore | undefined
 }
 
 interface StoreContents {
-  entries: TurnCheckpoint[]; corrupt: boolean; unsupportedVersion?: number;
+  entries: TurnCheckpoint[]
+  corrupt: boolean
+  unsupportedVersion?: number
 }
 
 // Read a session's store, saying whether the file was there and unreadable.
@@ -591,7 +708,8 @@ export function latestStoredCheckpoint(checkpoints: readonly TurnCheckpoint[]): 
 }
 
 export interface SaveResult {
-  ok: boolean; error?: string;
+  ok: boolean
+  error?: string
 }
 
 // The first free `<store>.bak[.n]` name to move an unreadable store to.
@@ -612,7 +730,8 @@ function preserveCorruptStore(file: string): void {
 
 let storeTempSeq = 0
 
-// Write `text` to `target` atomically: a private `0600` temp file in the same directory, then a rename…
+// Write `text` to `target` atomically: a private `0600` temp file in the same directory, then a
+// rename over the target so a reader never sees a half-written store.
 function writeAtomic(target: string, text: string): void {
   storeTempSeq += 1
   const temp = `${target}.tmp-${process.pid}-${storeTempSeq}`
@@ -649,7 +768,8 @@ function applyCap(sorted: readonly TurnCheckpoint[]): { kept: TurnCheckpoint[]; 
   return { kept: sorted.slice(cut), ...(highest > 0 ? { droppedThrough: highest } : {}) }
 }
 
-// The private ref namespace whose refs keep stored checkpoint trees reachable: a tree id nothing points at…
+// The private ref namespace whose refs keep stored checkpoint trees reachable: a tree id nothing
+// points at can be pruned by `git gc`, so every stored tree is pinned under this namespace.
 export const CHECKPOINT_PIN_REF_NAMESPACE = 'refs/dsh-tui/checkpoints'
 
 function checkpointTurnPinKey(turn: number): string {
@@ -669,7 +789,9 @@ export function checkpointPinRef(sessionId: string, key: string): string {
 
 // The tree-availability answer for one checkpoint tree.
 export interface CheckpointTreeAvailability {
-  ok: boolean; available: boolean; error?: string;
+  ok: boolean
+  available: boolean
+  error?: string
 }
 
 // Point a pin ref at `tree` so `git gc` cannot prune it.
@@ -745,7 +867,8 @@ function unpinEntryTrees(sessionId: string, entries: readonly TurnCheckpoint[], 
   }
 }
 
-// Add a checkpoint to its session's store: a second checkpoint for the same turn replaces its tree and…
+// Add a checkpoint to its session's store: a second checkpoint for the same turn replaces its tree
+// and keeps a prior seq/repoRoot/rewind when the new record omits them.
 export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
     const file = checkpointsPath(checkpoint.sessionId, env)
@@ -785,7 +908,8 @@ export async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJ
   return saveCheckpoint(checkpoint, env)
 }
 
-// Record the working tree a `/rewind` left behind on the checkpoint for `turn` (its `rewind` field), or…
+// Record the working tree a `/rewind` left behind on the checkpoint for `turn` (its `rewind` field),
+// creating the checkpoint entry when the turn has none yet.
 export function saveRewindState(sessionId: string, turn: number, tree: string, env: NodeJS.ProcessEnv = process.env, now: () => number = Date.now, repoRoot?: string): SaveResult {
   try {
     if (!isTreeId(tree) || !Number.isSafeInteger(turn) || turn < 1) return { ok: false, error: 'a rewind state needs a turn and a tree id' }
@@ -820,7 +944,8 @@ export function saveRewindState(sessionId: string, turn: number, tree: string, e
   }
 }
 
-// Take back the undo state {@link saveRewindState} recorded on `turn`'s checkpoint (a refused `/rewind 0`…
+// Take back the undo state {@link saveRewindState} recorded on `turn`'s checkpoint (a refused
+// `/rewind 0` that never touched the working tree), dropping the entry when it existed only for it.
 export function clearRewindState(sessionId: string, turn: number, env: NodeJS.ProcessEnv = process.env): SaveResult {
   try {
     if (!Number.isSafeInteger(turn) || turn < 1) return { ok: false, error: 'a rewind state needs a turn' }
@@ -933,18 +1058,11 @@ export type TreePathsResult =
   | { ok: true; paths: string[] }
   | { ok: false; error: string }
 
-// The paths a git tree holds (`git ls-tree -r -z --full-tree --name-only`).
+// The file paths a git tree holds (gitlinks excluded), sharing one listing with
+// {@link gitTreeEntriesResult}.
 export async function gitTreePathsResult(cwd: string, tree: string, options: GitRunOptions = {}): Promise<TreePathsResult> {
-  if (typeof cwd !== 'string' || cwd.length === 0) return { ok: false, error: 'cwd must not be empty' }
-  if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
-  const root = (await gitRepoRoot(cwd)) ?? cwd
-  const maxBytes = options.maxBuffer ?? GIT_LISTING_MAX_BYTES
-  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--name-only', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
-  if (result.ok) return { ok: true, paths: result.stdout.split('\0').filter(entry => entry.length > 0) }
-  if (result.overflow === true) {
-    return { ok: false, error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call` }
-  }
-  return { ok: false, error: gitStepError(`git ls-tree could not list tree ${tree}`, result) }
+  const entries = await gitTreeEntriesResult(cwd, tree, options)
+  return entries.ok ? { ok: true, paths: entries.paths } : entries
 }
 
 // The paths a git tree holds, or `undefined` when it could not be listed.
@@ -954,7 +1072,7 @@ export async function gitTreePaths(cwd: string, tree: string, options: GitRunOpt
 }
 
 export type TreeEntriesResult =
-  | { ok: true; paths: string[]; gitlinks: Set<string>; modes: Map<string, string> }
+  | { ok: true; paths: string[]; gitlinks: Set<string> }
   | { ok: false; error: string }
 
 // What a git tree holds, keeping submodule gitlinks (`160000`) apart from its files.
@@ -963,41 +1081,39 @@ export async function gitTreeEntriesResult(cwd: string, tree: string, options: G
   if (!isTreeId(tree)) return { ok: false, error: `not a git tree id: ${String(tree)}` }
   const root = (await gitRepoRoot(cwd)) ?? cwd
   const maxBytes = options.maxBuffer ?? GIT_LISTING_MAX_BYTES
-  const overflow = (): TreeEntriesResult => ({ ok: false, error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call` })
+  const result = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
+  if (!result.ok) {
+    if (result.overflow === true) {
+      return { ok: false, error: `listing the paths of tree ${tree} exceeded ${maxBytes} bytes — the repository is too large to list in one call` }
+    }
+    return { ok: false, error: gitStepError(`git ls-tree could not list tree ${tree}`, result) }
+  }
   const paths: string[] = []
   const gitlinks = new Set<string>()
-  const modes = new Map<string, string>()
-  const collect = (mode: string, rel: string, commit: boolean): void => {
-    if (rel.length === 0) return
-    if (commit || mode === '160000') gitlinks.add(rel)
-    else { paths.push(rel); modes.set(rel, mode) }
-  }
-  const formatted = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', '--format=%(objectmode)%x09%(path)', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
-  if (formatted.ok) {
-    for (const entry of formatted.stdout.split('\0')) {
-      const tab = entry.indexOf('\t')
-      if (tab >= 0) collect(entry.slice(0, tab), entry.slice(tab + 1), false)
-    }
-    return { ok: true, paths, gitlinks, modes }
-  }
-  if (formatted.overflow === true) return overflow()
-  const plain = await gitChecked(['ls-tree', '-r', '-z', '--full-tree', tree], root, cleanGitEnv(), { maxBuffer: maxBytes })
-  if (!plain.ok) return plain.overflow === true ? overflow() : { ok: false, error: gitStepError(`git ls-tree could not list tree ${tree}`, plain) }
-  for (const entry of plain.stdout.split('\0')) {
+  for (const entry of result.stdout.split('\0')) {
     const tab = entry.indexOf('\t')
     if (tab < 0) continue
     const meta = entry.slice(0, tab).split(' ')
-    collect(meta[0] ?? '', entry.slice(tab + 1), meta[1] === 'commit')
+    const rel = entry.slice(tab + 1)
+    if (rel.length === 0) continue
+    if (meta[0] === '160000' || meta[1] === 'commit') gitlinks.add(rel)
+    else paths.push(rel)
   }
-  return { ok: true, paths, gitlinks, modes }
+  return { ok: true, paths, gitlinks }
 }
 
 export interface RestoreOptions {
-  currentTree?: string; listingMaxBytes?: number; expectedRepoRoot?: string;
+  currentTree?: string
+  listingMaxBytes?: number
+  expectedRepoRoot?: string
 }
 
 export interface RestoreResult {
-  ok: boolean; restored: number; removed: number; error?: string; wroteFiles?: boolean;
+  ok: boolean
+  restored: number
+  removed: number
+  error?: string
+  wroteFiles?: boolean
 }
 
 // Whether some strict ancestor of `rel` is a leaf of the target tree.
@@ -1043,8 +1159,8 @@ function listFilesUnder(dir: string, relDir: string, out: string[]): void {
 }
 
 // Paths of `tree` whose working-tree entry differs from it (against the temporary index).
-function changedFromTree(root: string, tree: string, env: NodeJS.ProcessEnv): { ok: true; paths: Set<string> } | { ok: false; error: string } {
-  const result = gitSync(['--literal-pathspecs', 'diff', '--name-only', '-z', tree], root, env)
+async function changedFromTree(root: string, tree: string, env: NodeJS.ProcessEnv): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
+  const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree], root, env)
   if (!result.ok) {
     return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, result, 'git diff failed') }
   }
@@ -1052,15 +1168,17 @@ function changedFromTree(root: string, tree: string, env: NodeJS.ProcessEnv): { 
 }
 
 interface CheckIgnoredResult {
-  ok: boolean; ignored: Set<string>; error?: string;
+  ok: boolean
+  ignored: Set<string>
+  error?: string
 }
 
 // Which of `relPaths` the ignore rules on disk ignore (`git check-ignore --no-index -z --stdin`).
-function checkIgnored(root: string, relPaths: readonly string[]): CheckIgnoredResult {
+async function checkIgnored(root: string, relPaths: readonly string[]): Promise<CheckIgnoredResult> {
   if (relPaths.length === 0) return { ok: true, ignored: new Set<string>() }
   const requested = relPaths.map(rel => ({ sent: `./${rel}`, rel }))
   const bySpec = new Map(requested.map(entry => [entry.sent, entry.rel]))
-  const run = gitSync(
+  const run = await gitWithInput(
     ['check-ignore', '--no-index', '-z', '--stdin'],
     root, cleanGitEnv(),
     `${requested.map(entry => entry.sent).join('\0')}\0`,
@@ -1081,8 +1199,9 @@ function checkIgnored(root: string, relPaths: readonly string[]): CheckIgnoredRe
   return { ok: true, ignored }
 }
 
-// Ignored files the checkout would overwrite or delete that no checkpoint holds: a target path ignored…
-function restoreHazards(root: string, tree: string, target: readonly string[], current: readonly string[] | undefined, env: NodeJS.ProcessEnv): { ok: true } | { ok: false; error: string } {
+// Ignored files the checkout would overwrite or delete that no checkpoint holds: a target path
+// that is ignored on disk and absent from `current` would be clobbered by a forced checkout.
+async function restoreHazards(root: string, tree: string, target: readonly string[], current: readonly string[] | undefined, env: NodeJS.ProcessEnv): Promise<{ ok: true } | { ok: false; error: string }> {
   const targetSet = new Set(target)
   const recovery = new Set(current ?? [])
   const candidates = new Set<string>()
@@ -1095,7 +1214,7 @@ function restoreHazards(root: string, tree: string, target: readonly string[], c
     for (const inner of under) candidates.add(inner)
   }
   if (candidates.size === 0) return { ok: true }
-  const ignored = checkIgnored(root, [...candidates])
+  const ignored = await checkIgnored(root, [...candidates])
   if (!ignored.ok) return { ok: false, error: `could not ask git which files the restore would overwrite: ${ignored.error ?? 'git check-ignore failed'}` }
   const atRisk = [...ignored.ignored].filter(rel => !recovery.has(rel)).sort()
   if (atRisk.length === 0) return { ok: true }
@@ -1103,7 +1222,7 @@ function restoreHazards(root: string, tree: string, target: readonly string[], c
   const overwritten = atRisk.filter(rel => targetSet.has(rel))
   let differing: string[] = []
   if (overwritten.length > 0) {
-    const compared = gitSync(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...overwritten], root, env)
+    const compared = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...overwritten], root, env)
     if (!compared.ok) return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, compared, 'git diff failed') }
     differing = compared.stdout.split('\0').filter(entry => entry.length > 0)
   }
@@ -1113,24 +1232,13 @@ function restoreHazards(root: string, tree: string, target: readonly string[], c
   return { ok: false, error: `refusing to restore: the target tree would overwrite or delete ${count} ignored file${count === 1 ? '' : 's'} whose current content is in no checkpoint (${lost.join(', ')}) — move them aside or stop ignoring them, then rewind again` }
 }
 
-// Type conflicts a forced checkout would resolve destructively: a non-directory standing where a target…
-function restoreObstructions(root: string, target: readonly string[], recovery: readonly string[] | undefined, currentGitlinks: ReadonlySet<string>): { ok: true } | { ok: false; error: string } {
-  const recoverySet = new Set(recovery ?? [])
+// Type conflicts a forced checkout would resolve destructively: an embedded git repository
+// whose `.git` database no checkpoint can recreate, or a gitlink the target tree would replace.
+function restoreObstructions(root: string, target: readonly string[], currentGitlinks: ReadonlySet<string>): { ok: true } | { ok: false; error: string } {
   for (const link of [...currentGitlinks].sort()) {
     const clash = target.find(rel => rel === link || rel.startsWith(`${link}/`) || link.startsWith(`${rel}/`))
     if (clash === undefined) continue
     return { ok: false, error: `refusing to restore: ${link} is an embedded git repository in the pre-rewind tree (a gitlink cannot recreate its .git database) and the target tree's ${clash} would replace it — move it aside or commit its work, then rewind again` }
-  }
-  const ancestors = new Set<string>()
-  for (const rel of target) {
-    const segments = rel.split('/')
-    for (let index = 1; index < segments.length; index += 1) ancestors.add(segments.slice(0, index).join('/'))
-  }
-  for (const prefix of [...ancestors].sort()) {
-    const stat = lstatOrUndefined(resolve(root, prefix))
-    if (stat === undefined || stat.isDirectory() || recoverySet.has(prefix)) continue
-    const kind = stat.isSymbolicLink() ? 'symlink' : stat.isFile() ? 'file' : 'special file'
-    return { ok: false, error: `refusing to restore: the target tree needs ${prefix} to be a directory, and the ${kind} on disk would be destroyed to make it (its current content is in no checkpoint) — move ${prefix} aside, then rewind again` }
   }
   for (const rel of target) {
     const absolute = resolve(root, rel)
@@ -1139,12 +1247,6 @@ function restoreObstructions(root: string, target: readonly string[], recovery: 
     if (lstatOrUndefined(join(absolute, '.git')) !== undefined) {
       return { ok: false, error: `refusing to restore: ${rel} is an embedded git repository (its .git database is in no checkpoint) and the target tree replaces it with a file — move ${rel} aside or commit its work, then rewind again` }
     }
-    const under: string[] = []
-    listFilesUnder(absolute, rel, under)
-    const lost = under.filter(inner => !recoverySet.has(inner)).sort()
-    if (lost.length === 0) continue
-    const shown = lost.length > 8 ? `${lost.slice(0, 8).join(', ')}, …` : lost.join(', ')
-    return { ok: false, error: `refusing to restore: the target tree would replace ${rel} (a directory) with a file, destroying ${lost.length} file${lost.length === 1 ? '' : 's'} whose current content is in no checkpoint (${shown}) — move them aside, then rewind again` }
   }
   return { ok: true }
 }
@@ -1191,23 +1293,23 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
   }
   try {
     const env = cleanGitEnv({ indexPath: join(dir, 'index') })
-    const read = gitSync(['read-tree', tree], root, env)
+    const read = await gitChecked(['read-tree', tree], root, env)
     if (!read.ok) return fail(gitStepError(`git read-tree ${tree}`, read))
     // A submodule is a gitlink, not a file: drop it from the temporary index so
     // `checkout-index` neither writes a file over the submodule nor empties its directory.
     if (targetGitlinks.size > 0) {
-      const dropped = gitSync(['update-index', '--force-remove', '-z', '--stdin'], root, env, `${[...targetGitlinks].join('\0')}\0`)
+      const dropped = await gitWithInput(['update-index', '--force-remove', '-z', '--stdin'], root, env, `${[...targetGitlinks].join('\0')}\0`)
       if (!dropped.ok) return fail(gitStepError('git update-index', dropped))
     }
-    const hazard = restoreHazards(root, tree, target, current, env)
+    const hazard = await restoreHazards(root, tree, target, current, env)
     if (!hazard.ok) return fail(hazard.error)
-    const obstruction = restoreObstructions(root, target, current, currentGitlinks)
+    const obstruction = restoreObstructions(root, target, currentGitlinks)
     if (!obstruction.ok) return fail(obstruction.error)
-    const changed = changedFromTree(root, tree, env)
+    const changed = await changedFromTree(root, tree, env)
     if (!changed.ok) return fail(changed.error)
     const toCheckout = target.filter(rel => changed.paths.has(rel))
     if (toCheckout.length > 0) {
-      const checkout = gitSync(['checkout-index', '-f', '-z', '--stdin'], root, env, `${toCheckout.join('\0')}\0`)
+      const checkout = await gitWithInput(['checkout-index', '-f', '-z', '--stdin'], root, env, `${toCheckout.join('\0')}\0`)
       if (!checkout.ok) return fail(gitStepError('git checkout-index', checkout), { wroteFiles: true })
       restoredCount = toCheckout.length
     }
@@ -1219,7 +1321,7 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     const keep = new Set([...target, ...targetGitlinks, ...currentGitlinks])
     const candidates = current.filter(rel => !keep.has(rel) && !hasTargetLeafAncestor(rel, targetSet) && removalPathIsPlain(root, rel))
     // The target's ignore rules are on disk now, so a file the target itself ignores survives.
-    const checked = checkIgnored(root, candidates)
+    const checked = await checkIgnored(root, candidates)
     if (!checked.ok) {
       return fail(`could not ask git which paths the target tree ignores, so the files a later turn created were left in place: ${checked.error ?? 'git check-ignore failed'}`, restoredCount > 0 ? { restored: restoredCount, wroteFiles: true } : {})
     }
