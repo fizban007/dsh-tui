@@ -14,6 +14,9 @@
  * transcript), relaying its tool calls on `dsh-tui/subagent-progress` and returning the
  * assistant's final answer. `dst/skills` and `dst/mcp` expose bounded read-only views of
  * the mounted DSH skill registry and MCP server manager (no file reads, no config secrets).
+ * `dst/subagent-cancel` interrupts one live child through `ctx.subagents.interrupt`,
+ * while `dst/jobs` and `dst/job-kill` expose bounded, redacted views of `ctx.jobs` and
+ * request cancellation of one owned job.
  *
  * Kept apart from `./plugin.ts` (and free of any dsh import) so it can be tested
  * against a fake Cordis context: the plugin hands in its own `ctx` and only wires the
@@ -22,8 +25,11 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { ContextMcpServer, ContextSkill } from '../core/context.js'
+import { BRIDGE_METHODS } from '../core/bridge-contract.js'
+import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import {
-  hasFunction, MAX_SKILLS, normalizeSkillSummary, readMcpFallbackServers, readMcpServers, serviceOf, skillLookupFor,
+  boundText, hasFunction, MAX_SKILLS, normalizeSkillSummary, readMcpFallbackServers, readMcpServers, serviceOf,
+  skillLookupFor,
 } from './context.js'
 
 /** One normalized subagent-progress event, as the TUI's DST profile consumes it. */
@@ -32,6 +38,8 @@ export interface SubagentProgressEvent {
   sessionId: string
   /** The child session's id (`SubagentRunInfo.id`). */
   childId: string
+  /** Durable child session id accepted by `dst/subagent-cancel` (equal to `childId`). */
+  targetSessionId: string
   /** The runner's run id (`SubagentRunInfo.runId`). */
   runId: string
   /** The subagent provider/agent name, when the runner reported one. */
@@ -160,6 +168,7 @@ export function subscribeSubagentProgress(
     emit({
       sessionId: started.parentSessionId,
       childId: started.childId,
+      targetSessionId: started.childId,
       runId,
       ...(started.provider === undefined ? {} : { provider: started.provider }),
       phase: 'start',
@@ -183,6 +192,7 @@ export function subscribeSubagentProgress(
     emit({
       sessionId: parentSessionId,
       childId,
+      targetSessionId: childId,
       runId,
       ...(provider === undefined ? {} : { provider }),
       phase: 'end',
@@ -202,6 +212,7 @@ export function subscribeSubagentProgress(
       emit({
         sessionId: run.parentSessionId,
         childId,
+        targetSessionId: childId,
         runId: run.runId,
         ...(run.provider === undefined ? {} : { provider: run.provider }),
         phase: 'tool',
@@ -218,6 +229,7 @@ export function subscribeSubagentProgress(
         emit({
           sessionId: run.parentSessionId,
           childId,
+          targetSessionId: childId,
           runId: run.runId,
           ...(run.provider === undefined ? {} : { provider: run.provider }),
           phase: 'tool-end',
@@ -229,6 +241,7 @@ export function subscribeSubagentProgress(
       emit({
         sessionId: run.parentSessionId,
         childId,
+        targetSessionId: childId,
         runId: run.runId,
         ...(run.provider === undefined ? {} : { provider: run.provider }),
         phase: 'step',
@@ -251,6 +264,9 @@ export const DST_METHODS = [
   'dst/btw-cancel',
   'dst/skills',
   'dst/mcp',
+  BRIDGE_METHODS.dstSubagentCancel,
+  BRIDGE_METHODS.dstJobs,
+  BRIDGE_METHODS.dstJobKill,
 ] as const
 
 /** Whether a method name belongs to the DST bridge surface. */
@@ -332,6 +348,209 @@ export async function listDstMcp(host: DstEcosystemHost, params: any): Promise<{
     }
   }
   return { servers: hasManager ? await readMcpServers(host.ctx, agent) : await readMcpFallbackServers(host.ctx, agent) }
+}
+
+/** Maximum background-job rows one `dst/jobs` reply carries. */
+export const MAX_DST_JOBS = 50
+
+const MAX_JOB_ID = 120
+const MAX_JOB_DESCRIPTION = 160
+const MAX_JOB_COMMAND = 240
+
+/** Terminal escape sequences and control/bidi bytes stripped from job display text. */
+const JOB_OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
+const JOB_CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
+const JOB_ESC_SEQUENCE = /\u001B[@-_]/gu
+const JOB_UNSAFE_DISPLAY = /[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+
+/** Background-job lifecycle values DSH exposes (`@deepseek-ai/dsh-jobs` `JobStatus`). */
+export type DstJobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
+
+/** One bounded, credential-free background job row, as the DST `/jobs` card consumes it. */
+export interface DstJobSummary {
+  id: string
+  status: DstJobStatus
+  description?: string
+  command?: string
+  attached?: true
+  startedAt?: number
+  exitCode?: number
+}
+
+const DST_JOB_STATUSES: ReadonlySet<string> = new Set<DstJobStatus>([
+  'running', 'stopping', 'completed', 'killed', 'failed',
+])
+
+function sanitizeJobText(value: unknown, max: number): string {
+  if (typeof value !== 'string' || value.length === 0) return ''
+  const stripped = value
+    .replace(JOB_OSC_SEQUENCE, ' ')
+    .replace(JOB_CSI_SEQUENCE, ' ')
+    .replace(JOB_ESC_SEQUENCE, ' ')
+    .replace(JOB_UNSAFE_DISPLAY, ' ')
+  if (stripped.trim().length === 0) return ''
+  return boundText(redactSecrets(stripped, environmentSecretValues(process.env)), max)
+}
+
+function jobIsActive(status: DstJobStatus): boolean {
+  return status === 'running' || status === 'stopping'
+}
+
+function normalizeDstJob(raw: any): DstJobSummary | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const id = sanitizeJobText(raw.id, MAX_JOB_ID)
+  if (id.length === 0) return undefined
+  const rawStatus = typeof raw.status === 'string' ? raw.status : ''
+  const status: DstJobStatus = DST_JOB_STATUSES.has(rawStatus) ? rawStatus as DstJobStatus : 'failed'
+  const description = sanitizeJobText(raw.description, MAX_JOB_DESCRIPTION)
+  // The real DSH bash producer sets `label` to the command; accept an explicit `command`
+  // or a bare `label` so both projections map to one `command` field.
+  const commandSource = typeof raw.command === 'string'
+    ? raw.command
+    : typeof raw.label === 'string' ? raw.label : undefined
+  const command = sanitizeJobText(commandSource, MAX_JOB_COMMAND)
+  const startedAt = typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) && raw.startedAt >= 0
+    ? Math.trunc(raw.startedAt)
+    : undefined
+  const exitCode = typeof raw.exitCode === 'number' && Number.isFinite(raw.exitCode)
+    ? Math.trunc(raw.exitCode)
+    : undefined
+  return {
+    id,
+    status,
+    ...(description.length === 0 ? {} : { description }),
+    ...(command.length === 0 ? {} : { command }),
+    ...(raw.attached === true ? { attached: true as const } : {}),
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(exitCode === undefined ? {} : { exitCode }),
+  }
+}
+
+function compareDstJobs(left: DstJobSummary, right: DstJobSummary): number {
+  const leftActive = jobIsActive(left.status)
+  const rightActive = jobIsActive(right.status)
+  if (leftActive !== rightActive) return leftActive ? -1 : 1
+  const leftStarted = left.startedAt ?? 0
+  const rightStarted = right.startedAt ?? 0
+  if (leftStarted !== rightStarted) return leftActive ? leftStarted - rightStarted : rightStarted - leftStarted
+  return left.id.localeCompare(right.id)
+}
+
+/**
+ * `dst/jobs`: bounded, read-only background-job rows from the mounted job registry
+ * (`ctx.jobs.list(caller?)` in 0.3.x and 0.4.0-rc.1). A caller session scopes the
+ * registry to its owned jobs plus unowned ones; the reply carries only sanitized
+ * metadata (never output rings, spill paths, owners, or environment secrets).
+ */
+export async function listDstJobs(host: DstEcosystemHost, params: any): Promise<{ jobs: DstJobSummary[] }> {
+  const jobs = serviceOf(host.ctx, 'jobs')
+  if (!hasFunction(jobs, 'list')) throw new Error('dst/jobs needs the jobs service in this profile')
+  const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : ''
+  const listed = await Promise.resolve(sessionId.length > 0 ? jobs.list(sessionId) : jobs.list())
+  const rawRows = Array.isArray(listed) ? listed : []
+  const summaries: DstJobSummary[] = []
+  for (const raw of rawRows) {
+    const summary = normalizeDstJob(raw)
+    if (summary !== undefined) summaries.push(summary)
+  }
+  summaries.sort(compareDstJobs)
+  return { jobs: summaries.slice(0, MAX_DST_JOBS) }
+}
+
+/** `dst/job-kill`: request cancellation of one job through `ctx.jobs.kill`. */
+export async function killDstJob(
+  host: DstEcosystemHost,
+  params: any,
+): Promise<{ killed: boolean; jobId: string }> {
+  const jobs = serviceOf(host.ctx, 'jobs')
+  if (!hasFunction(jobs, 'kill')) throw new Error('dst/job-kill needs the jobs service with kill in this profile')
+  const rawJobId = params?.jobId
+  const jobId = typeof rawJobId === 'string' ? rawJobId.trim() : ''
+  if (jobId.length === 0) throw new TypeError('dst/job-kill requires a non-empty jobId')
+  const sessionId = typeof params?.sessionId === 'string' && params.sessionId.trim().length > 0
+    ? params.sessionId.trim()
+    : undefined
+  const outcome: unknown = await Promise.resolve(
+    sessionId === undefined ? jobs.kill(jobId) : jobs.kill(jobId, sessionId),
+  )
+  return { killed: outcome === 'requested', jobId }
+}
+
+function liveAncestorMatches(ctx: any, parentSessionId: string, targetSessionId: string): boolean {
+  const agents = serviceOf(ctx, 'agents')
+  if (!hasFunction(agents, 'get')) return false
+  const seen = new Set<string>()
+  let current = targetSessionId
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (seen.has(current)) return false
+    seen.add(current)
+    let agent: any
+    try {
+      agent = agents.get(current)
+    } catch {
+      return false
+    }
+    if (agent === undefined || agent === null) return false
+    const parent = agent?.session?.header?.parentSession ?? agent?.header?.parentSession
+    if (typeof parent !== 'string' || parent.length === 0) return false
+    if (parent === parentSessionId) return true
+    current = parent
+  }
+  return false
+}
+
+/**
+ * Whether a child target belongs to the optional parent session. The mounted subagent
+ * runner's durable catalogs are authoritative (`ctx.subagents.listDescendants`), with a
+ * live-agent header parent-chain fallback when catalogs cannot be read. Both checks are
+ * positive proofs; a target that cannot be tied back to the parent fails closed.
+ */
+async function targetBelongsToSession(
+  ctx: any,
+  subagents: any,
+  parentSessionId: string,
+  targetSessionId: string,
+): Promise<boolean> {
+  if (hasFunction(subagents, 'listDescendants')) {
+    try {
+      const entries: unknown = await Promise.resolve(subagents.listDescendants(parentSessionId))
+      if (Array.isArray(entries)
+        && entries.some(entry => entry !== null && typeof entry === 'object'
+          && (entry as { id?: unknown }).id === targetSessionId)) return true
+    } catch { /* fall back to the live-agent ancestry check below */ }
+  }
+  return liveAncestorMatches(ctx, parentSessionId, targetSessionId)
+}
+
+/**
+ * `dst/subagent-cancel`: interrupt one live subagent child through the mounted subagent
+ * runner's `interrupt(targetSessionId, { kind: 'user' })`. DSH's `kind: 'user'`
+ * authority is fire-and-return and accepts an absent/idle target as a no-op; when the
+ * caller passes its parent `sessionId`, this bridge first proves the target is a
+ * descendant of that session so a session cannot interrupt an unrelated session's child.
+ */
+export async function cancelDstSubagent(
+  host: DstEcosystemHost,
+  params: any,
+): Promise<{ cancelled: boolean; targetSessionId: string }> {
+  const subagents = serviceOf(host.ctx, 'subagents')
+  if (!hasFunction(subagents, 'interrupt')) {
+    throw new Error('dst/subagent-cancel needs the subagents service with interrupt in this profile')
+  }
+  const rawTarget = params?.targetSessionId
+  const targetSessionId = typeof rawTarget === 'string' ? rawTarget.trim() : ''
+  if (targetSessionId.length === 0) throw new TypeError('targetSessionId must be a non-empty string')
+  let parentSessionId: string | undefined
+  if (params?.sessionId !== undefined) {
+    const rawParent = params.sessionId
+    parentSessionId = typeof rawParent === 'string' ? rawParent.trim() : ''
+    if (parentSessionId.length === 0) throw new TypeError('sessionId must be a non-empty string when provided')
+    if (!await targetBelongsToSession(host.ctx, subagents, parentSessionId, targetSessionId)) {
+      throw new Error(`subagent ${targetSessionId} does not belong to session ${parentSessionId}`)
+    }
+  }
+  await Promise.resolve(subagents.interrupt(targetSessionId, { kind: 'user' }))
+  return { cancelled: true, targetSessionId }
 }
 
 /**
@@ -827,6 +1046,9 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
         case 'dst/btw-cancel': return cancelBtw(params)
         case 'dst/skills': return await listDstSkills(host, params)
         case 'dst/mcp': return await listDstMcp(host, params)
+        case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)
+        case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)
+        case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)
         default: throw new Error(`unhandled dst method ${method}`)
       }
     },

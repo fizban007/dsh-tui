@@ -18,7 +18,10 @@ import {
 import { railOf, type TurnRail } from '../../ui/theme.js'
 import type { SessionState } from '../../core/session.js'
 import type { ActivityStatus, LogContext, ToolCallItem, ToolEntry } from '../types.js'
-import { dstState, goalIsFinished, normalizeTodos, type DstGoal, type DstState, type DstSubagentProgress, type DstSubagentStep, type DstTodo } from './state.js'
+import {
+  dstState, goalIsFinished, normalizeTodos, orderDstSubagents, type DstGoal, type DstState,
+  type DstSubagentProgress, type DstSubagentStep, type DstTodo,
+} from './state.js'
 
 /**
  * Every row of a subagent lane takes its gutter from the active turn rail (`railOf(ctx)`):
@@ -496,7 +499,14 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
   const railWidth = rail.subrowWidth
   const branchWidth = rail.branchWidth
   const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
-  const active = running ? liveChildFor(call, dstState({ profileState: ctx.profileState })) : undefined
+  const dst = dstState({ profileState: ctx.profileState })
+  const active = running ? liveChildFor(call, dst) : undefined
+  const activeIndex = active === undefined
+    ? undefined
+    : orderDstSubagents(dst.subagents).find(row => (
+      row.entry === active
+      || (row.childId === active.childId && row.entry.runId === active.runId)
+    ))?.index
   const newest = active?.steps[active.steps.length - 1]
   const { agent, mission } = subagentArgs(call)
   const role = dstRoleTitle(agent)
@@ -509,6 +519,10 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
       text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
       color: 'accent',
     }]
+    // A subtle stable identifier tying a running lane to its `/subagents` row (the same
+    // `#n` shown by `/subagents` and accepted by `/subagents cancel #n`). Only present
+    // once a live child is matched, so a lane waiting for progress stays uncluttered.
+    if (activeIndex !== undefined) meta.push({ text: ` · #${activeIndex}`, dim: true })
     // Live elapsed time since the child started (its own `startedAt`, falling back to when
     // the lane was dispatched), counting up on every tick while the call is in flight.
     const runStart = active?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)

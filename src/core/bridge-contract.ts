@@ -8,9 +8,11 @@
  * and the TUI client (`src/ui/controller.ts`) — read one definition instead of each
  * carrying its own copy of the version number and the verb names.
  *
- * Profile-owned verbs (a provider's own methods and progress streams) are deliberately
- * absent: they live with their profile (`src/bridge/flare.ts`, `src/bridge/dst.ts`) and
- * are advertised only when that profile's service is mounted.
+ * Most profile-owned verbs (a provider's own methods and progress streams) live with
+ * their profile (`src/bridge/flare.ts`, `src/bridge/dst.ts`) and are advertised only
+ * when that profile's service is mounted. The DST jobs and subagent-control verbs are
+ * named here too because the DST profile's command gate (`requires`) and the bridge's
+ * capability table must spell them the same way.
  */
 
 /** Protocol version advertised under `capabilities.dshTui.version`. */
@@ -63,6 +65,12 @@ export const BRIDGE_METHODS = {
   presetList: 'preset/list',
   /** Select an agent preset for a session. */
   presetSelect: 'preset/select',
+  /** Cancel one live subagent child session through the host's subagent runner. */
+  dstSubagentCancel: 'dst/subagent-cancel',
+  /** List bounded background jobs owned by a session through the host's job registry. */
+  dstJobs: 'dst/jobs',
+  /** Request cancellation of one background job through the host's job registry. */
+  dstJobKill: 'dst/job-kill',
 } as const
 
 /** One core bridge verb name. */

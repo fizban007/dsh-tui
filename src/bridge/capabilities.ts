@@ -33,7 +33,10 @@
  * provider service (`flare.runBtw` / `flare.cancelBtw`), so a provider-only profile
  * (`llm-flare` without `flare-agent`) advertises `flare/allow-session`,
  * `flare/discover-servers` and `flare/set-endpoint` but neither `flare/btw` nor
- * `flare/btw-cancel` nor `flare/interrupt-tool`.
+ * `flare/btw-cancel` nor `flare/interrupt-tool`. The DST subagent-control and background
+ * job verbs probe the real service functions (`subagents.interrupt`, `jobs.list`,
+ * `jobs.kill`) so an older or bare profile never advertises a verb it would only fail;
+ * the Flare template disables both services so those DST-only verbs stay off its surface.
  */
 
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
@@ -65,6 +68,9 @@ export type BridgeServiceName =
   | 'flareInterruptTool'
   | 'flareAnswerFormat'
   | 'subagents'
+  | 'subagentCancel'
+  | 'jobs'
+  | 'jobKill'
   | 'agents'
   | 'skills'
   | 'mcpManager'
@@ -105,6 +111,15 @@ export interface BridgeServiceAvailability {
   flareAnswerFormat?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
+  /**
+   * The mounted subagent runner exposes `interrupt(targetSessionId, authority)`
+   * (both 0.3.x and 0.4.x `ctx.subagents`): the DST `/subagents cancel` command's verb.
+   */
+  subagentCancel?: boolean
+  /** The profile mounts the background job registry with `list` (`@deepseek-ai/dsh-jobs-local`). */
+  jobs?: boolean
+  /** The mounted background job registry exposes `kill(id, caller?, reason?)`. */
+  jobKill?: boolean
   /**
    * The profile provides the `agents` service with `createFromData` (`@deepseek-ai/dsh-agent-loop`):
    * the one probe that says an ephemeral child agent can be spun up at all.
@@ -212,6 +227,12 @@ const METHODS: readonly MethodEntry[] = [
   // both advertises neither.
   { method: 'dst/skills', needs: 'skills' },
   { method: 'dst/mcp', anyOf: ['mcpManager', 'mcpResources'] },
+  // DST subagent control and background-job views: each verb is gated on the exact
+  // callable it uses, so a bare profile or an older service advertises only what it can
+  // serve. The Flare template disables `subagent` and `jobs`, keeping all three off Flare.
+  { method: BRIDGE_METHODS.dstSubagentCancel, needs: 'subagentCancel' },
+  { method: BRIDGE_METHODS.dstJobs, needs: 'jobs' },
+  { method: BRIDGE_METHODS.dstJobKill, needs: 'jobKill' },
   { method: 'flare/allow-session', needs: 'flare' },
   // The Flare side-question verbs are served by the Flare agent plugin mounted on the
   // provider service (`flare.runBtw` / `flare.cancelBtw`): a provider-only profile (no
@@ -391,7 +412,8 @@ function probeSessionDelete(persistence: unknown, workspaceRegistry: unknown): b
  * side-question verbs need the `runBtw` / `cancelBtw` functions the Flare agent plugin adds
  * to the provider service — a provider-only profile mounts `flare` without them. The
  * ecosystem listings probe the real `skills` (`list`/`snapshot`), `mcpManager` (`list`) and
- * `mcpResources` services in both 0.3.x and 0.4.x.
+ * `mcpResources` services in both 0.3.x and 0.4.x. The subagent-control and job verbs
+ * probe the exact service functions (`interrupt`, `list`, `kill`) their handlers call.
  */
 export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability {
   const sessionData = serviceOf('sessionData')
@@ -399,6 +421,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const agentPresets = serviceOf('agentPresets')
   const flare = serviceOf('flare')
   const agents = serviceOf('agents')
+  const subagents = serviceOf('subagents')
+  const jobs = serviceOf('jobs')
   const skills = serviceOf('skills')
   const mcpManager = serviceOf('mcpManager')
   const mcpResources = serviceOf('mcpResources')
@@ -419,7 +443,10 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flareBtwCancel: hasFunction(flare, 'cancelBtw'),
     flareInterruptTool: hasFunction(flare, 'interruptActiveTool'),
     flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
-    subagents: serviceOf('subagents') !== undefined,
+    subagents: subagents !== undefined,
+    subagentCancel: hasFunction(subagents, 'interrupt'),
+    jobs: hasFunction(jobs, 'list'),
+    jobKill: hasFunction(jobs, 'kill'),
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),
     skills: skills !== undefined && (hasFunction(skills, 'list') || hasFunction(skills, 'snapshot')),
     mcpManager: mcpManager !== undefined && hasFunction(mcpManager, 'list'),

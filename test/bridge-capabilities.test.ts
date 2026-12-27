@@ -42,6 +42,9 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   flareInterruptTool: [],
   flareAnswerFormat: [],
   subagents: [],
+  subagentCancel: ['dst/subagent-cancel'],
+  jobs: ['dst/jobs'],
+  jobKill: ['dst/job-kill'],
   agents: [],
   skills: ['dst/skills'],
   mcpManager: ['dst/mcp'],
@@ -63,6 +66,9 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   flareInterruptTool: [],
   flareAnswerFormat: [],
   subagents: ['dsh-tui/subagent-progress'],
+  subagentCancel: [],
+  jobs: [],
+  jobKill: [],
   agents: [],
   skills: [],
   mcpManager: [],
@@ -97,6 +103,9 @@ const ALL_METHODS = [
   'dst/btw-cancel',
   'dst/skills',
   'dst/mcp',
+  'dst/subagent-cancel',
+  'dst/jobs',
+  'dst/job-kill',
   'flare/allow-session',
   'flare/btw',
   'flare/btw-cancel',
@@ -123,6 +132,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareInterruptTool: false,
       flareAnswerFormat: false,
       subagents: false,
+      subagentCancel: false,
+      jobs: false,
+      jobKill: false,
       agents: false,
       skills: false,
       mcpManager: false,
@@ -168,6 +180,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareInterruptTool: true,
       flareAnswerFormat: true,
       subagents: true,
+      subagentCancel: true,
+      jobs: true,
+      jobKill: true,
       agents: true,
       skills: true,
       mcpManager: true,
@@ -178,7 +193,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       tools: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(29)
+    expect(advertisedMethods(all)).toHaveLength(32)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -293,7 +308,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(bridgeCapabilities({
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
-      subagents: false, agents: false, skills: false, mcpManager: false,
+      subagents: false, subagentCancel: false, jobs: false, jobKill: false,
+      agents: false, skills: false, mcpManager: false,
       sessionTitle: false, sessionSearch: false, sessionDelete: false, tools: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
@@ -463,7 +479,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       permissionPresets: { catalog() {} },
       agentPresets: { list() {} },
       flare: full,
-      subagents: {},
+      subagents: { interrupt() {} },
+      jobs: { list() {}, kill() {} },
       agents: { createFromData() {} },
       skills: { list() {} },
       mcpManager: { list() {} },
@@ -483,6 +500,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareInterruptTool: true,
       flareAnswerFormat: true,
       subagents: true,
+      subagentCancel: true,
+      jobs: true,
+      jobKill: true,
       agents: true,
       skills: true,
       mcpManager: true,
@@ -497,6 +517,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       permissionPresets: {},
       agentPresets: { select: 'no' },
       subagents: {},
+      jobs: {},
       agents: {},
       skills: {},
       mcpManager: {},
@@ -515,6 +536,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareInterruptTool: false,
       flareAnswerFormat: false,
       subagents: true,
+      subagentCancel: false,
+      jobs: false,
+      jobKill: false,
       agents: false,
       skills: false,
       mcpManager: false,
@@ -780,5 +804,81 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(source).toContain('case BRIDGE_METHODS.sessionDelete: return await this.deleteStoredSession(params)')
     expect(source).toContain("sessionPersistence: this.service('sessionPersistence')")
     expect(source).toContain("workspaceRegistry: this.service('workspaceRegistry')")
+  })
+
+  it('gates dst/subagent-cancel, dst/jobs and dst/job-kill on their exact service functions', () => {
+    const lookup = (services: Record<string, unknown>) =>
+      (name: string): unknown => services[name]
+    const NEW_VERBS = ['dst/subagent-cancel', 'dst/jobs', 'dst/job-kill']
+    expect(advertisedMethods()).not.toEqual(expect.arrayContaining(NEW_VERBS))
+    expect(advertisedMethods({})).not.toEqual(expect.arrayContaining(NEW_VERBS))
+
+    // `subagents` alone still gates only the progress channel; `interrupt` adds the cancel verb.
+    const plainSubagents = probeServiceAvailability(lookup({ subagents: {} }))
+    expect(plainSubagents).toMatchObject({ subagents: true, subagentCancel: false, jobs: false, jobKill: false })
+    expect(advertisedMethods(plainSubagents)).not.toContain('dst/subagent-cancel')
+    const interruptible = probeServiceAvailability(lookup({ subagents: { interrupt() {} } }))
+    expect(interruptible).toMatchObject({ subagents: true, subagentCancel: true, jobs: false, jobKill: false })
+    const interruptMethods = advertisedMethods(interruptible)
+    expect(interruptMethods).toContain('dst/subagent-cancel')
+    expect(interruptMethods.filter(method => !ALWAYS_AVAILABLE.includes(method))).toEqual(['dst/subagent-cancel'])
+    expect(probeServiceAvailability(lookup({ subagents: { interrupt: 'nope' } })).subagentCancel).toBe(false)
+
+    // `list` and `kill` are probed independently on the job registry.
+    const listOnly = probeServiceAvailability(lookup({ jobs: { list() {} } }))
+    expect(listOnly).toMatchObject({ jobs: true, jobKill: false, subagentCancel: false })
+    expect(advertisedMethods(listOnly)).toContain('dst/jobs')
+    expect(advertisedMethods(listOnly)).not.toContain('dst/job-kill')
+    const killOnly = probeServiceAvailability(lookup({ jobs: { kill() {} } }))
+    expect(killOnly).toMatchObject({ jobs: false, jobKill: true })
+    expect(advertisedMethods(killOnly)).toContain('dst/job-kill')
+    expect(advertisedMethods(killOnly)).not.toContain('dst/jobs')
+    expect(probeServiceAvailability(lookup({ jobs: { list: 'yes', kill: 'yes' } }))).toMatchObject({
+      jobs: false, jobKill: false,
+    })
+    const bothJobs = probeServiceAvailability(lookup({ jobs: { list() {}, kill() {} } }))
+    expect(bothJobs).toMatchObject({ jobs: true, jobKill: true })
+    expect(advertisedMethods(bothJobs).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/jobs', 'dst/job-kill'])
+
+    // Each pure flag unlocks only its own verb, never its sibling.
+    expect(advertisedMethods({ subagentCancel: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/subagent-cancel'])
+    expect(advertisedMethods({ jobs: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/jobs'])
+    expect(advertisedMethods({ jobKill: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/job-kill'])
+    expect(advertisedMethods({ subagentCancel: true, flare: true }))
+      .not.toContain('dst/jobs')
+    expect(advertisedMethods({ jobs: true })).not.toContain('dst/job-kill')
+
+    // Declaration order: after dst/mcp, before the Flare surface.
+    const ordered = advertisedMethods({
+      skills: true, mcpManager: true, subagentCancel: true, jobs: true, jobKill: true, flare: true,
+    })
+    expect(ordered.indexOf('dst/subagent-cancel')).toBe(ordered.indexOf('dst/mcp') + 1)
+    expect(ordered.indexOf('dst/jobs')).toBe(ordered.indexOf('dst/subagent-cancel') + 1)
+    expect(ordered.indexOf('dst/job-kill')).toBe(ordered.indexOf('dst/jobs') + 1)
+    expect(ordered.indexOf('dst/job-kill')).toBeLessThan(ordered.indexOf('flare/allow-session'))
+
+    // Flare, bare and stock surfaces never advertise the DST-only control verbs.
+    const flareOnly = probeServiceAvailability(lookup({
+      flare: { allowSession() {}, runBtw() {}, cancelBtw() {}, interruptActiveTool() {}, setAnswerFormat() {} },
+    }))
+    expect(flareOnly).toMatchObject({ subagentCancel: false, jobs: false, jobKill: false })
+    expect(advertisedMethods(flareOnly)).not.toEqual(expect.arrayContaining(NEW_VERBS))
+    const bare = probeServiceAvailability(() => undefined)
+    expect(bare).toMatchObject({ subagentCancel: false, jobs: false, jobKill: false })
+    expect(advertisedMethods(bare)).not.toEqual(expect.arrayContaining(NEW_VERBS))
+    expect(bridgeCapabilities({
+      sessionData: true, permissionPresets: true, agentPresets: true,
+      flare: true, flareBtw: true, flareBtwCancel: true, flareInterruptTool: true, flareAnswerFormat: true,
+    }).methods).not.toEqual(expect.arrayContaining(NEW_VERBS))
+
+    const dstSource = readFileSync(new URL('../src/bridge/dst.ts', import.meta.url), 'utf8')
+    for (const verb of NEW_VERBS) expect(dstSource).toContain(verb)
+    expect(dstSource).toContain('case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)')
+    expect(dstSource).toContain('case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)')
+    expect(dstSource).toContain('case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)')
   })
 })

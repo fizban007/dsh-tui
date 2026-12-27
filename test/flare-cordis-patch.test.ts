@@ -15,4 +15,14 @@ describe('flare profile template', () => {
     expect(PATCH).toMatch(/^- id: flare-agent\n {2}disabled: false$/m)
     expect(PATCH).toMatch(/^- id: flare-compaction\n {2}disabled: false$/m)
   })
+
+  it('disables the jobs registry and subagent runner so DST control verbs stay off Flare', () => {
+    // `tool-jobs` is already disabled on Flare; disabling its `jobs` registry row keeps
+    // `dst/jobs` and `dst/job-kill` unadvertised, and disabling `subagent` keeps
+    // `dst/subagent-cancel` off the Flare bridge capability surface.
+    expect(PATCH).toMatch(/^- id: jobs\n {2}disabled: true$/m)
+    expect(PATCH).toMatch(/^- id: subagent\n {2}disabled: true$/m)
+    expect(PATCH).toMatch(/^- id: tool-jobs\n {2}disabled: true$/m)
+    expect(PATCH).toMatch(/^- id: tool-subagent\n {2}disabled: true$/m)
+  })
 })

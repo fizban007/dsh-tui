@@ -11,6 +11,7 @@
  * shape.
  */
 import { parseArgs } from '../../core/tools.js'
+import { BRIDGE_METHODS } from '../../core/bridge-contract.js'
 import type { CommandSpec } from '../../core/commands.js'
 import type { SessionState } from '../../core/session.js'
 import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
@@ -21,7 +22,9 @@ import {
 } from './render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
 import { createDstExecEvents } from './exec-events.js'
-import { ensureDstSkillsLoaded, showDstMcp, showDstSkills } from './ecosystem.js'
+import {
+  ensureDstSkillsLoaded, showDstJobs, showDstMcp, showDstSkills, showDstSubagents,
+} from './ecosystem.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -72,6 +75,8 @@ export const dstProfile: ProfileExtension = {
     { name: '/todos', about: 'show the current session todo checklist', group: 'Session', kind: 'local' },
     { name: '/skills', about: 'list loaded skills (/skills [filter])', group: 'Session', kind: 'local', requires: 'dst/skills' },
     { name: '/mcp', about: 'show configured MCP servers and their status', group: 'Session', kind: 'local', requires: 'dst/mcp' },
+    { name: '/jobs', about: 'list background jobs (/jobs kill <id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstJobs },
+    { name: '/subagents', about: 'list active and recent subagents (/subagents cancel <#|id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstSubagentCancel },
   ],
   dynamicCommands: skillCommands,
   onSessionReady: (_state, host) => ensureDstSkillsLoaded(host),
@@ -159,6 +164,14 @@ export const dstProfile: ProfileExtension = {
     }
     if (name === '/mcp') {
       void showDstMcp(controller)
+      return true
+    }
+    if (name === '/jobs') {
+      void showDstJobs(controller, args)
+      return true
+    }
+    if (name === '/subagents') {
+      void showDstSubagents(controller, args)
       return true
     }
     if (name !== '/todos') return false

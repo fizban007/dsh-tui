@@ -1,23 +1,39 @@
 /**
- * DST ecosystem visibility commands: `/skills [filter]` and `/mcp`.
+ * DST ecosystem visibility and control commands: `/skills [filter]`, `/mcp`,
+ * `/jobs [kill <id>]` and `/subagents [cancel [#|id]]`.
  *
- * Both are thin, capability-gated clients of the bridge's read-only `dst/skills` and
- * `dst/mcp` verbs. They render compact info cards through the core's transcript
- * (`ProfileController.addInfo`), never touch files or MCP connections, and stay hidden
- * from menus/help unless the bridge advertises the matching verb.
+ * They are thin, capability-gated clients of the bridge's `dst/skills`, `dst/mcp`,
+ * `dst/jobs`/`dst/job-kill` and `dst/subagent-cancel` verbs. Every card is compact and
+ * bounded through the core's transcript (`ProfileController.addInfo`); the commands
+ * never touch files or MCP connections and stay hidden from menus/help unless the
+ * bridge advertises the matching verb.
  */
+import { BRIDGE_METHODS } from '../../core/bridge-contract.js'
 import type { ContextMcpServer, ContextSkill } from '../../core/context.js'
 import type { Span } from '../../ui/text.js'
 import type { ProfileController, ProfileNotificationHost } from '../types.js'
-import { dstState } from './state.js'
+import {
+  dstState, dstSubagentTarget, orderDstSubagents, type DstSubagentProgress, type DstSubagentRow,
+} from './state.js'
 
-const UNSAFE_DISPLAY = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
+const CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
+const ESC_SEQUENCE = /\u001B[@-_]/gu
+const UNSAFE_DISPLAY = /[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/g
 const MAX_SKILL_ROWS = 60
 const MAX_MCP_ROWS = 30
 const MAX_TOOL_NAMES_SHOWN = 12
+const MAX_JOB_ROWS = 20
+const MAX_SUBAGENT_ROWS = 12
 
 function oneLine(value: unknown, max: number): string {
-  const text = String(value ?? '').replace(UNSAFE_DISPLAY, ' ').replace(/\s+/g, ' ').trim()
+  const text = String(value ?? '')
+    .replace(OSC_SEQUENCE, ' ')
+    .replace(CSI_SEQUENCE, ' ')
+    .replace(ESC_SEQUENCE, ' ')
+    .replace(UNSAFE_DISPLAY, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
   if (text.length <= max) return text
   return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`
 }
@@ -254,4 +270,433 @@ export async function showDstMcp(controller: ProfileController): Promise<void> {
     return
   }
   controller.addInfo(mcpCardLines(servers))
+}
+
+// ---- background jobs ---------------------------------------------------------------------------------------------- //
+
+/** One bounded background-job row parsed from the bridge's untrusted `dst/jobs` reply. */
+export interface DstJobRow {
+  id: string
+  status: string
+  description?: string
+  command?: string
+  attached?: boolean
+  startedAt?: number
+  exitCode?: number
+}
+
+function jobIsActive(status: string): boolean {
+  return status === 'running' || status === 'stopping'
+}
+
+function formatCardDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  const minutes = Math.floor(ms / 60_000)
+  const seconds = Math.floor((ms % 60_000) / 1000)
+  return `${minutes}m${String(seconds).padStart(2, '0')}s`
+}
+
+function cardElapsed(now: number | undefined, startedAt: number | undefined): number | undefined {
+  if (now === undefined || startedAt === undefined) return undefined
+  if (!Number.isFinite(now) || !Number.isFinite(startedAt) || startedAt <= 0) return undefined
+  const elapsed = now - startedAt
+  return elapsed >= 0 ? elapsed : undefined
+}
+
+function shortDisplayId(id: string, length = 8): string {
+  return id.length > length ? id.slice(0, length) : id
+}
+
+function orderJobRows(jobs: readonly DstJobRow[]): DstJobRow[] {
+  return jobs
+    .map((job, index) => ({ job, index }))
+    .sort((left, right) => {
+      const leftActive = jobIsActive(left.job.status)
+      const rightActive = jobIsActive(right.job.status)
+      if (leftActive !== rightActive) return leftActive ? -1 : 1
+      const leftStarted = left.job.startedAt
+      const rightStarted = right.job.startedAt
+      if (leftStarted !== rightStarted) {
+        if (leftStarted === undefined) return 1
+        if (rightStarted === undefined) return -1
+        return leftActive ? leftStarted - rightStarted : rightStarted - leftStarted
+      }
+      return left.index - right.index
+    })
+    .map(entry => entry.job)
+}
+
+/** Keep only valid, bounded job summaries from an untrusted bridge reply. */
+export function normalizeJobList(raw: unknown): DstJobRow[] {
+  if (!Array.isArray(raw)) return []
+  const jobs: DstJobRow[] = []
+  for (const entry of raw) {
+    if (jobs.length >= 200 || entry === null || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const id = oneLine(record.id, 120)
+    if (id.length === 0) continue
+    const status = oneLine(record.status, 24) || 'unknown'
+    const description = oneLine(record.description, 160)
+    const command = oneLine(record.command ?? record.label, 240)
+    const startedAt = typeof record.startedAt === 'number' && Number.isFinite(record.startedAt) && record.startedAt >= 0
+      ? Math.trunc(record.startedAt)
+      : undefined
+    const exitCode = typeof record.exitCode === 'number' && Number.isFinite(record.exitCode)
+      ? Math.trunc(record.exitCode)
+      : undefined
+    jobs.push({
+      id,
+      status,
+      ...(description.length === 0 ? {} : { description }),
+      ...(command.length === 0 ? {} : { command }),
+      ...(record.attached === true ? { attached: true } : {}),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(exitCode === undefined ? {} : { exitCode }),
+    })
+  }
+  return orderJobRows(jobs)
+}
+
+function jobStatusColor(status: string): string {
+  if (status === 'running') return 'accent'
+  if (status === 'stopping' || status === 'killed') return 'warn'
+  if (status === 'completed') return 'ok'
+  if (status === 'failed') return 'err'
+  return 'dim'
+}
+
+/**
+ * The crisp `/jobs` card: running/stopping jobs first (id, status, elapsed and attached
+ * tags, description and command), then recent finished jobs, bounded to 20 rows with an
+ * overflow row. Empty lists render the dim `No background jobs.` row; a running job adds
+ * the `/jobs kill <id>` hint only when the bridge advertises the kill verb.
+ */
+export function jobsCardLines(
+  jobs: readonly DstJobRow[],
+  options: { canKill?: boolean; now?: number } = {},
+): Span[][] {
+  const ordered = orderJobRows(jobs)
+  if (ordered.length === 0) return [[{ text: 'No background jobs.', dim: true }]]
+  const running = ordered.filter(job => jobIsActive(job.status)).length
+  const finished = ordered.length - running
+  const counts: string[] = []
+  if (running > 0) counts.push(`${running} running`)
+  if (finished > 0) counts.push(`${finished} recent`)
+  const rows: Span[][] = [[
+    { text: `Jobs (${counts.join(' · ')})`, color: 'accent', bold: true },
+  ]]
+  const shown = ordered.slice(0, MAX_JOB_ROWS)
+  for (const job of shown) {
+    const status = oneLine(job.status, 24) || 'unknown'
+    const head: Span[] = [
+      { text: '  • ' },
+      { text: oneLine(job.id, 120), bold: true },
+      { text: ` · ${status}`, color: jobStatusColor(status) },
+    ]
+    if (jobIsActive(status)) {
+      const elapsed = cardElapsed(options.now, job.startedAt)
+      if (elapsed !== undefined) head.push({ text: ` · ${formatCardDuration(elapsed)}`, dim: true })
+    }
+    if (job.attached === true) head.push({ text: ' · attached', dim: true })
+    if (!jobIsActive(status) && job.exitCode !== undefined) {
+      head.push({ text: ` · exit ${job.exitCode}`, dim: true })
+    }
+    rows.push(head)
+    const description = oneLine(job.description, 160)
+    if (description.length > 0) rows.push([{ text: '      ' }, { text: description, dim: true }])
+    const command = oneLine(job.command, 240)
+    if (command.length > 0) rows.push([{ text: '      $ ', dim: true }, { text: command, dim: true }])
+  }
+  if (ordered.length > shown.length) {
+    rows.push([{ text: `  … +${ordered.length - shown.length} more`, dim: true }])
+  }
+  if (running > 0 && options.canKill === true) {
+    rows.push([{ text: '  /jobs kill <id>', dim: true }])
+  }
+  return rows
+}
+
+type JobReference =
+  | { kind: 'job'; job: DstJobRow }
+  | { kind: 'ambiguous' }
+  | { kind: 'none' }
+
+function resolveJobReference(jobs: readonly DstJobRow[], raw: string): JobReference {
+  const exact = jobs.filter(job => job.id === raw)
+  if (exact.length === 1) return { kind: 'job', job: exact[0]! }
+  if (exact.length > 1) return { kind: 'ambiguous' }
+  const lower = raw.toLowerCase()
+  const insensitive = jobs.filter(job => job.id.toLowerCase() === lower)
+  if (insensitive.length === 1) return { kind: 'job', job: insensitive[0]! }
+  if (insensitive.length > 1) return { kind: 'ambiguous' }
+  const prefixed = jobs.filter(job => job.id.toLowerCase().startsWith(lower))
+  if (prefixed.length === 1) return { kind: 'job', job: prefixed[0]! }
+  return prefixed.length > 1 ? { kind: 'ambiguous' } : { kind: 'none' }
+}
+
+async function listDstJobsCommand(controller: ProfileController): Promise<void> {
+  const snapshot = controller.getSnapshot()
+  const host = controller.profileHost
+  if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstJobs)) {
+    host.addNotice('jobs need the dsh-tui bridge with a mounted jobs service in this profile', 'warn')
+    return
+  }
+  const sessionId = snapshot.sessionId
+  let result: { jobs?: unknown }
+  try {
+    result = await host.request(BRIDGE_METHODS.dstJobs, { sessionId }) as { jobs?: unknown }
+  } catch (error) {
+    if (controller.getSnapshot().sessionId !== sessionId) return
+    host.addNotice(`jobs failed: ${errorMessage(error)}`, 'err')
+    return
+  }
+  if (controller.getSnapshot().sessionId !== sessionId) return
+  const jobs = normalizeJobList(result?.jobs)
+  const canKill = controller.getSnapshot().bridgeMethods.includes(BRIDGE_METHODS.dstJobKill)
+  controller.addInfo(jobsCardLines(jobs, { canKill }))
+}
+
+async function killDstJobCommand(controller: ProfileController, rawArgs: string): Promise<void> {
+  const snapshot = controller.getSnapshot()
+  const host = controller.profileHost
+  if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstJobKill)) {
+    host.addNotice('job kill needs the dsh-tui bridge with the jobs kill capability in this profile', 'warn')
+    return
+  }
+  const tokens = rawArgs.trim().split(/\s+/).filter(token => token.length > 0)
+  if (tokens.length !== 1) {
+    host.addNotice('Usage: /jobs kill <id>', 'dim')
+    return
+  }
+  const requested = tokens[0]!
+  const sessionId = snapshot.sessionId
+  let targetId = requested
+  if (snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstJobs)) {
+    let listed: { jobs?: unknown }
+    try {
+      listed = await host.request(BRIDGE_METHODS.dstJobs, { sessionId }) as { jobs?: unknown }
+    } catch (error) {
+      if (controller.getSnapshot().sessionId !== sessionId) return
+      host.addNotice(`jobs failed: ${errorMessage(error)}`, 'err')
+      return
+    }
+    if (controller.getSnapshot().sessionId !== sessionId) return
+    const resolved = resolveJobReference(normalizeJobList(listed?.jobs), requested)
+    if (resolved.kind === 'none') {
+      host.addNotice(`no background job matches "${oneLine(requested, 80)}"`, 'warn')
+      return
+    }
+    if (resolved.kind === 'ambiguous') {
+      host.addNotice(`background job id "${oneLine(requested, 80)}" is ambiguous — use a longer prefix`, 'warn')
+      return
+    }
+    targetId = resolved.job.id
+  }
+  let result: { killed?: unknown }
+  try {
+    result = await host.request(BRIDGE_METHODS.dstJobKill, { sessionId, jobId: targetId }) as { killed?: unknown }
+  } catch (error) {
+    if (controller.getSnapshot().sessionId !== sessionId) return
+    host.addNotice(`job kill failed: ${errorMessage(error)}`, 'err')
+    return
+  }
+  if (controller.getSnapshot().sessionId !== sessionId) return
+  const shownId = oneLine(targetId, 120)
+  if (result?.killed === true) host.addNotice(`Kill requested for job ${shownId}`, 'dim')
+  else host.addNotice(`Job ${shownId} was already finished`, 'dim')
+}
+
+/** `/jobs` — list bounded background jobs; `/jobs kill <id>` requests cancellation. */
+export async function showDstJobs(controller: ProfileController, rawArgs: string): Promise<void> {
+  const trimmed = String(rawArgs ?? '').trim()
+  if (trimmed.length === 0) {
+    await listDstJobsCommand(controller)
+    return
+  }
+  const tokens = trimmed.split(/\s+/)
+  if (tokens[0]!.toLowerCase() === 'kill') {
+    await killDstJobCommand(controller, tokens.slice(1).join(' '))
+    return
+  }
+  controller.profileHost.addNotice('Usage: /jobs [kill <id>]', 'dim')
+}
+
+// ---- /subagents --------------------------------------------------------------------------------------------------- //
+
+function subagentStatusColor(status: string): string {
+  if (status === 'running') return 'accent'
+  if (status === 'done') return 'ok'
+  if (status === 'error') return 'err'
+  return 'dim'
+}
+
+/**
+ * The crisp `/subagents` card: active children first (with their stable `#n` index, short
+ * session id, status, role/provider and newest active tool), then recent finished
+ * children, bounded to 12 rows with an overflow row. Any running child adds the
+ * `/subagents cancel <#|id>` hint unless `canCancel` is explicitly false.
+ */
+export function subagentsCardLines(
+  rows: readonly DstSubagentRow[],
+  options: { canCancel?: boolean } = {},
+): Span[][] {
+  if (rows.length === 0) return [[{ text: 'No subagents in this session.', dim: true }]]
+  const running = rows.filter(row => row.entry.status === 'running').length
+  const finished = rows.length - running
+  const counts: string[] = []
+  if (running > 0) counts.push(`${running} running`)
+  if (finished > 0) counts.push(`${finished} recent`)
+  const out: Span[][] = [[
+    { text: `Subagents (${counts.join(' · ')})`, color: 'accent', bold: true },
+  ]]
+  const shown = rows.slice(0, MAX_SUBAGENT_ROWS)
+  for (const row of shown) {
+    const entry: DstSubagentProgress = row.entry
+    const target = dstSubagentTarget(entry)
+    const status = oneLine(entry.status, 24) || 'unknown'
+    const head: Span[] = [
+      { text: '  ' },
+      { text: `#${row.index}`, bold: true },
+      { text: ' · ' },
+      { text: shortDisplayId(oneLine(target, 120), 8), dim: true },
+      { text: ` · ${status}`, color: subagentStatusColor(status) },
+      { text: ` · ${oneLine(entry.provider, 40) || 'subagent'}` },
+    ]
+    if (status === 'running') {
+      const latest = entry.steps.at(-1)
+      if (latest !== undefined) {
+        const activity = oneLine(latest.text, 80)
+        if (activity.length > 0) head.push({ text: ` · ${activity}`, dim: true })
+      }
+    } else if (typeof entry.durationMs === 'number' && Number.isFinite(entry.durationMs) && entry.durationMs >= 0) {
+      head.push({ text: ` · ${formatCardDuration(entry.durationMs)}`, dim: true })
+    }
+    out.push(head)
+  }
+  if (rows.length > shown.length) {
+    out.push([{ text: `  … +${rows.length - shown.length} more`, dim: true }])
+  }
+  if (running > 0 && options.canCancel !== false) {
+    out.push([{ text: '  /subagents cancel <#|id>', dim: true }])
+  }
+  return out
+}
+
+type SubagentReference =
+  | { kind: 'row'; row: DstSubagentRow }
+  | { kind: 'not-running'; row: DstSubagentRow }
+  | { kind: 'ambiguous' }
+  | { kind: 'none' }
+
+function renderSubagentReference(row: DstSubagentRow): string {
+  return `#${row.index} (${shortDisplayId(dstSubagentTarget(row.entry), 8)})`
+}
+
+function resolveSubagentReference(rows: readonly DstSubagentRow[], raw: string): SubagentReference {
+  const indexMatch = /^#(\d+)$/.exec(raw)
+  if (indexMatch !== null) {
+    const index = Number(indexMatch[1])
+    const row = rows.find(entry => entry.index === index)
+    if (row === undefined) return { kind: 'none' }
+    return row.entry.status === 'running' ? { kind: 'row', row } : { kind: 'not-running', row }
+  }
+  const targetOf = (row: DstSubagentRow): string => dstSubagentTarget(row.entry)
+  const matchesId = (row: DstSubagentRow, value: string): boolean => (
+    targetOf(row) === value || row.childId === value || row.entry.childId === value
+  )
+  const exact = rows.filter(row => matchesId(row, raw))
+  if (exact.length > 1) return { kind: 'ambiguous' }
+  if (exact.length === 1) {
+    const row = exact[0]!
+    return row.entry.status === 'running' ? { kind: 'row', row } : { kind: 'not-running', row }
+  }
+  const lower = raw.toLowerCase()
+  const prefixed = rows.filter(row => {
+    const target = targetOf(row).toLowerCase()
+    return target.startsWith(lower) || row.childId.toLowerCase().startsWith(lower)
+      || row.entry.childId.toLowerCase().startsWith(lower)
+  })
+  if (prefixed.length > 1) return { kind: 'ambiguous' }
+  if (prefixed.length === 0) return { kind: 'none' }
+  const row = prefixed[0]!
+  return row.entry.status === 'running' ? { kind: 'row', row } : { kind: 'not-running', row }
+}
+
+async function cancelSubagentRow(controller: ProfileController, row: DstSubagentRow): Promise<void> {
+  const snapshot = controller.getSnapshot()
+  const host = controller.profileHost
+  const sessionId = snapshot.sessionId
+  const targetSessionId = dstSubagentTarget(row.entry)
+  let result: { cancelled?: unknown }
+  try {
+    result = await host.request(BRIDGE_METHODS.dstSubagentCancel, {
+      sessionId,
+      targetSessionId,
+    }) as { cancelled?: unknown }
+  } catch (error) {
+    if (controller.getSnapshot().sessionId !== sessionId) return
+    host.addNotice(`subagent cancel failed: ${errorMessage(error)}`, 'err')
+    return
+  }
+  if (controller.getSnapshot().sessionId !== sessionId) return
+  if (result?.cancelled === true) {
+    host.addNotice(`Cancellation requested for subagent ${renderSubagentReference(row)}`, 'dim')
+  } else {
+    host.addNotice(`Subagent ${renderSubagentReference(row)} was not cancelled`, 'dim')
+  }
+}
+
+/** `/subagents` — show active and recent subagents; `/subagents cancel [#|id]` cancels one. */
+export async function showDstSubagents(controller: ProfileController, rawArgs: string): Promise<void> {
+  const snapshot = controller.getSnapshot()
+  const host = controller.profileHost
+  if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentCancel)) {
+    host.addNotice('subagents need the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
+    return
+  }
+  const trimmed = String(rawArgs ?? '').trim()
+  const rows = orderDstSubagents(dstState(snapshot).subagents)
+  if (trimmed.length === 0) {
+    controller.addInfo(subagentsCardLines(rows, { canCancel: true }))
+    return
+  }
+  const tokens = trimmed.split(/\s+/)
+  if (tokens[0]!.toLowerCase() !== 'cancel') {
+    host.addNotice('Usage: /subagents [cancel [#|id]]', 'dim')
+    return
+  }
+  const args = tokens.slice(1)
+  if (args.length === 0) {
+    const running = rows.filter(row => row.entry.status === 'running')
+    if (running.length === 0) {
+      host.addNotice('No subagents are running', 'dim')
+      return
+    }
+    if (running.length > 1) {
+      host.addNotice(`${running.length} subagents are running — choose one with /subagents cancel <#|id>`, 'dim')
+      return
+    }
+    await cancelSubagentRow(controller, running[0]!)
+    return
+  }
+  if (args.length > 1) {
+    host.addNotice('Usage: /subagents cancel [#|id]', 'dim')
+    return
+  }
+  const resolved = resolveSubagentReference(rows, args[0]!)
+  if (resolved.kind === 'none') {
+    host.addNotice(`no subagent matches "${oneLine(args[0], 80)}"`, 'warn')
+    return
+  }
+  if (resolved.kind === 'ambiguous') {
+    host.addNotice(`subagent id "${oneLine(args[0], 80)}" is ambiguous — use a longer prefix`, 'warn')
+    return
+  }
+  if (resolved.kind === 'not-running') {
+    host.addNotice(`Subagent ${renderSubagentReference(resolved.row)} is not running`, 'dim')
+    return
+  }
+  await cancelSubagentRow(controller, resolved.row)
 }

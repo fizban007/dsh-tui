@@ -59,9 +59,10 @@ describe('profile resolution (capability first, never the name alone)', () => {
 })
 
 describe('dst profile: no Flare surface', () => {
-  it('owns /btw, /todos, /skills and /mcp and never exposes Flare-only /servers', () => {
+  it('owns /btw, /todos, /skills, /mcp, /jobs and /subagents and never exposes Flare-only /servers', () => {
     expect(dstProfile.id).toBe('dst')
-    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/btw', '/todos', '/skills', '/mcp'])
+    expect(dstProfile.commands?.map(command => command.name))
+      .toEqual(['/btw', '/todos', '/skills', '/mcp', '/jobs', '/subagents'])
     expect(dstProfile.shortcutOverrides).toEqual({ esc: 'stop the model or /btw' })
     expect(menuMatches('/bt', undefined, dstProfile.commands).map(command => command.name)).toContain('/btw')
     expect(menuMatches('/ser', undefined, dstProfile.commands)).toEqual([])
@@ -70,12 +71,23 @@ describe('dst profile: no Flare surface', () => {
     expect(names).toContain('/todos')
     expect(names).not.toContain('/skills')
     expect(names).not.toContain('/mcp')
+    expect(names).not.toContain('/jobs')
+    expect(names).not.toContain('/subagents')
     expect(names).not.toContain('/servers')
-    const withEcosystem = shownCommands(undefined, dstProfile.commands, ['dst/skills', 'dst/mcp']).map(c => c.name)
-    expect(withEcosystem).toEqual(expect.arrayContaining(['/skills', '/mcp']))
+    const withEcosystem = shownCommands(undefined, dstProfile.commands, [
+      'dst/skills', 'dst/mcp', 'dst/jobs', 'dst/subagent-cancel',
+    ]).map(c => c.name)
+    expect(withEcosystem).toEqual(expect.arrayContaining(['/skills', '/mcp', '/jobs', '/subagents']))
+    // Each new capability gates only its own command.
+    const withJobs = shownCommands(undefined, dstProfile.commands, ['dst/jobs']).map(c => c.name)
+    expect(withJobs).toContain('/jobs')
+    expect(withJobs).not.toContain('/subagents')
+    const withSubagents = shownCommands(undefined, dstProfile.commands, ['dst/subagent-cancel']).map(c => c.name)
+    expect(withSubagents).toContain('/subagents')
+    expect(withSubagents).not.toContain('/jobs')
     // Unknown capabilities hide nothing, including the old profile command list check.
     expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toEqual(
-      expect.arrayContaining(['/todos', '/skills', '/mcp']),
+      expect.arrayContaining(['/todos', '/skills', '/mcp', '/jobs', '/subagents']),
     )
   })
 

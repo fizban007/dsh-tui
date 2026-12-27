@@ -92,7 +92,9 @@ describe('optional bridge streams (Wave C1)', () => {
     cordis.emit('subagent/start', { id: 'kid', parentSessionId: 'parent', runId: 'r1', provider: 'explorer' })
     expect(notifications).toEqual([{
       method: 'dsh-tui/subagent-progress',
-      params: { sessionId: 'parent', childId: 'kid', runId: 'r1', provider: 'explorer', phase: 'start' },
+      params: {
+        sessionId: 'parent', childId: 'kid', targetSessionId: 'kid', runId: 'r1', provider: 'explorer', phase: 'start',
+      },
     }])
 
     cordis.emit('subagent/end', { id: 'kid', parentSessionId: 'parent', runId: 'r1', stopReason: 'completed' })

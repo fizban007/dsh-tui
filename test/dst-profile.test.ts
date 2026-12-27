@@ -103,7 +103,10 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
     const info = { runId: 'run-1', id: 'child-1', parentSessionId: 'parent', provider: 'explorer', local: true }
     ctx.emit('subagent/start', info)
     expect(events).toEqual([
-      { sessionId: 'parent', childId: 'child-1', runId: 'run-1', provider: 'explorer', phase: 'start' },
+      {
+        sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
+        phase: 'start',
+      },
     ])
 
     // A child session's tool call: the arguments are summarized, not echoed.
@@ -111,13 +114,14 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
       type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: JSON.stringify({ path: 'src/a.ts', lines: 20 }) },
     })
     expect(events[1]).toEqual({
-      sessionId: 'parent', childId: 'child-1', runId: 'run-1', provider: 'explorer',
+      sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
       phase: 'tool', tool: 'read', summary: 'src/a.ts 20',
     })
 
     ctx.emit('session/event', { id: 'child-1' }, { type: 'step/start', data: {} })
     expect(events[2]).toEqual({
-      sessionId: 'parent', childId: 'child-1', runId: 'run-1', provider: 'explorer', phase: 'step',
+      sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
+      phase: 'step',
     })
 
     // Unrelated session events, and child events that are not lane activity, are not relayed.
@@ -421,9 +425,9 @@ describe('dst state folding', () => {
       goal: { objective: 'g', status: 'active', roundsStarted: 1 },
       todos: [{ content: 'a', status: 'pending' }],
       subagents: {
-        done: { childId: 'done', runId: 'r1', status: 'done', steps: [], round: 2, startedAt: 1, durationMs: 40 },
-        failed: { childId: 'failed', runId: 'r2', status: 'error', steps: [], round: 1, startedAt: 1 },
-        live: { childId: 'live', runId: 'r3', status: 'running', steps: [], round: 1, startedAt: 2 },
+        done: { childId: 'done', targetSessionId: 'done', runId: 'r1', status: 'done', steps: [], round: 2, startedAt: 1, durationMs: 40 },
+        failed: { childId: 'failed', targetSessionId: 'failed', runId: 'r2', status: 'error', steps: [], round: 1, startedAt: 1 },
+        live: { childId: 'live', targetSessionId: 'live', runId: 'r3', status: 'running', steps: [], round: 1, startedAt: 2 },
       },
     }
     const { host, snapshot } = fakeHost({ ...base, profileState: dst })
@@ -1085,7 +1089,7 @@ describe('dst activity status', () => {
     todos: [],
     subagents: {
       kid: {
-        childId: 'kid', runId: 'r1', provider: 'explorer', status: 'running',
+        childId: 'kid', targetSessionId: 'kid', runId: 'r1', provider: 'explorer', status: 'running',
         steps: [{ tool: 'read', args: 'src/a.ts', text: 'read src/a.ts' }], round: 1, startedAt: 1,
         ...child,
       },
@@ -1131,7 +1135,7 @@ const subagentResult = (callId: string, output: string, status: 'ok' | 'error' =
 })
 
 const runningChild = (overrides: Partial<DstSubagentProgress> = {}): DstSubagentProgress => ({
-  childId: 'kid', runId: 'r1', provider: 'explorer', status: 'running',
+  childId: 'kid', targetSessionId: 'kid', runId: 'r1', provider: 'explorer', status: 'running',
   steps: [
     { tool: 'read', args: 'src/a.ts', text: 'read src/a.ts' },
     { tool: 'bash', args: 'grep -n retry src', text: 'bash grep -n retry src' },

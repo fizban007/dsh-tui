@@ -54,6 +54,8 @@ export interface DstSubagentStep {
 /** Live progress of one subagent child run, keyed by the child session id. */
 export interface DstSubagentProgress {
   childId: string
+  /** Durable child session id accepted by `dst/subagent-cancel` (equal to `childId`). */
+  targetSessionId: string
   runId: string
   /** The subagent provider / agent the runner named, when it named one. */
   provider?: string
@@ -65,6 +67,50 @@ export interface DstSubagentProgress {
   round: number
   startedAt: number
   durationMs?: number
+}
+
+/** One subagent row with the stable 1-based index `/subagents` shows and accepts. */
+export interface DstSubagentRow {
+  /** 1-based position in active-then-recent order (`#1`, `#2`, …). */
+  index: number
+  /** Key in `DstState.subagents` (the bridge child id). */
+  childId: string
+  entry: DstSubagentProgress
+}
+
+/** The durable child session id a cancel request must address for one subagent row. */
+export function dstSubagentTarget(entry: DstSubagentProgress): string {
+  const target = (entry as { targetSessionId?: unknown }).targetSessionId
+  return typeof target === 'string' && target.length > 0 ? target : entry.childId
+}
+
+/**
+ * Order subagents the way the `/subagents` card and subagent lanes read them: running
+ * children first (oldest started first, so indices stay stable as new ones arrive), then
+ * recent finished children (most recent first). Every row gets its 1-based index.
+ */
+export function orderDstSubagents(subagents: Record<string, DstSubagentProgress>): DstSubagentRow[] {
+  const started = (entry: DstSubagentProgress): number | undefined => (
+    typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt) && entry.startedAt > 0
+      ? entry.startedAt
+      : undefined
+  )
+  const rows = Object.entries(subagents ?? {}).map(([childId, entry]) => ({ childId, entry }))
+  rows.sort((left, right) => {
+    const leftRunning = left.entry.status === 'running'
+    const rightRunning = right.entry.status === 'running'
+    if (leftRunning !== rightRunning) return leftRunning ? -1 : 1
+    const leftStarted = started(left.entry)
+    const rightStarted = started(right.entry)
+    if (leftStarted !== rightStarted) {
+      if (leftStarted === undefined) return 1
+      if (rightStarted === undefined) return -1
+      return leftRunning ? leftStarted - rightStarted : rightStarted - leftStarted
+    }
+    return dstSubagentTarget(left.entry).localeCompare(dstSubagentTarget(right.entry))
+      || left.childId.localeCompare(right.childId)
+  })
+  return rows.map((row, index) => ({ index: index + 1, ...row }))
 }
 
 /** Everything the DST profile keeps for one session. */
@@ -139,6 +185,7 @@ function sameTodos(left: readonly DstTodo[], right: readonly DstTodo[]): boolean
 
 function sameSubagent(left: DstSubagentProgress | undefined, right: DstSubagentProgress): boolean {
   if (left === undefined) return false
+  if (dstSubagentTarget(left) !== dstSubagentTarget(right)) return false
   if (left.runId !== right.runId || left.status !== right.status || left.round !== right.round) return false
   if (left.stopReason !== right.stopReason || left.durationMs !== right.durationMs) return false
   if (left.steps.length !== right.steps.length) return false
@@ -386,6 +433,9 @@ export function applyDstNotification(
   if (previous === undefined && phase !== 'start') return true
   const base = previous ?? {
     childId,
+    targetSessionId: typeof params.targetSessionId === 'string' && params.targetSessionId.length > 0
+      ? params.targetSessionId
+      : childId,
     runId: typeof params.runId === 'string' ? params.runId : childId,
     status: 'running' as const,
     steps: [],
@@ -397,6 +447,9 @@ export function applyDstNotification(
     case 'start':
       next = {
         childId,
+        targetSessionId: typeof params.targetSessionId === 'string' && params.targetSessionId.length > 0
+          ? params.targetSessionId
+          : childId,
         runId: typeof params.runId === 'string' && params.runId.length > 0 ? params.runId : childId,
         ...(typeof params.provider === 'string' && params.provider.length > 0 ? { provider: params.provider } : {}),
         status: 'running',

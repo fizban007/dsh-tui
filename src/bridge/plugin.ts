@@ -19,6 +19,9 @@
  * Session deletion (`session/delete`) uses the host's verified deletion APIs through the
  * same module: `ctx.workspaceRegistry.deleteSession` when mounted, else the JSONL
  * persistence `reserveDeletion` contract, capability-gated so 0.3.x/SQLite profiles hide it.
+ * DST subagent control and background-job verbs (`dst/subagent-cancel`, `dst/jobs`,
+ * `dst/job-kill`) ride the same `./dst.ts` runner and are advertised only when the mounted
+ * `subagents.interrupt` / `jobs.list` / `jobs.kill` functions exist.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'

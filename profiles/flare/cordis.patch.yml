@@ -82,6 +82,10 @@
   disabled: true
 - id: tool-jobs
   disabled: true
+# The job registry is unused on Flare (tool-jobs is its only consumer) and would
+# otherwise expose the DST /jobs verbs through the bridge; keep it off the profile.
+- id: jobs
+  disabled: true
 - id: tool-fs
   disabled: true
 - id: tool-fs-search
