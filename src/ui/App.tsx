@@ -7,15 +7,23 @@ import { contextRows, type SessionContextReport } from '../core/context.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate, type MentionToken } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
+import {
+  MAX_ATTACHED_IMAGES, formatImageBadge, isImagePath, loadImageFile, resolveDroppedImagePath,
+  type InlineImage, type PromptImage,
+} from '../core/images.js'
+import { readClipboardImageAsync } from '../core/clipboard.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
   DEFAULT_NOTIFY_MODE, NOTIFY_MODES, NotificationTracker, emitTerminalNotification,
   resolveNotifyProtocol, type NotifyEmitOptions, type NotifyMode, type TerminalNotification,
 } from '../core/notify.js'
 import {
-  allocatePasteId, countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
-  formatPastePill, highestPasteIdIn, isPasteId, nextPasteIdAfter, pruneUnusedPills, reconcilePastePills,
-  segmentTextWithPills, shouldFoldPaste,
+  allocatePasteId, attachedImagesInDraft, countPasteLines, deleteBackwardWithComposerPills,
+  deleteForwardWithComposerPills, expandPastePills, formatImagePill, formatPastePill,
+  highestImageIdIn, highestPasteIdIn, isPasteId, nextCursorWithImagePills, nextPasteIdAfter,
+  moveWordBackwardWithImagePills, moveWordForwardWithImagePills, prevCursorWithImagePills,
+  pruneUnusedImages, pruneUnusedPills, reconcilePastePills,
+  segmentTextWithComposerPills, shouldFoldPaste, stripImagePills,
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
@@ -24,8 +32,8 @@ import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
   DraftUndoStack, deleteBackward, deleteWordBackward, deleteWordForward, insertText, killToEndOfLine,
-  lineEnd, lineStart, moveCursorDown, moveCursorUp, moveWordBackward, moveWordForward,
-  nextCodePoint, normalizePaste, prevCodePoint, restoreStashedAfterSubmit, stashOrSwapDraft,
+  lineEnd, lineStart, moveCursorDown, moveCursorUp,
+  normalizePaste, restoreStashedAfterSubmit, stashOrSwapDraft,
   type DraftSnapshot,
 } from '../core/input.js'
 import {
@@ -52,7 +60,7 @@ import {
   type AutoThemePair, type BannerStyle, type DensityStyle, type FooterStyle, type Palette, type ThemeMeta,
   type ThemeName, type TimelineRailMode, type TurnRail, type TurnRailStyle,
 } from './theme.js'
-import { formatOsc8, hyperlinksSupported, safeHref } from './text.js'
+import { fitText, formatOsc8, hyperlinksSupported, safeHref } from './text.js'
 import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
@@ -63,6 +71,28 @@ import {
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Whether two draft image maps hold the same image objects under the same ids. */
+function sameImageMap(
+  a: ReadonlyMap<number, InlineImage> | undefined,
+  b: ReadonlyMap<number, InlineImage> | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  if (a.size !== b.size) return false
+  for (const [id, image] of a) if (b.get(id) !== image) return false
+  return true
+}
+
+/** The attached images referenced by a draft's active `[Image #N]` tokens, in order. */
+function promptImagesInDraft(text: string, store: ReadonlyMap<number, InlineImage>): PromptImage[] {
+  return attachedImagesInDraft(text, store).map(entry => ({ ...entry.image, id: entry.id }))
+}
+
+/** Drop a leading quoted path from an image-load failure so the footer notice fits. */
+function conciseImageLoadMessage(message: string): string {
+  return message.replace(/^"(?:\\.|[^"\\])*" /, '')
 }
 
 export function resolveColor(palette: Palette, value: string | undefined): string | undefined {
@@ -478,6 +508,7 @@ export function App({
   editExternal = editInExternalEditor,
   loadGitDiff = readWorkingTreeDiff,
   writeExport = writeSessionExport,
+  readClipboardImage = readClipboardImageAsync,
 }: {
   controller: SessionController
   profileName: string
@@ -535,6 +566,11 @@ export function App({
    * so tests never write into the repository's working directory.
    */
   writeExport?: typeof writeSessionExport
+  /**
+   * How Ctrl+V/Alt+V reads a clipboard image. Defaults to the async native reader;
+   * injectable so tests never touch the host clipboard.
+   */
+  readClipboardImage?: typeof readClipboardImageAsync
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /**
@@ -990,6 +1026,20 @@ export function App({
   const pasteStore = useRef(new Map<number, string>())
   const nextPasteId = useRef(1)
   /**
+   * Attached images keyed by their `[Image #N]` pill id. Only images whose exact token is
+   * in the live draft stay here; undo/stash snapshots carry their own map copies so an
+   * undone deletion or a restored stash brings its image back with its token.
+   */
+  const imageStore = useRef(new Map<number, InlineImage>())
+  const nextImageId = useRef(1)
+  /**
+   * The draft's attached images while the user browses prompt history (`↑`/`↓`), paired
+   * with `draftPills` so plain history text never sees a live `[Image #N]` token.
+   */
+  const draftImages = useRef<Map<number, InlineImage> | undefined>(undefined)
+  /** One clipboard image read at a time: Ctrl+V/Alt+V while a read is in flight is ignored. */
+  const clipboardReadInFlight = useRef(false)
+  /**
    * The draft's folded pastes while the user browses prompt history (`↑`/`↓`). History
    * entries are plain text — they can mention a literal `[Pasted #1 · 7 lines]` that merely
    * looks like a live pill — so the store is stashed and emptied for the duration of the
@@ -1000,8 +1050,20 @@ export function App({
   const undoStack = useRef(new DraftUndoStack())
   /** One stashed draft (`Alt+S`); cleared on session switch. */
   const stashedDraft = useRef<DraftSnapshot | undefined>(undefined)
-  /** The current composer state as an undo/stash snapshot. */
-  const draftSnapshot = (): DraftSnapshot => ({ value: ui.get().input, cursor: ui.get().cursor })
+  /** The current composer state as an undo/stash snapshot, attached images included. */
+  const draftSnapshot = (): DraftSnapshot => {
+    const images = imageStore.current.size > 0 ? new Map(imageStore.current) : undefined
+    return {
+      value: ui.get().input,
+      cursor: ui.get().cursor,
+      ...(images === undefined ? {} : { images }),
+    }
+  }
+  /** Restore one undo/stash snapshot: text, cursor and the attached image map together. */
+  const applyDraftSnapshot = (snapshot: DraftSnapshot): void => {
+    imageStore.current = snapshot.images === undefined ? new Map() : new Map(snapshot.images)
+    setDraft(snapshot.value, snapshot.cursor)
+  }
   /** Draft texts whose folded-paste payloads pruning must retain. */
   const retainedDraftValues = (): string[] => {
     const values = undoStack.current.referencedValues()
@@ -1012,10 +1074,18 @@ export function App({
   const prunePasteStore = (value: string = ui.get().input): void => {
     pruneUnusedPills(value, pasteStore.current, retainedDraftValues())
   }
+  /** Drop attached images whose exact `[Image #N]` token no longer sits in the live draft. */
+  const pruneImageStore = (value: string = ui.get().input): void => {
+    pruneUnusedImages(value, imageStore.current)
+  }
   /** Drop every folded paste not needed by the undo stack or stashed draft. */
   const clearPasteStore = (): void => {
     draftPills.current = undefined
     pruneUnusedPills('', pasteStore.current, retainedDraftValues())
+  }
+  const clearImageStore = (): void => {
+    draftImages.current = undefined
+    imageStore.current = new Map()
   }
   /**
    * Move the pill allocator past every `#N` any pill-shaped token in `text` names.
@@ -1029,6 +1099,12 @@ export function App({
     if (!isPasteId(nextPasteId.current)) nextPasteId.current = 1
     const highest = highestPasteIdIn(text)
     if (highest >= nextPasteId.current) nextPasteId.current = nextPasteIdAfter(highest)
+  }
+  /** Move the image-pill allocator past every `[Image #N]` token in `text`. */
+  const bumpImageIdPast = (text: string): void => {
+    if (!isPasteId(nextImageId.current)) nextImageId.current = 1
+    const highest = highestImageIdIn(text)
+    if (highest >= nextImageId.current) nextImageId.current = nextPasteIdAfter(highest)
   }
   // One transcript memo for this mount: the 50 ms activity tick reuses the whole
   // render, and a new item only re-renders from the last completed turn on.
@@ -1191,18 +1267,31 @@ export function App({
     // The live cursor tells whether a history browse is in progress, synchronously: a switch
     // landing in the same chunk as `↑` still puts the stashed draft and its pastes back.
     let composer = ui.get().input
+    let composerRestored = false
     if (ui.get().historyIndex !== null) {
       const restoredPills = draftPills.current ?? new Map<number, string>()
       pasteStore.current = restoredPills
+      imageStore.current = draftImages.current ?? new Map()
       composer = draft.current
+      composerRestored = true
       updateHistoryIndex(null)
-      setDraft(composer)
     }
     draft.current = ''
     draftPills.current = undefined
+    draftImages.current = undefined
     // Undo history and a stashed draft belong to the session being left.
     undoStack.current.clear()
     stashedDraft.current = undefined
+    // Pending composer images belong to the session being left: strip their exact pill
+    // tokens from any surviving draft text so no `[Image #N]` token is left dangling.
+    const beforeStrip = composer
+    composer = stripImagePills(beforeStrip, imageStore.current)
+    imageStore.current = new Map()
+    nextImageId.current = 1
+    bumpImageIdPast(composer)
+    if (composerRestored || composer !== beforeStrip) {
+      setDraft(composer, composerRestored ? composer.length : Math.min(ui.get().cursor, composer.length))
+    }
     // A folded paste still sitting in the composer keeps its stored text across the switch:
     // prune only the entries no live pill token refers to instead of clearing the whole store.
     prunePasteStore(composer)
@@ -1498,6 +1587,8 @@ export function App({
         clearPasteStore()
         setDraft(result.text)
         prunePasteStore(result.text)
+        pruneImageStore(result.text)
+        draftImages.current = undefined
         setMenuDismissed(false)
         setMentionDismissed(false)
         updateHistoryIndex(null)
@@ -2104,6 +2195,8 @@ export function App({
       setPicker(undefined)
       clearPasteStore()
       bumpPasteIdPast(row.value)
+      clearImageStore()
+      bumpImageIdPast(row.value)
       setDraft(row.value)
       updateHistoryIndex(null)
       setMenuDismissed(true)
@@ -2147,6 +2240,8 @@ export function App({
           // A recovered prompt is plain text: no live folded paste may splice into it.
           clearPasteStore()
           bumpPasteIdPast(choice.text)
+          clearImageStore()
+          bumpImageIdPast(choice.text)
           setDraft(choice.text)
           updateHistoryIndex(null)
           setMenuDismissed(true)
@@ -2541,14 +2636,17 @@ export function App({
   /** Esc/Ctrl+C draft clear: remember it in history, as an undo point and keep its pastes. */
   const clearDraftWithUndo = (): void => {
     const before = draftSnapshot()
-    if (before.value.length > 0) {
+    if (before.value.length > 0 || imageStore.current.size > 0) {
       undoStack.current.record(before)
       // History keeps what the draft really said: a folded paste expands before it is
       // saved, and the cleared draft takes its folded pastes with it.
-      remember(expandPastePills(before.value, pasteStore.current))
+      const remembered = expandPastePills(stripImagePills(before.value, imageStore.current), pasteStore.current).trim()
+      if (remembered.length > 0) remember(remembered)
     }
     clearPasteStore()
+    clearImageStore()
     setDraft('', 0)
+    nextImageId.current = 1
     prunePasteStore('')
     showFlash('Cleared · ↑ brings it back', 2)
   }
@@ -2557,8 +2655,12 @@ export function App({
     // A folded paste submits its verbatim text: the pill is only what the prompt shows.
     // Expanding first means `/`, `!`, history and the model all see the real text.
     const expanded = expandPastePills(text, pasteStore.current)
-    const trimmed = expanded.trim()
-    if (trimmed.length === 0) return
+    // Attached image pills become inline content blocks; the tokens themselves never leak
+    // into the prompt text. An image-only draft still submits.
+    const attachedImages = promptImagesInDraft(expanded, imageStore.current)
+    const trimmed = stripImagePills(expanded, imageStore.current).trim()
+    const hasImages = attachedImages.length > 0
+    if (trimmed.length === 0 && !hasImages) return
     // A leading slash command, resolved once: `/quit` (and its `/exit` alias) is always
     // honoured below, even while a session switch is in flight — a switch that hangs must
     // never trap the user in the UI.
@@ -2616,12 +2718,16 @@ export function App({
     // expanded are dropped, and a stashed draft returns to the now-empty composer so the
     // user can keep writing it immediately.
     draftPills.current = undefined
+    draftImages.current = undefined
     clearHint()
     undoStack.current.clear()
     const restoredDraft = restoreStashedAfterSubmit(stashedDraft.current, { value: '', cursor: 0 })
     stashedDraft.current = restoredDraft.stash
-    setDraft(restoredDraft.draft.value, restoredDraft.draft.cursor)
+    applyDraftSnapshot(restoredDraft.draft)
+    nextImageId.current = 1
+    bumpImageIdPast(restoredDraft.draft.value)
     prunePasteStore(restoredDraft.draft.value)
+    pruneImageStore(restoredDraft.draft.value)
     setMenuDismissed(false)
     setMentionDismissed(false)
     updateHistoryIndex(null)
@@ -2675,9 +2781,9 @@ export function App({
       startLocalShell(cmd)
       return
     }
-    remember(trimmed)
-    if (liveBusy) void controller.steer(trimmed)
-    else void controller.submit(trimmed)
+    if (trimmed.length > 0) remember(trimmed)
+    if (liveBusy) void controller.steer(trimmed, hasImages ? attachedImages : undefined)
+    else void controller.submit(trimmed, true, undefined, hasImages ? attachedImages : undefined)
   }
 
   /**
@@ -2695,7 +2801,9 @@ export function App({
     // then Enter, two pastes), and the second must transform the first one's result.
     const base = ui.get().input
     const caretAt = ui.get().cursor
+    const baseImages = imageStore.current.size > 0 ? new Map(imageStore.current) : undefined
     const result = transform(base, caretAt)
+    const afterImages = imageStore.current.size > 0 ? new Map(imageStore.current) : undefined
     // Typing (or pasting) the exact text of an issued pill token is literal text, not a
     // second pill: re-key the genuine pill so it keeps its stored paste and the copy stays
     // ordinary characters (never expanded, never deleted atomically). The pre-edit cursor
@@ -2714,13 +2822,22 @@ export function App({
       if (position >= rekey.oldEnd) position += growth
       else if (position > rekey.oldStart) position = Math.min(rekey.start + (position - rekey.oldStart), rekey.end)
     }
-    if (undoMode !== 'none' && (reconciled.value !== base || position !== caretAt)) {
-      const before: DraftSnapshot = { value: base, cursor: caretAt }
-      const after: DraftSnapshot = { value: reconciled.value, cursor: position }
+    if (undoMode !== 'none' && (reconciled.value !== base || position !== caretAt || !sameImageMap(baseImages, afterImages))) {
+      const before: DraftSnapshot = {
+        value: base,
+        cursor: caretAt,
+        ...(baseImages === undefined ? {} : { images: baseImages }),
+      }
+      const after: DraftSnapshot = {
+        value: reconciled.value,
+        cursor: position,
+        ...(afterImages === undefined ? {} : { images: afterImages }),
+      }
       const simpleInsert = insertedText !== undefined
         && result.value === base.slice(0, caretAt) + insertedText + base.slice(caretAt)
         && reconciled.value === result.value
         && position === result.position
+        && sameImageMap(baseImages, afterImages)
       if (undoMode === 'typing' && simpleInsert && insertedText !== undefined) {
         undoStack.current.recordInsert(before, after, insertedText)
       } else {
@@ -2730,8 +2847,10 @@ export function App({
     // A pill the edit removed (or rewrote) leaves its verbatim text behind: drop what the
     // draft, undo history and stashed draft no longer name.
     prunePasteStore(reconciled.value)
+    pruneImageStore(reconciled.value)
     // Editing abandons any history browsing: a stashed draft's pastes are gone for good.
     draftPills.current = undefined
+    draftImages.current = undefined
     setDraft(reconciled.value, position)
     setMenuDismissed(false)
     setMentionDismissed(false)
@@ -2742,11 +2861,97 @@ export function App({
   }
 
   /**
+   * Attach one validated image as an atomic `[Image #N]` pill at the cursor (or replacing
+   * an `@query` range), enforcing the per-turn cap and recording one undo point.
+   */
+  const attachImage = (
+    image: InlineImage,
+    options: { replaceRange?: { start: number; end: number }; flash?: boolean } = {},
+  ): number | undefined => {
+    const currentDraft = ui.get().input
+    const attached = attachedImagesInDraft(currentDraft, imageStore.current)
+    if (attached.length >= MAX_ATTACHED_IMAGES) {
+      showFlash(`Image limit reached (max ${MAX_ATTACHED_IMAGES} per turn)`, 3)
+      return undefined
+    }
+    const taken = (id: number): boolean => {
+      if (imageStore.current.has(id)) return true
+      const token = formatImagePill(id)
+      if (currentDraft.includes(token)) return true
+      if (stashedDraft.current?.value.includes(token) === true) return true
+      if (stashedDraft.current?.images?.has(id) === true) return true
+      if (undoStack.current.referencedValues().some(value => value.includes(token))) return true
+      return false
+    }
+    const picked = allocatePasteId(nextImageId.current, taken)
+    if (picked === undefined) {
+      showFlash('Could not attach image (no free image id)', 3)
+      return undefined
+    }
+    if (!isPasteId(nextImageId.current)) nextImageId.current = 1
+    nextImageId.current = picked.next
+    const before = draftSnapshot()
+    imageStore.current.set(picked.id, image)
+    const token = formatImagePill(picked.id)
+    undoStack.current.record(before)
+    if (options.replaceRange === undefined) {
+      edit((value, position) => insertText(value, position, token), 'none')
+    } else {
+      const { start, end } = options.replaceRange
+      edit((value, position) => {
+        const from = Math.max(0, Math.min(start, value.length))
+        const to = Math.max(from, Math.min(end, value.length))
+        return { value: value.slice(0, from) + token + value.slice(to), position: from + token.length }
+      }, 'none')
+    }
+    if (options.flash !== false) showFlash(`Attached ${token}`, 2)
+    return picked.id
+  }
+
+  /** Ctrl+V / Alt+V: read the clipboard off the event loop, guarded against overlap. */
+  const triggerClipboardImage = (): void => {
+    if (clipboardReadInFlight.current) return
+    clipboardReadInFlight.current = true
+    const startedSession = controller.getSnapshot().sessionId
+    void (async () => {
+      try {
+        const result = await readClipboardImage()
+        if (isTuiExiting()) return
+        if (controller.getSnapshot().sessionId !== startedSession) return
+        if (!result.ok) {
+          showFlash(result.message.length > 0 ? result.message : 'Clipboard has no image', 4)
+          return
+        }
+        attachImage(result.image)
+      } catch (error) {
+        if (controller.getSnapshot().sessionId === startedSession) {
+          showFlash(`Clipboard image failed: ${typeError(error)}`, 4)
+        }
+      } finally {
+        clipboardReadInFlight.current = false
+      }
+    })()
+  }
+
+  /**
    * Insert pasted text into the prompt. A big multi-line paste collapses into a
    * `[Pasted #N · M lines]` pill whose verbatim text lives in `pasteStore` until the
    * prompt is submitted or handed to `$EDITOR`; anything smaller lands inline.
    */
   const insertPastedText = (pasted: string): void => {
+    // A dropped or bracketed-pasted local image path attaches as `[Image #N]` instead of
+    // raw path text; invalid/oversized files warn without attaching bad data.
+    const cwd = controller.getSnapshot().cwd
+    const droppedPath = resolveDroppedImagePath(pasted, cwd)
+    if (droppedPath !== undefined) {
+      const loaded = loadImageFile(droppedPath, cwd)
+      if (!loaded.ok) {
+        showFlash(`Could not attach image: ${conciseImageLoadMessage(loaded.message)}`, 4)
+        return
+      }
+      attachImage(loaded.image)
+      return
+    }
     if (shouldFoldPaste(pasted)) {
       const lines = countPasteLines(pasted)
       // Never hand out an id whose token the draft already contains as typed text (the pill
@@ -3053,7 +3258,13 @@ export function App({
    * `1 of 23 · ↑↓ for more` footer ran a hidden command. The budget is handed to the
    * renderers, so the painted rows and the hit map come from the same bounded slice.
    */
-  const popupRows = Math.max(1, rows - (activity.length + dockView.length + queueView.length + 2 + 1 + MIN_TRANSCRIPT_ROWS))
+  // An attached-image summary row is part of the composer's row budget, so a popup opened
+  // above a composer carrying images does not overflow the frame by that one row.
+  const composerImageRows = input.length > 0 && attachedImagesInDraft(input, imageStore.current).length > 0 ? 1 : 0
+  const popupRows = Math.max(
+    1,
+    rows - (activity.length + dockView.length + queueView.length + 2 + 1 + composerImageRows + MIN_TRANSCRIPT_ROWS),
+  )
   const menuView = menu.length > 0
     ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities, popupRows)
     : []
@@ -3079,15 +3290,26 @@ export function App({
       while (end < composer.length && !/\s/.test(composer[end] ?? '')) end += 1
       if (composer.slice(end - lineSuffix.length, end) === lineSuffix) replaceEnd = end
     }
+    if (candidate.kind === 'file' && isImagePath(candidate.path)) {
+      const loaded = loadImageFile(candidate.path, controller.getSnapshot().cwd)
+      if (!loaded.ok) {
+        showFlash(`Could not attach image: ${conciseImageLoadMessage(loaded.message)}`, 4)
+        return
+      }
+      attachImage(loaded.image, { replaceRange: { start: token.start, end: replaceEnd } })
+      return
+    }
     const fragment = candidate.kind === 'directory'
       ? `@${candidate.path}/`
       : `@${candidate.path}${lineSuffix} `
     const next = `${composer.slice(0, token.start)}${fragment}${composer.slice(replaceEnd)}`
-    if (next !== composer) undoStack.current.record({ value: composer, cursor: ui.get().cursor })
+    if (next !== composer) undoStack.current.record(draftSnapshot())
     setDraft(next, token.start + fragment.length)
     prunePasteStore(next)
+    pruneImageStore(next)
     updateHistoryIndex(null)
     draftPills.current = undefined
+    draftImages.current = undefined
     setMenuDismissed(false)
     setMentionDismissed(false)
   }
@@ -3132,6 +3354,10 @@ export function App({
    * carrying the cursor — and, with the caret at the end, the newest text — stays visible.
    */
   const inputView: RenderedLine[] = (() => {
+    const composerImages = attachedImagesInDraft(input, imageStore.current)
+    const imageSummary = composerImages.length > 0
+      ? fitText(composerImages.map(entry => formatImageBadge(entry.id, entry.image)).join(' '), Math.max(4, width - 2))
+      : undefined
     const placeholder = state.switching
       ? 'Switching session…'
       : busy
@@ -3150,7 +3376,7 @@ export function App({
     const at = input[cursor]
     const spans: Span[] = []
     let offset = 0
-    for (const segment of segmentTextWithPills(input, pasteStore.current)) {
+    for (const segment of segmentTextWithComposerPills(input, pasteStore.current, imageStore.current)) {
       const start = offset
       const end = offset + segment.text.length
       offset = end
@@ -3178,16 +3404,26 @@ export function App({
     // is left — capped, and leaving the transcript its floor while the frame has room.
     const chrome = activity.length + dockView.length + queueView.length + 1 + 1 + bottomLines.length
     const available = Math.max(1, rows - chrome)
-    const maxRows = Math.max(1, Math.min(MAX_COMPOSER_ROWS, available - MIN_TRANSCRIPT_ROWS))
+    const summaryRows = imageSummary === undefined ? 0 : 1
+    const maxRows = Math.max(1, Math.min(MAX_COMPOSER_ROWS - summaryRows, available - MIN_TRANSCRIPT_ROWS - summaryRows))
     const height = Math.min(wrapped.length, maxRows)
     // Scroll so the caret row is inside the window; at the tail that shows the newest text.
     const first = Math.max(0, Math.min(cursorRow - (height - 1), wrapped.length - height))
-    return wrapped.slice(first, first + height).map((line, index) => ({
+    const draftRows = wrapped.slice(first, first + height).map((line, index) => ({
       spans: [
         { text: first + index === 0 ? '› ' : '  ', ...(first + index === 0 ? { color: 'accent', bold: true } : {}) },
         ...line.spans,
       ],
     }))
+    if (imageSummary !== undefined) {
+      draftRows.push({
+        spans: [
+          { text: '  ', dim: true },
+          { text: imageSummary, color: 'accent' },
+        ],
+      })
+    }
+    return draftRows
   })()
   const pickerOpen = activePicker !== undefined && pickerView !== undefined
   const fixedLines = pickerOpen
@@ -4120,6 +4356,12 @@ export function App({
       }
       return
     }
+    // Clipboard image attach: Ctrl+V / Alt+V (never inside a picker, modal, overlay, help or
+    // search view — those returned above).
+    if ((key.ctrl || key.meta) && chunk.toLowerCase() === 'v') {
+      triggerClipboardImage()
+      return
+    }
     if (fullscreen && key.meta && (key.upArrow || key.downArrow)) { jumpTurn(key.upArrow ? -1 : 1); return }
     if (key.escape && !key.ctrl) {
       clearHint()
@@ -4210,7 +4452,8 @@ export function App({
         // `deleteForward` removes one whole code point and snaps off a surrogate boundary,
         // so Ctrl+D on `😀b` deletes the emoji instead of leaving a lone surrogate behind.
         // A folded paste is one unit here too.
-        edit((value, position) => deleteForwardWithPills(value, position, pasteStore.current))
+        edit((value, position) =>
+          deleteForwardWithComposerPills(value, position, pasteStore.current, imageStore.current))
         return
       }
       quit()
@@ -4296,18 +4539,23 @@ export function App({
         && (liveSnapshot.inFlight === true || liveSnapshot.status === 'running')
       if (liveQueueBusy) {
         // A folded paste queues its verbatim text: the pill is only what the prompt shows.
-        const expanded = expandPastePills(draftText, pasteStore.current).trim()
-        if (expanded.startsWith('/') || expanded.startsWith('!')) {
+        const expanded = expandPastePills(draftText, pasteStore.current)
+        const queuedImages = promptImagesInDraft(expanded, imageStore.current)
+        const clean = stripImagePills(expanded, imageStore.current).trim()
+        if (clean.length === 0 && queuedImages.length === 0) return
+        if (clean.startsWith('/') || clean.startsWith('!')) {
           // A slash command or a local shell command runs right now with Enter: queueing it
           // would hold a command back until the turn ends, or run a shell command later than
           // the user asked. Refuse and leave the draft as it is.
           showFlash('Commands run immediately with Enter', 2)
           return
         }
-        if (controller.enqueuePrompt(expanded)) {
-          remember(expanded)
+        if (controller.enqueuePrompt(clean, queuedImages.length > 0 ? queuedImages : undefined)) {
+          if (clean.length > 0) remember(clean)
           clearPasteStore()
+          clearImageStore()
           setDraft('', 0)
+          nextImageId.current = 1
           setMenuDismissed(false)
           setMentionDismissed(false)
           updateHistoryIndex(null)
@@ -4358,12 +4606,29 @@ export function App({
       const liveQueuedNow = controller.getSnapshot().queuedPrompts ?? []
       if (key.upArrow && draftText.length === 0 && currentHistoryIndex === null && livePopups.mentionToken === undefined
         && liveQueuedNow.length > 0) {
-        const queued = controller.popQueuedPrompt()
+        const popEntry = (controller as Partial<SessionController>).popQueuedPromptEntry
+        const entry = typeof popEntry === 'function' ? popEntry.call(controller) : undefined
+        const queued = typeof popEntry === 'function' ? entry?.text : controller.popQueuedPrompt()
         if (queued !== undefined) {
           const remaining = controller.getSnapshot().queuedPrompts?.length ?? 0
           draft.current = ''
           clearPasteStore()
-          setDraft(queued)
+          clearImageStore()
+          if (entry?.images !== undefined && entry.images.length > 0) {
+            const restored = new Map<number, InlineImage>()
+            const tokens: string[] = []
+            entry.images.forEach((image, index) => {
+              const id = image.id !== undefined && isPasteId(image.id) ? image.id : index + 1
+              if (restored.has(id)) return
+              restored.set(id, image)
+              tokens.push(formatImagePill(id))
+              if (id >= nextImageId.current) nextImageId.current = nextPasteIdAfter(id)
+            })
+            imageStore.current = restored
+            setDraft(queued.length > 0 ? `${queued} ${tokens.join(' ')}` : tokens.join(' '))
+          } else {
+            setDraft(queued)
+          }
           updateHistoryIndex(null)
           setMenuDismissed(false)
           setMentionDismissed(false)
@@ -4382,15 +4647,19 @@ export function App({
           // expand nothing, so the entry is restored/submitted verbatim.
           draft.current = draftText
           draftPills.current = new Map(pasteStore.current)
+          draftImages.current = new Map(imageStore.current)
           pasteStore.current = new Map()
+          imageStore.current = new Map()
           const entry = history[history.length - 1] ?? ''
           bumpPasteIdPast(entry)
+          bumpImageIdPast(entry)
           updateHistoryIndex(history.length - 1)
           setDraft(entry)
         } else {
           const next = Math.max(0, currentHistoryIndex - 1)
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
+          bumpImageIdPast(entry)
           updateHistoryIndex(next)
           setDraft(entry)
         }
@@ -4400,12 +4669,15 @@ export function App({
           // Back down to the draft: its folded pastes return with its text, so the pills
           // still in the composer expand to the pasted blocks they stood for.
           updateHistoryIndex(null)
-          setDraft(draft.current)
           pasteStore.current = draftPills.current ?? new Map()
+          imageStore.current = new Map(draftImages.current ?? new Map())
           draftPills.current = undefined
+          draftImages.current = undefined
+          setDraft(draft.current)
         } else {
           const entry = history[next] ?? ''
           bumpPasteIdPast(entry)
+          bumpImageIdPast(entry)
           updateHistoryIndex(next)
           setDraft(entry)
         }
@@ -4422,11 +4694,16 @@ export function App({
       clearHint()
       if (ui.get().historyIndex !== null) {
         pasteStore.current = draftPills.current ?? pasteStore.current
+        imageStore.current = new Map(draftImages.current ?? imageStore.current)
         draftPills.current = undefined
+        draftImages.current = undefined
         updateHistoryIndex(null)
       }
-      setDraft(snapshot.value, snapshot.cursor)
+      applyDraftSnapshot(snapshot)
       prunePasteStore(snapshot.value)
+      pruneImageStore(snapshot.value)
+      draftPills.current = undefined
+      draftImages.current = undefined
       setMenuDismissed(false)
       setMentionDismissed(false)
       lastEsc.current = undefined
@@ -4435,12 +4712,18 @@ export function App({
     // Word jumps: Alt+←/Ctrl+← and Alt+B back, Alt+→/Ctrl+→ and Alt+F forward. Alt+D
     // deletes the next word (Emacs kill-word). Ink parses CSI 1;3D / 1;5D (and C) into
     // leftArrow/rightArrow with meta/ctrl set, so both encodings arrive through these flags.
-    if (key.leftArrow && (key.meta || key.ctrl)) { setDraft(draftText, moveWordBackward(draftText, caret)); return }
-    if (key.rightArrow && (key.meta || key.ctrl)) { setDraft(draftText, moveWordForward(draftText, caret)); return }
+    if (key.leftArrow && (key.meta || key.ctrl)) {
+      setDraft(draftText, moveWordBackwardWithImagePills(draftText, caret, imageStore.current))
+      return
+    }
+    if (key.rightArrow && (key.meta || key.ctrl)) {
+      setDraft(draftText, moveWordForwardWithImagePills(draftText, caret, imageStore.current))
+      return
+    }
     if (key.meta && !key.ctrl) {
       const lower = chunk.toLowerCase()
-      if (lower === 'b') { setDraft(draftText, moveWordBackward(draftText, caret)); return }
-      if (lower === 'f') { setDraft(draftText, moveWordForward(draftText, caret)); return }
+      if (lower === 'b') { setDraft(draftText, moveWordBackwardWithImagePills(draftText, caret, imageStore.current)); return }
+      if (lower === 'f') { setDraft(draftText, moveWordForwardWithImagePills(draftText, caret, imageStore.current)); return }
       if (lower === 'd') { edit((value, position) => deleteWordForward(value, position)); return }
       if (lower === 's') {
         const result = stashOrSwapDraft(stashedDraft.current, draftSnapshot())
@@ -4453,11 +4736,14 @@ export function App({
         clearHint()
         if (ui.get().historyIndex !== null) {
           pasteStore.current = draftPills.current ?? pasteStore.current
+          imageStore.current = new Map(draftImages.current ?? imageStore.current)
           updateHistoryIndex(null)
         }
         draftPills.current = undefined
-        setDraft(result.draft.value, result.draft.cursor)
+        draftImages.current = undefined
+        applyDraftSnapshot(result.draft)
         prunePasteStore(result.draft.value)
+        pruneImageStore(result.draft.value)
         setMenuDismissed(false)
         setMentionDismissed(false)
         lastEsc.current = undefined
@@ -4476,8 +4762,8 @@ export function App({
     if (key.end) { setDraft(draftText, lineEnd(draftText, caret)); return }
     // Arrow keys step a whole code point: an emoji is two UTF-16 units, and landing between
     // them would leave a lone surrogate in the draft as soon as anything is deleted.
-    if (key.leftArrow) { setDraft(draftText, prevCodePoint(draftText, caret)); return }
-    if (key.rightArrow) { setDraft(draftText, nextCodePoint(draftText, caret)); return }
+    if (key.leftArrow) { setDraft(draftText, prevCursorWithImagePills(draftText, caret, imageStore.current)); return }
+    if (key.rightArrow) { setDraft(draftText, nextCursorWithImagePills(draftText, caret, imageStore.current)); return }
     if (key.ctrl && chunk === 'k') {
       edit((value, position) => killToEndOfLine(value, position))
       return
@@ -4488,13 +4774,15 @@ export function App({
       return
     }
     if (key.backspace) {
-      // A folded paste is deleted as one unit: backspace anywhere in or after the pill
-      // takes the whole `[Pasted #N · M lines]` token, never half of it.
-      edit((value, position) => deleteBackwardWithPills(value, position, pasteStore.current))
+      // A folded paste or image pill is deleted as one unit: backspace anywhere in or
+      // after the pill takes the whole token, never half of it.
+      edit((value, position) =>
+        deleteBackwardWithComposerPills(value, position, pasteStore.current, imageStore.current))
       return
     }
     if (key.delete) {
-      edit((value, position) => deleteForwardWithPills(value, position, pasteStore.current))
+      edit((value, position) =>
+        deleteForwardWithComposerPills(value, position, pasteStore.current, imageStore.current))
       return
     }
     if (key.return) {

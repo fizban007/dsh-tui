@@ -26,6 +26,23 @@ export interface InlineImage {
   label?: string
 }
 
+/** An inline image attached to an interactive prompt, optionally carrying its pill id. */
+export interface PromptImage extends InlineImage {
+  /** Composer pill id (`[Image #id]`), when attached in the TUI. */
+  id?: number
+}
+
+/** One wire image block, in the shape `session/query` `contentBlocks` accepts (matches exec). */
+export interface WireImageBlock {
+  type: 'image'
+  data: string
+  mimeType: ImageMediaType
+  name: string
+}
+
+/** One `session/query` content block: a text block beside inline image blocks. */
+export type PromptContentBlock = { type: 'text'; text: string } | WireImageBlock
+
 /**
  * Size cap for one image (16 MiB): the same ceiling the Flare worker applies to image pins
  * by default (`capabilities.max_image_bytes`).
@@ -50,6 +67,20 @@ export type ImageLoadResult =
   | { ok: false; reason: ImageLoadFailureReason; message: string }
 
 const MAGIC_MISMATCH = 'is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)'
+
+const IMAGE_MEDIA_LABELS: Record<ImageMediaType, string> = {
+  'image/png': 'PNG',
+  'image/jpeg': 'JPEG',
+  'image/webp': 'WebP',
+  'image/gif': 'GIF',
+}
+
+const IMAGE_EXTENSIONS: Record<ImageMediaType, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
 const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const
@@ -316,4 +347,63 @@ export function formatImageSize(bytes: number): string {
   const rounded = scaled >= 100 ? Math.round(scaled) : Number(scaled.toFixed(1))
   const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
   return `${text} ${units[unit] ?? 'TB'}`
+}
+
+/** Human-facing format label (`PNG`, `JPEG`, `WebP`, `GIF`). */
+export function imageMediaLabel(mediaType: ImageMediaType): string {
+  return IMAGE_MEDIA_LABELS[mediaType]
+}
+
+/** File extension for an image media type, without the dot. */
+export function imageExtension(mediaType: ImageMediaType): string {
+  return IMAGE_EXTENSIONS[mediaType]
+}
+
+/** Whether `path` names a supported image extension (the file itself still needs validating). */
+export function isImagePath(path: string): boolean {
+  return IMAGE_EXTENSION.test(path)
+}
+
+/**
+ * One compact badge for a composer chip or a rendered user turn:
+ * `[Image #1 · PNG · 42 KB]` (with the file basename when the image came from a file).
+ */
+export function formatImageBadge(
+  id: number,
+  image: Pick<InlineImage, 'mediaType' | 'bytes' | 'label'>,
+): string {
+  const label = image.label?.trim()
+  const parts = [`Image #${id}`]
+  if (label !== undefined && label.length > 0) parts.push(label)
+  parts.push(imageMediaLabel(image.mediaType), formatImageSize(image.bytes))
+  return `[${parts.join(' · ')}]`
+}
+
+/** The wire `name` of an inline image block: its label, or a media-typed clipboard fallback. */
+export function imageWireName(image: Pick<InlineImage, 'mediaType' | 'label'>): string {
+  const label = image.label?.trim()
+  if (label !== undefined && label.length > 0) return label
+  return `clipboard.${imageExtension(image.mediaType)}`
+}
+
+/**
+ * Build the exact `session/query` `contentBlocks` array used by `dst exec` and the TUI:
+ * a non-empty text block when there is text, followed by validated inline image blocks.
+ * An image-only turn carries just the image blocks.
+ */
+export function buildPromptContentBlocks(
+  text: string,
+  images?: readonly PromptImage[],
+): PromptContentBlock[] {
+  const blocks: PromptContentBlock[] = []
+  if (text.length > 0) blocks.push({ type: 'text', text })
+  for (const image of images ?? []) {
+    blocks.push({
+      type: 'image',
+      data: image.data,
+      mimeType: image.mediaType,
+      name: imageWireName(image),
+    })
+  }
+  return blocks
 }

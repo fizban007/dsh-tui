@@ -137,6 +137,7 @@ Key `dst exec` flags:
   - `!cmd` local shell passthrough (foldable transcript card, `Esc` cancel, never sent to the model)
   - `Ctrl+G` external `$VISUAL`/`$EDITOR` composer with clean TTY suspend/restore
   - Smart paste folding (`[Pasted #N · M lines]` pills that expand verbatim on send and `Ctrl+G`)
+  - Image attachments in the prompt: `Ctrl+V` / `Alt+V` attach a clipboard image (async, non-blocking native reader for Wayland `wl-paste`, X11 `xclip`, macOS `pngpaste`/`osascript`), dropping or bracketed-pasting a local image path attaches it, and `@image.png` completions attach an image file as an atomic `[Image #N]` pill with a compact `[Image #N · PNG · 42 KB]` summary; Enter submits text + image blocks (or an image-only turn) through `session/query` `contentBlocks`, up to 8 images per turn (16 MiB each). Pills survive cursor motion, Backspace/Delete, `Ctrl+Z` undo and `Alt+S` stash/swap; invalid or oversized files warn cleanly instead of attaching.
   - Prompt queueing while busy (`Enter` steers at the next step boundary, `Tab` queues for auto-drain on turn completion, `↑` pops to edit)
   - `/btw <question>` read-only side questions (available mid-turn or idle on both `dsh-tui` and `flare`)
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
@@ -164,6 +165,7 @@ Key `dst exec` flags:
 - `Ctrl+A`/`Home`, `Ctrl+E`/`End`, `Ctrl+K` line editing · `Alt+←`/`Ctrl+←`, `Alt+→`/`Ctrl+→`, `Alt+B`/`Alt+F` word jumps · `Alt+D` delete word forward
 - `Ctrl+W` delete word back · `Ctrl+Z` undo draft (bounded, coalesced typing) · `Alt+S` stash/swap/restore draft (auto-restores a stashed draft after submit) · `Ctrl+G` edit in `$EDITOR`
 - `Ctrl+O` expand/collapse tools & worker traces · `Ctrl+T` expand/collapse thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search
+- `Ctrl+V` / `Alt+V` attach a clipboard image · drop/bracketed-paste a local image path or accept an `@image` mention to attach it as `[Image #N]` (atomic pill; `Ctrl+Z` undo, `Alt+S` stash/restore, 8 per turn, 16 MiB each)
 - `Esc` cancel (`/btw` first; Flare workers interrupt the active tool first, then a second `Esc` stops the turn) · `Esc Esc` on empty idle prompt opens rewind picker
 - `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty
 

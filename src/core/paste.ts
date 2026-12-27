@@ -9,7 +9,16 @@
  *
  * Imports only `./input.js` — no UI or profile dependency, so there is no import cycle.
  */
-import { deleteBackward, deleteForward, type EditResult } from './input.js'
+import {
+  deleteBackward,
+  deleteForward,
+  moveWordBackward,
+  moveWordForward,
+  nextCodePoint,
+  prevCodePoint,
+  type EditResult,
+} from './input.js'
+import type { InlineImage } from './images.js'
 
 /** A paste with this many lines or more folds (more than six lines). */
 export const PASTE_FOLD_MIN_LINES = 7
@@ -382,6 +391,288 @@ export function segmentTextWithPills(
     if (match.start > at) segments.push({ text: value.slice(at, match.start), isPill: false })
     segments.push({ text: match.token, isPill: true })
     at = match.end
+  }
+  if (at < value.length) segments.push({ text: value.slice(at), isPill: false })
+  return segments
+}
+
+// ---- atomic image pills (`[Image #N]`) -------------------------------------------------------- //
+
+/** The exact token an attached image pill renders as in the composer draft. */
+export function formatImagePill(id: number): string {
+  return `[Image #${id}]`
+}
+
+const IMAGE_PILL_SOURCE = '\\[Image #(\\d+)\\]'
+
+/** One active image pill occurrence in a draft: its store id and `[start, end)` offsets. */
+export interface ImagePillMatch {
+  id: number
+  start: number
+  end: number
+  token: string
+}
+
+/**
+ * Every active `[Image #N]` token in `value` whose id is backed by an attached image.
+ *
+ * Like paste pills, matching is anchored to the store and the exact issued token: typed
+ * text that happens to look like `[Image #9]` with no store entry stays ordinary text.
+ */
+export function findImagePills(
+  value: string,
+  store: ReadonlyMap<number, InlineImage>,
+): ImagePillMatch[] {
+  if (value.length === 0 || store.size === 0) return []
+  const matches: ImagePillMatch[] = []
+  const pattern = new RegExp(IMAGE_PILL_SOURCE, 'g')
+  for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+    const id = Number.parseInt(match[1] ?? '', 10)
+    if (!isPasteId(id) || !store.has(id)) continue
+    if (match[0] !== formatImagePill(id)) continue
+    matches.push({ id, start: match.index, end: match.index + match[0].length, token: match[0] })
+  }
+  return matches
+}
+
+/** The highest `#N` named by any image-pill-shaped token in `text`, tracked or not. */
+export function highestImageIdIn(text: string): number {
+  const value = String(text ?? '')
+  if (value.length === 0) return 0
+  let highest = 0
+  const pattern = new RegExp(IMAGE_PILL_SOURCE, 'g')
+  for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+    const id = Number.parseInt(match[1] ?? '', 10)
+    if (isPasteId(id) && id > highest) highest = id
+  }
+  return highest
+}
+
+/** One image currently attached in a draft, in first-token order. */
+export interface AttachedImagePill {
+  id: number
+  image: InlineImage
+  start: number
+  end: number
+}
+
+/** The unique attached images referenced by exact active tokens in `value`, in order. */
+export function attachedImagesInDraft(
+  value: string,
+  store: ReadonlyMap<number, InlineImage>,
+): AttachedImagePill[] {
+  const seen = new Set<number>()
+  const out: AttachedImagePill[] = []
+  for (const match of findImagePills(value, store)) {
+    if (seen.has(match.id)) continue
+    seen.add(match.id)
+    const image = store.get(match.id)
+    if (image === undefined) continue
+    out.push({ id: match.id, image, start: match.start, end: match.end })
+  }
+  return out
+}
+
+/** Delete the stored image whose last active pill token just disappeared. */
+function dropUnreferencedImage(
+  value: string,
+  id: number,
+  store: Map<number, InlineImage>,
+): void {
+  if (findImagePills(value, store).some(match => match.id === id)) return
+  store.delete(id)
+}
+
+/** Backspace treating an active image pill as one atomic unit. */
+export function deleteBackwardWithImagePills(
+  value: string,
+  position: number,
+  store: Map<number, InlineImage>,
+): EditResult {
+  const at = Math.max(0, Math.min(position, value.length))
+  const pill = findImagePills(value, store).find(match => match.start < at && at <= match.end)
+  if (pill !== undefined) {
+    const next = value.slice(0, pill.start) + value.slice(pill.end)
+    dropUnreferencedImage(next, pill.id, store)
+    return { value: next, position: pill.start }
+  }
+  return deleteBackward(value, position)
+}
+
+/** Delete forward treating an active image pill as one atomic unit. */
+export function deleteForwardWithImagePills(
+  value: string,
+  position: number,
+  store: Map<number, InlineImage>,
+): EditResult {
+  const at = Math.max(0, Math.min(position, value.length))
+  const pill = findImagePills(value, store).find(match => match.start <= at && at < match.end)
+  if (pill !== undefined) {
+    const next = value.slice(0, pill.start) + value.slice(pill.end)
+    dropUnreferencedImage(next, pill.id, store)
+    return { value: next, position: pill.start }
+  }
+  return deleteForward(value, position)
+}
+
+/** Combined Backspace: image pills, then paste pills, then one code point. */
+export function deleteBackwardWithComposerPills(
+  value: string,
+  position: number,
+  pasteStore: ReadonlyMap<number, string>,
+  imageStore: Map<number, InlineImage>,
+): EditResult {
+  const at = Math.max(0, Math.min(position, value.length))
+  const imagePill = findImagePills(value, imageStore).find(match => match.start < at && at <= match.end)
+  if (imagePill !== undefined) {
+    const next = value.slice(0, imagePill.start) + value.slice(imagePill.end)
+    dropUnreferencedImage(next, imagePill.id, imageStore)
+    return { value: next, position: imagePill.start }
+  }
+  return deleteBackwardWithPills(value, position, pasteStore)
+}
+
+/** Combined Delete: image pills, then paste pills, then one code point. */
+export function deleteForwardWithComposerPills(
+  value: string,
+  position: number,
+  pasteStore: ReadonlyMap<number, string>,
+  imageStore: Map<number, InlineImage>,
+): EditResult {
+  const at = Math.max(0, Math.min(position, value.length))
+  const imagePill = findImagePills(value, imageStore).find(match => match.start <= at && at < match.end)
+  if (imagePill !== undefined) {
+    const next = value.slice(0, imagePill.start) + value.slice(imagePill.end)
+    dropUnreferencedImage(next, imagePill.id, imageStore)
+    return { value: next, position: imagePill.start }
+  }
+  return deleteForwardWithPills(value, position, pasteStore)
+}
+
+/** Left-arrow step: skip an entire active image pill rather than stepping into it. */
+export function prevCursorWithImagePills(
+  value: string,
+  position: number,
+  store: ReadonlyMap<number, InlineImage>,
+): number {
+  const at = Math.max(0, Math.min(position, value.length))
+  const pill = findImagePills(value, store).find(match => match.start < at && at <= match.end)
+  if (pill !== undefined) return pill.start
+  return prevCodePoint(value, at)
+}
+
+/** Right-arrow step: skip an entire active image pill rather than stepping into it. */
+export function nextCursorWithImagePills(
+  value: string,
+  position: number,
+  store: ReadonlyMap<number, InlineImage>,
+): number {
+  const at = Math.max(0, Math.min(position, value.length))
+  const pill = findImagePills(value, store).find(match => match.start <= at && at < match.end)
+  if (pill !== undefined) return pill.end
+  return nextCodePoint(value, at)
+}
+
+/** Word-backward jump (`Alt+B` / `Alt+←`): treat an active image pill as one unit. */
+export function moveWordBackwardWithImagePills(
+  value: string,
+  position: number,
+  store: ReadonlyMap<number, InlineImage>,
+): number {
+  const at = Math.max(0, Math.min(position, value.length))
+  const current = findImagePills(value, store).find(match => match.start < at && at <= match.end)
+  if (current !== undefined) return current.start
+  const next = moveWordBackward(value, at)
+  const inside = findImagePills(value, store).find(match => match.start < next && next < match.end)
+  return inside === undefined ? next : inside.start
+}
+
+/** Word-forward jump (`Alt+F` / `Alt+→`): treat an active image pill as one unit. */
+export function moveWordForwardWithImagePills(
+  value: string,
+  position: number,
+  store: ReadonlyMap<number, InlineImage>,
+): number {
+  const at = Math.max(0, Math.min(position, value.length))
+  const current = findImagePills(value, store).find(match => match.start <= at && at < match.end)
+  if (current !== undefined) return current.end
+  const next = moveWordForward(value, at)
+  const inside = findImagePills(value, store).find(match => match.start < next && next < match.end)
+  return inside === undefined ? next : inside.end
+}
+
+/** Remove every active image pill token from `value` (used before sending/queueing the text). */
+export function stripImagePills(
+  value: string,
+  store: ReadonlyMap<number, InlineImage>,
+): string {
+  const matches = findImagePills(value, store)
+  if (matches.length === 0) return value
+  let out = ''
+  let at = 0
+  for (const match of matches) {
+    out += value.slice(at, match.start)
+    at = match.end
+  }
+  out += value.slice(at)
+  return out
+}
+
+/**
+ * Drop stored images whose exact token no longer appears in the live draft or any retained
+ * text (`keepValues` carries undo/stash snapshots when callers store text only).
+ */
+export function pruneUnusedImages(
+  value: string,
+  store: Map<number, InlineImage>,
+  keepValues: readonly string[] = [],
+): void {
+  if (store.size === 0) return
+  const used = new Set(findImagePills(value, store).map(match => match.id))
+  for (const kept of keepValues) {
+    for (const match of findImagePills(kept, store)) used.add(match.id)
+  }
+  for (const id of [...store.keys()]) {
+    if (!used.has(id)) store.delete(id)
+  }
+}
+
+/** One composer segment split around both paste and image pills, for styled rendering. */
+export interface ComposerPillSegment {
+  text: string
+  isPill: boolean
+  kind?: 'paste' | 'image'
+  imageId?: number
+}
+
+/** Split a composer draft into plain and pill segments (paste pills and image pills). */
+export function segmentTextWithComposerPills(
+  value: string,
+  pasteStore: ReadonlyMap<number, string>,
+  imageStore: ReadonlyMap<number, InlineImage>,
+): ComposerPillSegment[] {
+  if (value.length === 0) return []
+  const ranges: Array<{ start: number; end: number; kind: 'paste' | 'image'; imageId?: number }> = []
+  for (const match of findPastePills(value, pasteStore)) {
+    ranges.push({ start: match.start, end: match.end, kind: 'paste' })
+  }
+  for (const match of findImagePills(value, imageStore)) {
+    ranges.push({ start: match.start, end: match.end, kind: 'image', imageId: match.id })
+  }
+  if (ranges.length === 0) return [{ text: value, isPill: false }]
+  ranges.sort((left, right) => left.start - right.start)
+  const segments: ComposerPillSegment[] = []
+  let at = 0
+  for (const range of ranges) {
+    if (range.start < at) continue
+    if (range.start > at) segments.push({ text: value.slice(at, range.start), isPill: false })
+    segments.push({
+      text: value.slice(range.start, range.end),
+      isPill: true,
+      kind: range.kind,
+      ...(range.kind === 'image' && range.imageId !== undefined ? { imageId: range.imageId } : {}),
+    })
+    at = range.end
   }
   if (at < value.length) segments.push({ text: value.slice(at), isPill: false })
   return segments

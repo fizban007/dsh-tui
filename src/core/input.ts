@@ -1,4 +1,5 @@
 /** Input editing helpers, following prompt_toolkit's Emacs bindings (FreeHand's editor). */
+import type { InlineImage } from './images.js'
 
 export interface EditResult { value: string; position: number }
 
@@ -209,17 +210,32 @@ export function deleteWordForward(value: string, position: number): EditResult {
 
 // ---- bounded draft undo & stash ---------------------------------------------------------------------------- //
 
-/** One reversible draft state: the text and the cursor offset to restore with it. */
+/**
+ * One reversible draft state: the text, the cursor offset and any attached image pills
+ * (`[Image #N]`) it carries, so undo and stash restore an image with its token.
+ */
 export interface DraftSnapshot {
   value: string
   cursor: number
+  images?: ReadonlyMap<number, InlineImage>
 }
 
 /** Maximum undo snapshots retained; the oldest are dropped first. */
 export const MAX_UNDO_SNAPSHOTS = 50
 
 function sameDraft(a: DraftSnapshot, b: DraftSnapshot): boolean {
-  return a.value === b.value && a.cursor === b.cursor
+  return a.value === b.value && a.cursor === b.cursor && sameImages(a.images, b.images)
+}
+
+function sameImages(
+  a: ReadonlyMap<number, InlineImage> | undefined,
+  b: ReadonlyMap<number, InlineImage> | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  if (a.size !== b.size) return false
+  for (const [id, image] of a) if (b.get(id) !== image) return false
+  return true
 }
 
 function clampSnapshot(snapshot: DraftSnapshot): DraftSnapshot {
@@ -227,7 +243,8 @@ function clampSnapshot(snapshot: DraftSnapshot): DraftSnapshot {
   const cursor = Number.isFinite(snapshot.cursor)
     ? Math.max(0, Math.min(value.length, Math.floor(snapshot.cursor)))
     : value.length
-  return { value, cursor }
+  const images = snapshot.images === undefined ? undefined : new Map(snapshot.images)
+  return { value, cursor, ...(images === undefined ? {} : { images }) }
 }
 
 function codePointLength(text: string): number {
@@ -305,7 +322,7 @@ export class DraftUndoStack {
   undo(): DraftSnapshot | undefined {
     const snapshot = this.entries.pop()
     this.typingEnd = undefined
-    return snapshot === undefined ? undefined : { value: snapshot.value, cursor: snapshot.cursor }
+    return snapshot === undefined ? undefined : clampSnapshot(snapshot)
   }
 
   private push(snapshot: DraftSnapshot): void {

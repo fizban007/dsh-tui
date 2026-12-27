@@ -5,12 +5,14 @@ import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import { buildPromptContentBlocks, formatImageBadge, type PromptImage } from '../core/images.js'
 import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
 import type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
   QuestionOption, QuestionResult, ResumeInfo, RewindInfo, RewindTarget, SessionState,
-  SessionStatus, SessionUsage, ShellItem, ThinkingMode, TrunkDraft, Usage, WorkerActivity, WorkerProgress,
+  SessionStatus, SessionUsage, ShellItem, ThinkingMode, TrunkDraft, Usage, UserImageMeta, WorkerActivity,
+  WorkerProgress,
 } from '../core/session.js'
 import { cleanToolOutput, diffsFromMeta, textFromBlocks, type FileDiff } from '../core/tools.js'
 import { turnOutcomeFromReason, type ProgramTurnOutcome } from '../core/programStatus.js'
@@ -56,6 +58,15 @@ export type {
 // re-exported here because callers and tests have always read it from the controller.
 export { BRIDGE_PROTOCOL_VERSION }
 export { VERSION }
+
+/** Image attachment metadata retained by a queued follow-up until it is submitted. */
+export type QueuedPromptImage = PromptImage
+
+/** One poppable queued follow-up: its text and any images it carries. */
+export interface PoppedQueuedPrompt {
+  text: string
+  images?: readonly PromptImage[]
+}
 
 /**
  * Events requested per `session/history` page. A resume walks the pages back to the
@@ -236,6 +247,24 @@ function createQueryTracker(): QueryTracker {
     earlyCommandCompletions: new Set<string>(),
     earlyQueryCompletions: 0,
   }
+}
+
+/** Public image metadata for a rendered user turn, with stable 1-based badge ids. */
+function userImageMeta(images: readonly PromptImage[] | undefined): UserImageMeta[] | undefined {
+  if (images === undefined || images.length === 0) return undefined
+  return images.map((image, index) => ({
+    id: image.id !== undefined && Number.isSafeInteger(image.id) && image.id > 0 ? image.id : index + 1,
+    mediaType: image.mediaType,
+    bytes: image.bytes,
+    ...(image.label === undefined ? {} : { label: image.label }),
+  }))
+}
+
+/** A short turn/title label for an image-only prompt (`[Image #1 · PNG · 42 KB]`). */
+function imagePromptLabel(images: readonly PromptImage[] | undefined): string {
+  const meta = userImageMeta(images)
+  if (meta === undefined) return ''
+  return meta.map(image => formatImageBadge(image.id, image)).join(' ')
 }
 
 /** The session log as `readSessionLog` walks it back from the newest page. */
@@ -494,7 +523,14 @@ export class SessionController {
    * resume/continue has finished; while they wait, an echoed prompt is a pending echo
    * (`pendingEchoIds`), so no renderer commits it to an append-only `<Static>`.
    */
-  private connectingQueue: Array<{ text: string; echo: boolean; display?: string; echoId?: number; mirrored?: boolean }> = []
+  private connectingQueue: Array<{
+    text: string
+    echo: boolean
+    display?: string
+    images?: readonly PromptImage[]
+    echoId?: number
+    mirrored?: boolean
+  }> = []
   /**
    * Startup work registered before the connection attaches (a `--resume <id>` or
    * `-c`/`--continue` resume): `attach()` awaits it before releasing the connecting
@@ -514,7 +550,12 @@ export class SessionController {
    * that drains next appends a user row. `state.queuedPrompts` stays the visible projection
    * of this list (queue strip, `↑` pop, `Esc` clear).
    */
-  private queuedEntries: Array<{ text: string; echo: boolean; display?: string }> = []
+  private queuedEntries: Array<{
+    text: string
+    echo: boolean
+    display?: string
+    images?: readonly PromptImage[]
+  }> = []
   /** The native slash command whose `session/query` is in flight, if any (v0.7.0 Pass 5). */
   private inFlightCommand: InFlightCommand | undefined = undefined
   /**
@@ -910,11 +951,21 @@ export class SessionController {
     }
     // Follow-ups that were mirrored while connecting are already in `queuedEntries` in
     // order; any unmirrored one queued behind the first prompt joins them (v0.6.5 N03).
-    const followUps: Array<{ text: string; echo: boolean; display?: string }> = [...this.queuedEntries]
+    const followUps: Array<{
+      text: string
+      echo: boolean
+      display?: string
+      images?: readonly PromptImage[]
+    }> = [...this.queuedEntries]
     for (let index = 1; index < queue.length; index += 1) {
       const entry = queue[index]
       if (entry === undefined || entry.mirrored === true) continue
-      followUps.push({ text: entry.text, echo: entry.echo, ...(entry.display === undefined ? {} : { display: entry.display }) })
+      followUps.push({
+        text: entry.text,
+        echo: entry.echo,
+        ...(entry.display === undefined ? {} : { display: entry.display }),
+        ...(entry.images === undefined ? {} : { images: entry.images }),
+      })
     }
     // Hand back what the user typed: a mixed-case or aliased native command keeps its own
     // spelling in the restored draft rather than the canonical submission the backend got.
@@ -961,7 +1012,13 @@ export class SessionController {
    * ordered queue instead, keeping its parked state when the queue was parked or the last
    * turn errored — so neither the earlier `restoredDraft` nor this prompt is ever dropped.
    */
-  private preserveRejectedSteer(clean: string): void {
+  private preserveRejectedSteer(clean: string, images?: readonly PromptImage[]): void {
+    if (images !== undefined && images.length > 0) {
+      const shouldPark = this.isQueueParked() || this.lastTurnOutcome === 'error'
+      this.enqueuePrompt(clean, images)
+      if (shouldPark) this.parkQueueForFailedTurn()
+      return
+    }
     const park = this.queuePark
     const startupDraftPending = park.kind === 'startup-failed'
       && !park.adopted && park.restoredDraft !== undefined
@@ -982,7 +1039,12 @@ export class SessionController {
    * `queuedEntries` is the single source of truth for the queue (v0.6.5 review): every
    * mutation goes through here, so there is no second copy to reconcile on read.
    */
-  private setQueuedEntries(entries: Array<{ text: string; echo: boolean; display?: string }>): void {
+  private setQueuedEntries(entries: Array<{
+    text: string
+    echo: boolean
+    display?: string
+    images?: readonly PromptImage[]
+  }>): void {
     this.queuedEntries = entries
     const texts = entries.map(entry => entry.text)
     const current = this.state.queuedPrompts ?? []
@@ -1014,17 +1076,28 @@ export class SessionController {
       text: entry.text,
       echo: entry.echo,
       ...(entry.display === undefined ? {} : { display: entry.display }),
+      ...(entry.images === undefined ? {} : { images: entry.images }),
     })))
     void (async () => {
       const first = queue[0]
       if (first === undefined) return
-      await this.submit(first.text, first.echo, first.display)
+      await this.submit(first.text, first.echo, first.display, first.images)
     })()
   }
 
   /** Hold a prompt or slash command submitted while `state.connecting` was true. */
-  private queueConnectingSubmit(clean: string, echo: boolean, display?: string): void {
-    const entry = { text: clean, echo, ...(display === undefined ? {} : { display }) }
+  private queueConnectingSubmit(
+    clean: string,
+    echo: boolean,
+    display?: string,
+    images?: readonly PromptImage[],
+  ): void {
+    const entry = {
+      text: clean,
+      echo,
+      ...(display === undefined ? {} : { display }),
+      ...(images === undefined ? {} : { images }),
+    }
     if (this.connectingQueue.length > 0) {
       // Anything after the first entry is an ordered follow-up, echoed prompt or native
       // slash command alike (v0.6.5 N03: a `/permission read-only` queued between two
@@ -1039,7 +1112,9 @@ export class SessionController {
       return
     }
     const echoId = echo ? this.nextId++ : undefined
-    if (echoId !== undefined) this.appendPendingEcho(echoId, clean, this.state.sessionId, this.admissionGen, true)
+    if (echoId !== undefined) {
+      this.appendPendingEcho(echoId, clean, this.state.sessionId, this.admissionGen, true, images)
+    }
     this.connectingQueue.push({ ...entry, ...(echoId === undefined ? {} : { echoId }) })
   }
 
@@ -1420,10 +1495,21 @@ export class SessionController {
    * it to an append-only `<Static>`, which the cancellation of the admission could then no
    * longer take back.
    */
-  private appendPendingEcho(id: number, text: string, sessionId: string, admission: number, prompt: boolean): void {
+  private appendPendingEcho(
+    id: number,
+    text: string,
+    sessionId: string,
+    admission: number,
+    prompt: boolean,
+    images?: readonly PromptImage[],
+  ): void {
+    const meta = userImageMeta(images)
     this.pendingEchoes.set(id, { sessionId, admission, prompt })
     this.set({
-      items: [...this.state.items, { id, kind: 'user', text }],
+      items: [
+        ...this.state.items,
+        { id, kind: 'user', text, ...(meta === undefined ? {} : { images: meta }) },
+      ],
       pendingEchoIds: [...this.pendingEchoes.keys()],
     })
   }
@@ -1706,16 +1792,20 @@ export class SessionController {
    * refused, and a prompt raised while a session switch is in flight is refused with the
    * same `switching session` hint `submit` uses — it would belong to a session going away.
    */
-  enqueuePrompt(text: string): boolean {
+  enqueuePrompt(text: string, images?: readonly PromptImage[]): boolean {
     const clean = text.trim()
-    if (clean.length === 0) return false
+    const attached = images !== undefined && images.length > 0 ? [...images] : undefined
+    if (clean.length === 0 && attached === undefined) return false
     if (this.state.switching) {
       this.set({ hint: 'switching session' })
       return false
     }
     // An explicit re-queue releases a parked queue: the user is asking for the drain again.
     this.unparkQueue()
-    this.setQueuedEntries([...this.queuedEntries, { text: clean, echo: true }])
+    this.setQueuedEntries([
+      ...this.queuedEntries,
+      { text: clean, echo: true, ...(attached === undefined ? {} : { images: attached }) },
+    ])
     return true
   }
 
@@ -1723,7 +1813,7 @@ export class SessionController {
    * Pop the most recently queued prompt (`↑` on an empty prompt), so the user edits the one
    * they just queued. Returns `undefined` when nothing is queued.
    */
-  popQueuedPrompt(): string | undefined {
+  popQueuedPromptEntry(): PoppedQueuedPrompt | undefined {
     const queued = this.queuedEntries
     if (queued.length === 0) return undefined
     const next = queued[queued.length - 1]
@@ -1738,7 +1828,16 @@ export class SessionController {
       }
     }
     this.setQueuedEntries(queued.slice(0, -1))
-    return next?.text
+    if (next === undefined) return undefined
+    return {
+      text: next.text,
+      ...(next.images === undefined ? {} : { images: next.images }),
+    }
+  }
+
+  /** Pop the newest queued follow-up text (`↑`), dropping its images for the string API. */
+  popQueuedPrompt(): string | undefined {
+    return this.popQueuedPromptEntry()?.text
   }
 
   /** Drop every parked queued prompt (`Esc` on an idle empty prompt). Returns how many went. */
@@ -1776,6 +1875,7 @@ export class SessionController {
     const nextText = next.text
     const nextEcho = next.echo
     const nextDisplay = next.display
+    const nextImages = next.images
     const targetSessionId = this.state.sessionId
     // Nothing is removed from the queue yet: a turn that starts in between (a completed
     // turn, an idle status and a new running status can arrive in one notification chunk)
@@ -1789,25 +1889,32 @@ export class SessionController {
       // The queue may have been edited (popped, cleared, re-queued) while the microtask
       // waited: only the exact head this drain was scheduled for may be submitted now.
       if (current[0] === undefined || current[0].text !== nextText || current[0].echo !== nextEcho
-        || current[0].display !== nextDisplay) return
+        || current[0].display !== nextDisplay || current[0].images !== nextImages) return
       // A stale `completed` must never drain a second prompt onto the turn starting here.
       this.lastTurnOutcome = undefined
       this.setQueuedEntries(current.slice(1))
       // The head carries its own echo flag (v0.6.5 N03): a queued native slash command
       // runs without appending a user row, exactly as it would if submitted directly.
-      void this.submit(nextText, nextEcho, nextDisplay)
+      void this.submit(nextText, nextEcho, nextDisplay, nextImages)
     })
   }
 
 
-  async submit(text: string, echo = true, display?: string): Promise<void> {
+  async submit(
+    text: string,
+    echo = true,
+    display?: string,
+    images?: readonly PromptImage[],
+  ): Promise<void> {
     const clean = text.trim()
-    if (clean.length === 0) return
+    const attached = images !== undefined && images.length > 0 ? images : undefined
+    if (clean.length === 0 && attached === undefined) return
+    const turnLabel = clean.length > 0 ? clean : imagePromptLabel(attached)
     // The connecting shell is live before `connect()` resolves (v0.6.2 Pass 2 P4): hold the
     // prompt (or slash command) and dispatch it once the connection attaches — after any
     // startup resume/continue — rather than refusing or sending it to an unbound stream.
     if (this.state.connecting) {
-      this.queueConnectingSubmit(clean, echo, display)
+      this.queueConnectingSubmit(clean, echo, display, attached)
       return
     }
     if (this.state.switching) {
@@ -1844,11 +1951,11 @@ export class SessionController {
     // goes out the id stays published as a pending echo, so no renderer commits the row to
     // an append-only `<Static>` it could never take back (Round-3 R21, Round-4 T17).
     const echoId = echo ? this.nextId++ : undefined
-    if (echoId !== undefined) this.appendPendingEcho(echoId, clean, requestSessionId, admission, true)
+    if (echoId !== undefined) this.appendPendingEcho(echoId, clean, requestSessionId, admission, true, attached)
     // The prompt that starts this turn is that turn's label in the rewind picker (review
     // B05). A native command submitted with `echo: false` appends no user message, so its
     // turn starts with no label until a steer gives it one.
-    this.pendingTurnPrompt = echo ? clean : undefined
+    this.pendingTurnPrompt = echo ? turnLabel : undefined
     // A prompt left over from an earlier turn can no longer be answered: settle it
     // so its worker fails closed instead of waiting on a modal nobody is looking at.
     this.cancelApprovals()
@@ -1897,7 +2004,7 @@ export class SessionController {
         this.untrackPendingEcho(echoId)
       }
       this.set(invalidated ? { inFlight: false, stopping: false } : { inFlight: false })
-      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+      if (this.pendingTurnPrompt === turnLabel) this.pendingTurnPrompt = undefined
       if (invalidated && (this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       return
     }
@@ -1905,7 +2012,9 @@ export class SessionController {
     // session with no title yet takes the prompt that actually reached dsh as its label —
     // a prompt an admission invalidated never named the session (Round-4 T17).
     if (echoId !== undefined) this.untrackPendingEcho(echoId)
-    if (echo && this.state.title.length === 0) this.set({ title: clean.replace(/\s+/g, ' ').slice(0, 60) })
+    if (echo && this.state.title.length === 0 && turnLabel.length > 0) {
+      this.set({ title: turnLabel.replace(/\s+/g, ' ').slice(0, 60) })
+    }
     // A native slash command's transcript row is logged here — where it actually dispatches
     // onto the attached session — never while `state.connecting` (v0.6.5 review): a failed
     // startup resume leaves no phantom row, and a successful one logs the command on the
@@ -1923,7 +2032,7 @@ export class SessionController {
     try {
       const receipt = await this.connection.client.request('session/query', {
         sessionId: querySessionId,
-        contentBlocks: [{ type: 'text', text: clean }],
+        contentBlocks: buildPromptContentBlocks(clean, attached),
       })
       // The server has admitted the session/turn: a steer that waited for admission may go.
       pendingAdmission.settle(true)
@@ -2141,12 +2250,14 @@ export class SessionController {
   }
 
   /** Steer the active turn at its next step boundary (or queue a follow-up on stock servers). */
-  async steer(text: string): Promise<void> {
+  async steer(text: string, images?: readonly PromptImage[]): Promise<void> {
     const clean = text.trim()
-    if (clean.length === 0) return
+    const attached = images !== undefined && images.length > 0 ? images : undefined
+    if (clean.length === 0 && attached === undefined) return
+    const turnLabel = clean.length > 0 ? clean : imagePromptLabel(attached)
     // Nobody is running yet on the connecting shell: a steer is a prompt to queue.
     if (this.state.connecting) {
-      this.queueConnectingSubmit(clean, true)
+      this.queueConnectingSubmit(clean, true, undefined, attached)
       return
     }
     if (this.state.switching) {
@@ -2158,11 +2269,11 @@ export class SessionController {
     // steer — and it stays parked when the command fails (an invalid `/permission` value
     // must never let the queued prompt run under the previous preset).
     if (this.inFlightCommand !== undefined) {
-      this.enqueuePrompt(clean)
+      this.enqueuePrompt(clean, attached)
       return
     }
     if (!(this.state.inFlight || this.state.status === 'running')) {
-      await this.submit(clean)
+      await this.submit(clean, true, undefined, attached)
       return
     }
     // A steer can race the capture a just-ended turn left running: wait for it so the
@@ -2176,10 +2287,10 @@ export class SessionController {
     // Written and booked with the echo itself: a steer whose admission a cancel invalidates
     // is removed again, so the renderer must not have committed it (Round-3 R21, Round-4 T17).
     const echoId = this.nextId++
-    this.appendPendingEcho(echoId, clean, steerSessionId, admission, false)
+    this.appendPendingEcho(echoId, clean, steerSessionId, admission, false, attached)
     // A steer belongs to the turn it steers: it only names that turn when nothing else
     // has (a turn started by a native command), so a follow-up never renames it (review B05).
-    if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = clean
+    if (this.pendingTurnPrompt === undefined) this.pendingTurnPrompt = turnLabel
     this.set({ hint: '' })
     /**
      * Drop the steer when its admission was invalidated or its session went away.
@@ -2193,11 +2304,11 @@ export class SessionController {
       }
       const invalidated = admission !== this.admissionGen
       this.removeEchoItem(echoId)
-      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+      if (this.pendingTurnPrompt === turnLabel) this.pendingTurnPrompt = undefined
       if (invalidated) {
         if ((this.state.queuedPrompts?.length ?? 0) > 0) this.parkQueueForFailedTurn()
       } else {
-        this.preserveRejectedSteer(clean)
+        this.preserveRejectedSteer(clean, attached)
       }
       this.untrackPendingEcho(echoId)
       return true
@@ -2217,9 +2328,9 @@ export class SessionController {
         // prompt (clean completion) or as the restored draft (failed turn), never dropped.
         this.removeEchoItem(echoId)
         this.untrackPendingEcho(echoId)
-        if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
-        if (this.lastTurnOutcome === 'completed') await this.submit(clean)
-        else this.preserveRejectedSteer(clean)
+        if (this.pendingTurnPrompt === turnLabel) this.pendingTurnPrompt = undefined
+        if (this.lastTurnOutcome === 'completed') await this.submit(clean, true, undefined, attached)
+        else this.preserveRejectedSteer(clean, attached)
         return
       }
     }
@@ -2236,7 +2347,7 @@ export class SessionController {
     try {
       const receipt = await this.connection.client.request(method, {
         sessionId: this.state.sessionId,
-        contentBlocks: [{ type: 'text', text: clean }],
+        contentBlocks: buildPromptContentBlocks(clean, attached),
       })
       if (asQuery) this.recordQueryReceipt(steerSessionId, receipt)
       this.untrackPendingEcho(echoId)
@@ -2250,10 +2361,10 @@ export class SessionController {
       // turn is already over — so a rejected steer never drops what the user typed.
       this.removeEchoItem(echoId)
       this.untrackPendingEcho(echoId)
-      if (this.pendingTurnPrompt === clean) this.pendingTurnPrompt = undefined
+      if (this.pendingTurnPrompt === turnLabel) this.pendingTurnPrompt = undefined
       this.addNotice(`steer failed: ${message}`, 'err')
-      if (this.state.inFlight || this.state.status === 'running') this.enqueuePrompt(clean)
-      else this.preserveRejectedSteer(clean)
+      if (this.state.inFlight || this.state.status === 'running') this.enqueuePrompt(clean, attached)
+      else this.preserveRejectedSteer(clean, attached)
     }
   }
 

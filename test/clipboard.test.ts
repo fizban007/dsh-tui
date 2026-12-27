@@ -7,7 +7,9 @@ import {
   CLIPBOARD_IMAGE_TIMEOUT_MS,
   detectClipboardTool,
   readClipboardImage,
+  readClipboardImageAsync,
   type ClipboardExec,
+  type ClipboardExecAsync,
   type ClipboardExecOptions,
   type ClipboardExecResult,
 } from '../src/core/clipboard.js'
@@ -447,4 +449,156 @@ describe('clipboard image size, corruption and failure handling', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+describe('readClipboardImageAsync', () => {
+  it('reads and validates Wayland clipboard image bytes through the async runner', async () => {
+    const calls: RecordedCall[] = []
+    const exec: ClipboardExecAsync = async (command, args, options) => {
+      calls.push({ command, args, options })
+      if (args[0] === '--list-types') return ok('text/plain\nimage/png\n')
+      if (args[0] === '--no-newline') return ok(PNG_BYTES)
+      throw new Error(`unexpected arguments: ${args.join(' ')}`)
+    }
+    const result = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { WAYLAND_DISPLAY: 'wayland-0' },
+      findExecutable: command => command === 'wl-paste' ? '/usr/bin/wl-paste' : undefined,
+      exec,
+    })
+    expect(result).toEqual({
+      ok: true,
+      image: {
+        mediaType: 'image/png',
+        data: PNG_BYTES.toString('base64'),
+        bytes: PNG_BYTES.length,
+      },
+    })
+    expect(calls.map(call => call.args)).toEqual([
+      ['--list-types'],
+      ['--no-newline', '--type', 'image/png'],
+    ])
+    expect(calls[0]?.options).toEqual({
+      timeoutMs: CLIPBOARD_IMAGE_TIMEOUT_MS,
+      maxBuffer: CLIPBOARD_IMAGE_MAX_BUFFER,
+    })
+  })
+
+  it('shares X11 MIME preference, no-image and tool-missing routing', async () => {
+    const result = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { DISPLAY: ':0' },
+      findExecutable: command => command === 'xclip' ? '/usr/bin/xclip' : undefined,
+      exec: async (_command, args) => {
+        if (args.includes('TARGETS')) return ok('TARGETS\nUTF8_STRING\nimage/webp\nimage/jpeg\n')
+        if (args.includes('image/jpeg')) return ok(JPEG_BYTES)
+        throw new Error(`unexpected arguments: ${args.join(' ')}`)
+      },
+    })
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.image.mediaType).toBe('image/jpeg')
+
+    const noImage = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { DISPLAY: ':0' },
+      findExecutable: command => command === 'xclip' ? '/usr/bin/xclip' : undefined,
+      exec: async () => ok('TARGETS\ntext/plain\n'),
+    })
+    expect(noImage).toMatchObject({ ok: false, reason: 'no-image' })
+
+    const missing = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { WAYLAND_DISPLAY: 'wayland-0' },
+      findExecutable: () => undefined,
+      exec: async () => ok('image/png\n'),
+    })
+    expect(missing).toMatchObject({ ok: false, reason: 'tool-missing' })
+  })
+
+  it('prefers async pngpaste on macOS and falls back to JXA with temp cleanup', async () => {
+    const pngpaste = await readClipboardImageAsync({
+      platform: 'darwin',
+      env: {},
+      findExecutable: command => command === 'pngpaste' ? '/usr/bin/pngpaste' : undefined,
+      exec: async (_command, args) => {
+        expect(args).toEqual(['-'])
+        return ok(PNG_BYTES)
+      },
+    })
+    expect(pngpaste.ok).toBe(true)
+
+    let target = ''
+    const jxa = await readClipboardImageAsync({
+      platform: 'darwin',
+      env: {},
+      findExecutable: command => command === 'osascript' ? '/usr/bin/osascript' : undefined,
+      exec: async (_command, args) => {
+        expect(args.slice(0, 3)).toEqual(['-l', 'JavaScript', '-e'])
+        expect(args[3]).toContain("ObjC.import('AppKit')")
+        target = args[args.length - 1] ?? ''
+        writeFileSync(target, PNG_BYTES)
+        return ok('ok\n')
+      },
+    })
+    expect(jxa.ok).toBe(true)
+    expect(existsSync(target)).toBe(false)
+    expect(existsSync(dirname(target))).toBe(false)
+  })
+
+  it('rejects oversized, corrupt and failing async clipboard reads cleanly', async () => {
+    const oversized = Buffer.allocUnsafe(MAX_IMAGE_BYTES + 1)
+    PNG_BYTES.copy(oversized)
+    const tooLarge = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { WAYLAND_DISPLAY: 'wayland-0' },
+      findExecutable: command => command === 'wl-paste' ? '/usr/bin/wl-paste' : undefined,
+      exec: async (_command, args) => args[0] === '--list-types' ? ok('image/png\n') : ok(oversized),
+    })
+    expect(tooLarge).toMatchObject({ ok: false, reason: 'too-large' })
+
+    const corrupt = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { DISPLAY: ':0' },
+      findExecutable: command => command === 'xclip' ? '/usr/bin/xclip' : undefined,
+      exec: async (_command, args) => args.includes('TARGETS') ? ok('TARGETS\nimage/png\n') : ok('<html>corrupt</html>'),
+    })
+    expect(corrupt).toMatchObject({ ok: false, reason: 'invalid' })
+
+    const rejected = await readClipboardImageAsync({
+      platform: 'linux',
+      env: { WAYLAND_DISPLAY: 'wayland-0' },
+      findExecutable: command => command === 'wl-paste' ? '/usr/bin/wl-paste' : undefined,
+      exec: async () => { throw new Error('async spawn exploded') },
+    })
+    expect(rejected).toMatchObject({ ok: false, reason: 'error' })
+    if (!rejected.ok) expect(rejected.message).toContain('async spawn exploded')
+  })
+
+  it('uses async spawn without blocking the event loop and bounds a hanging helper', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-clipboard-async-'))
+    try {
+      const script = join(dir, 'wl-paste')
+      writeFileSync(script, '#!/bin/sh\nwhile :; do :; done\n', { mode: 0o755 })
+      let ticks = 0
+      const interval = setInterval(() => { ticks += 1 }, 5)
+      const started = Date.now()
+      try {
+        const result = await readClipboardImageAsync({
+          platform: 'linux',
+          env: { WAYLAND_DISPLAY: 'wayland-0', PATH: dir },
+          timeoutMs: 150,
+        })
+        const elapsed = Date.now() - started
+        expect(result).toMatchObject({ ok: false, reason: 'error' })
+        if (!result.ok) expect(result.message).toMatch(/timed out after 150 ms/)
+        expect(elapsed).toBeLessThan(2000)
+        // The event loop kept ticking while the helper hung: the render loop is not blocked.
+        expect(ticks).toBeGreaterThan(2)
+      } finally {
+        clearInterval(interval)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
 })

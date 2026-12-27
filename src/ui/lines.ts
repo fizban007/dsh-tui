@@ -1,4 +1,5 @@
 /** Log grammar after Microsoft FreeHand (MIT) (`freehand/ui.py`): thread, banded user turns, cards, diffs, receipts. */
+import { formatImageBadge } from '../core/images.js'
 import { diffCounts, diffLines, parseArgs, toolArgSummary, type DiffLine, type FileDiff } from '../core/tools.js'
 import {
   BRAND_NAME, FREEHAND_RAIL, LOGO_WIDTH, PALETTES, logoRowSpans, logoRows, railOf,
@@ -1302,7 +1303,17 @@ function renderUserBlock(block: Extract<TurnBlock, { kind: 'user' }>, ctx: LogCo
   const item = block.item
   const target: ClickTarget = { kind: 'turn', id: item.id, expanded: block.open }
   const out: RenderedLine[] = []
-  const wrapped = wrapParagraphs([{ text: item.text, bold: true }], w - 3)
+  const content: Span[] = []
+  if (item.text.length > 0) content.push({ text: item.text, bold: true })
+  const images = item.images ?? []
+  if (images.length > 0) {
+    if (content.length > 0) content.push({ text: ' ' })
+    content.push({
+      text: images.map(image => formatImageBadge(image.id, image)).join(' '),
+      color: 'accent',
+    })
+  }
+  const wrapped = wrapParagraphs(content.length > 0 ? content : [{ text: '', bold: true }], w - 3)
   wrapped.forEach((line, index) => {
     const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
     const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]

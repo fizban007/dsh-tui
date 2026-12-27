@@ -13,6 +13,7 @@
  * as `unknown`, and consumers that need the profile cast it once.
  */
 import type { ModelRoute } from '../types.js'
+import type { ImageMediaType } from './images.js'
 import type { ProgramTurnOutcome } from './programStatus.js'
 import type { FileDiff } from './tools.js'
 
@@ -45,10 +46,19 @@ export interface SessionSpan {
   strikethrough?: boolean
 }
 
+/** Image metadata carried by a rendered user turn (no base64 payload). */
+export interface UserImageMeta {
+  /** Composer pill id (`[Image #N]`) or the block's 1-based order on replay. */
+  id: number
+  mediaType: ImageMediaType
+  bytes: number
+  label?: string
+}
+
 /** One entry of the transcript: everything the session has shown so far. */
 export type Item =
   | { id: number; kind: 'banner'; profile: string; dshProfile?: string; model: string; effort?: string; provider: string; cwd: string; version: string; dshVersion?: string }
-  | { id: number; kind: 'user'; text: string }
+  | { id: number; kind: 'user'; text: string; images?: readonly UserImageMeta[] }
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: SessionSpan[][] }
   | { id: number; kind: 'assistant'; text: string }
@@ -62,6 +72,9 @@ export type Item =
 
 /** One `tool-call` transcript item, as a renderer or a profile lane sees it. */
 export type ToolCallItem = Extract<Item, { kind: 'tool-call' }>
+
+/** One user prompt transcript item. */
+export type UserItem = Extract<Item, { kind: 'user' }>
 
 /** One local `!<command>` shell transcript item (`src/core/shell.ts` runs the command). */
 export type ShellItem = Extract<Item, { kind: 'shell' }>

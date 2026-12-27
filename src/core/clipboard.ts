@@ -7,7 +7,7 @@
  * macOS); detection and command execution are injectable so tests never touch the host
  * PATH or clipboard.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -93,6 +93,13 @@ export type ClipboardExec = (
   options: ClipboardExecOptions,
 ) => ClipboardExecResult
 
+/** Injectable async process runner for clipboard commands. */
+export type ClipboardExecAsync = (
+  command: string,
+  args: readonly string[],
+  options: ClipboardExecOptions,
+) => Promise<ClipboardExecResult> | ClipboardExecResult
+
 /** Injectable options for {@link readClipboardImage}; every platform input is overridable. */
 export interface ClipboardReadOptions {
   platform?: NodeJS.Platform
@@ -103,12 +110,22 @@ export interface ClipboardReadOptions {
   maxBuffer?: number
 }
 
-interface ClipboardContext {
-  findExecutable: (command: string) => string | undefined
-  exec: ClipboardExec
-  timeoutMs: number
-  maxBuffer: number
+/** Injectable options for {@link readClipboardImageAsync}. */
+export interface ClipboardReadAsyncOptions extends Omit<ClipboardReadOptions, 'exec'> {
+  exec?: ClipboardExecAsync
 }
+
+type ClipboardBackend =
+  | { kind: 'failure'; result: ClipboardImageResult }
+  | {
+      kind: 'probe'
+      tool: 'wl-paste' | 'xclip'
+      path: string
+      probeArgs: readonly string[]
+      readArgs: (mime: ImageMediaType) => readonly string[]
+    }
+  | { kind: 'pngpaste'; path: string }
+  | { kind: 'jxa'; path: string }
 
 /**
  * JXA script for the macOS `osascript` fallback: reads the PNG representation on the
@@ -231,6 +248,145 @@ function defaultClipboardExec(
     output.error = `terminated by signal ${result.signal}`
   }
   return output
+}
+
+/**
+ * The async default clipboard runner: `spawn` with a bounded timeout (`SIGKILL` on
+ * expiry) and bounded stdout, so a clipboard read never blocks the Ink render loop or an
+ * active streaming turn.
+ */
+function defaultClipboardExecAsync(
+  command: string,
+  args: readonly string[],
+  options: ClipboardExecOptions,
+  env: NodeJS.ProcessEnv,
+): Promise<ClipboardExecResult> {
+  return new Promise<ClipboardExecResult>(resolve => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (result: ClipboardExecResult): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      resolve(result)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(command, [...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env,
+      })
+    } catch (error) {
+      const code = errorCode(error)
+      finish({
+        ok: false,
+        stdout: Buffer.alloc(0),
+        stderr: '',
+        error: errorMessage(error),
+        ...(code === undefined ? {} : { code }),
+      })
+      return
+    }
+    const chunks: Buffer[] = []
+    let stdoutBytes = 0
+    let stderr = ''
+    let overflow = false
+    let timedOut = false
+    const kill = (): void => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+    }
+    child.stdout?.on('error', () => { /* closed stream */ })
+    child.stderr?.on('error', () => { /* closed stream */ })
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      if (settled || overflow) return
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      stdoutBytes += buffer.length
+      if (stdoutBytes > options.maxBuffer) {
+        overflow = true
+        kill()
+        finish({
+          ok: false,
+          stdout: Buffer.concat(chunks),
+          stderr,
+          status: null,
+          error: 'stdout maxBuffer length exceeded',
+          code: 'ENOBUFS',
+        })
+        return
+      }
+      chunks.push(buffer)
+    })
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length >= 64 * 1024) return
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+      stderr += text.slice(0, 64 * 1024 - stderr.length)
+    })
+    child.on('error', (error: Error) => {
+      const code = errorCode(error)
+      finish({
+        ok: false,
+        stdout: Buffer.concat(chunks),
+        stderr,
+        status: null,
+        error: error.message,
+        ...(code === undefined ? {} : { code }),
+      })
+    })
+    child.on('close', (status, signal) => {
+      if (timedOut) {
+        finish({
+          ok: false,
+          stdout: Buffer.concat(chunks),
+          stderr,
+          status: null,
+          error: `${command} timed out after ${options.timeoutMs} ms`,
+          code: 'ETIMEDOUT',
+          timedOut: true,
+        })
+        return
+      }
+      if (overflow) {
+        finish({
+          ok: false,
+          stdout: Buffer.concat(chunks),
+          stderr,
+          status,
+          error: 'stdout maxBuffer length exceeded',
+          code: 'ENOBUFS',
+        })
+        return
+      }
+      const output: ClipboardExecResult = {
+        ok: status === 0,
+        stdout: Buffer.concat(chunks),
+        stderr,
+        status,
+      }
+      if (status === null && signal !== null) output.error = `terminated by signal ${signal}`
+      finish(output)
+    })
+    timer = setTimeout(() => {
+      if (settled) return
+      timedOut = true
+      kill()
+      // Settle even if a wrapper's grandchild still holds the stdout pipe open: the
+      // caller's read is bounded by the timeout, not by a leaked descriptor.
+      finish({
+        ok: false,
+        stdout: Buffer.concat(chunks),
+        stderr,
+        status: null,
+        error: `${command} timed out after ${options.timeoutMs} ms`,
+        code: 'ETIMEDOUT',
+        timedOut: true,
+      })
+    }, options.timeoutMs)
+  })
 }
 
 function toBuffer(value: unknown): Buffer {
@@ -378,140 +534,252 @@ function lookupExecutable(
   return typeof found === 'string' && found.length > 0 ? found : undefined
 }
 
-function readWaylandImage(wlPaste: string, ctx: ClipboardContext): ClipboardImageResult {
-  const probe = ctx.exec(wlPaste, ['--list-types'], { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer })
-  const probed = probeMime('wl-paste', probe, ctx.timeoutMs, ctx.maxBuffer)
-  if (!probed.ok) return probed.result
-  const read = ctx.exec(
-    wlPaste,
-    ['--no-newline', '--type', probed.mime],
-    { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer },
-  )
-  return interpretImageRead('wl-paste', read, ctx.timeoutMs, ctx.maxBuffer)
+const WAYLAND_PROBE_ARGS = ['--list-types'] as const
+const X11_PROBE_ARGS = ['-selection', 'clipboard', '-t', 'TARGETS', '-o'] as const
+
+function waylandReadArgs(mime: ImageMediaType): readonly string[] {
+  return ['--no-newline', '--type', mime]
 }
 
-function readX11Image(xclip: string, ctx: ClipboardContext): ClipboardImageResult {
-  const probe = ctx.exec(
-    xclip,
-    ['-selection', 'clipboard', '-t', 'TARGETS', '-o'],
-    { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer },
-  )
-  const probed = probeMime('xclip', probe, ctx.timeoutMs, ctx.maxBuffer)
-  if (!probed.ok) return probed.result
-  const read = ctx.exec(
-    xclip,
-    ['-selection', 'clipboard', '-t', probed.mime, '-o'],
-    { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer },
-  )
-  return interpretImageRead('xclip', read, ctx.timeoutMs, ctx.maxBuffer)
+function x11ReadArgs(mime: ImageMediaType): readonly string[] {
+  return ['-selection', 'clipboard', '-t', mime, '-o']
 }
 
-function readMacPngpaste(pngpaste: string, ctx: ClipboardContext): ClipboardImageResult {
-  const result = ctx.exec(pngpaste, ['-'], { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer })
-  return interpretImageRead('pngpaste', result, ctx.timeoutMs, ctx.maxBuffer)
+function jxaArgs(target: string): readonly string[] {
+  return ['-l', 'JavaScript', '-e', JXA_CLIPBOARD_IMAGE_SCRIPT, target]
 }
 
-function readMacJxa(osascript: string, ctx: ClipboardContext): ClipboardImageResult {
+/** The same platform routing for the sync and async readers. */
+function selectBackend(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  findExecutable: (command: string) => string | undefined,
+): ClipboardBackend {
+  if (platform === 'darwin') {
+    const pngpaste = lookupExecutable(findExecutable, 'pngpaste')
+    if (pngpaste !== undefined) return { kind: 'pngpaste', path: pngpaste }
+    const osascript = lookupExecutable(findExecutable, 'osascript')
+    if (osascript !== undefined) return { kind: 'jxa', path: osascript }
+    return {
+      kind: 'failure',
+      result: failure('tool-missing', 'neither pngpaste nor osascript found on PATH'),
+    }
+  }
+  if (platform !== 'linux') {
+    return {
+      kind: 'failure',
+      result: failure('tool-missing', `clipboard image reading is not supported on ${platform}`),
+    }
+  }
+  const waylandDisplay = (env.WAYLAND_DISPLAY ?? '').trim()
+  const xDisplay = (env.DISPLAY ?? '').trim()
+  const waylandBackend = (path: string): ClipboardBackend => ({
+    kind: 'probe',
+    tool: 'wl-paste',
+    path,
+    probeArgs: WAYLAND_PROBE_ARGS,
+    readArgs: waylandReadArgs,
+  })
+  const x11Backend = (path: string): ClipboardBackend => ({
+    kind: 'probe',
+    tool: 'xclip',
+    path,
+    probeArgs: X11_PROBE_ARGS,
+    readArgs: x11ReadArgs,
+  })
+  if (waylandDisplay.length > 0) {
+    const wlPaste = lookupExecutable(findExecutable, 'wl-paste')
+    if (wlPaste !== undefined) return waylandBackend(wlPaste)
+    if (xDisplay.length > 0) {
+      const xclip = lookupExecutable(findExecutable, 'xclip')
+      if (xclip !== undefined) return x11Backend(xclip)
+    }
+    return {
+      kind: 'failure',
+      result: failure(
+        'tool-missing',
+        'wl-paste not found on PATH (install wl-clipboard for Wayland clipboard images)',
+      ),
+    }
+  }
+  if (xDisplay.length > 0) {
+    const xclip = lookupExecutable(findExecutable, 'xclip')
+    if (xclip === undefined) {
+      return {
+        kind: 'failure',
+        result: failure('tool-missing', 'xclip not found on PATH (install xclip for X11 clipboard images)'),
+      }
+    }
+    return x11Backend(xclip)
+  }
+  // No display variable: still use an installed tool so test seams and minimal environments
+  // with a working selection owner can be probed, otherwise report the missing helper.
+  const wlPaste = lookupExecutable(findExecutable, 'wl-paste')
+  if (wlPaste !== undefined) return waylandBackend(wlPaste)
+  const xclip = lookupExecutable(findExecutable, 'xclip')
+  if (xclip !== undefined) return x11Backend(xclip)
+  return {
+    kind: 'failure',
+    result: failure('tool-missing', 'no clipboard image tool found on PATH (need wl-paste or xclip)'),
+  }
+}
+
+function evaluateJxaResult(
+  result: ClipboardExecResult,
+  target: string,
+  timeoutMs: number,
+  maxBuffer: number,
+): ClipboardImageResult {
+  if (result.timedOut === true) return failure('error', `osascript timed out after ${timeoutMs} ms`)
+  if (result.code === 'ENOENT') return failure('tool-missing', 'osascript not found on PATH')
+  if (result.code === 'ENOBUFS' || result.stdout.length > maxBuffer) {
+    return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
+  }
+  if (result.error !== undefined) return failure('error', commandFailureMessage('osascript', result))
+  if (isRegularFile(target)) {
+    const loaded = loadImageFile(target)
+    if (loaded.ok) return { ok: true, image: withoutLabel(loaded.image) }
+    if (loaded.reason === 'too-large') {
+      return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
+    }
+    if (loaded.reason === 'empty') return failure('invalid', 'clipboard image is empty')
+    return failure('invalid', 'clipboard image is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)')
+  }
+  const statusText = result.stdout.toString('utf8').trim()
+  const normalized = statusText.toLowerCase()
+  if (result.stdout.length > 0) {
+    const loaded = loadImageBuffer(result.stdout)
+    if (loaded.ok) return { ok: true, image: withoutLabel(loaded.image) }
+    if (loaded.reason === 'too-large') {
+      return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
+    }
+    if (normalized === '' || normalized === 'ok') {
+      return result.ok
+        ? failure('no-image', 'clipboard has no image')
+        : failure('error', commandFailureMessage('osascript', result))
+    }
+    if (normalized.includes('no-image')) return failure('no-image', 'clipboard has no image')
+    if (normalized.includes('write-failed')) return failure('error', 'osascript could not write the clipboard image')
+    if (!result.ok) return failure('error', commandFailureMessage('osascript', result))
+    return failure('invalid', 'clipboard image is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)')
+  }
+  if (!result.ok) return failure('error', commandFailureMessage('osascript', result))
+  if (normalized.includes('no-image')) return failure('no-image', 'clipboard has no image')
+  if (normalized.includes('write-failed')) return failure('error', 'osascript could not write the clipboard image')
+  return failure('no-image', 'clipboard has no image')
+}
+
+function runJxaSync(
+  osascript: string,
+  exec: ClipboardExec,
+  timeoutMs: number,
+  maxBuffer: number,
+): ClipboardImageResult {
   let dir: string | undefined
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-clipboard-'))
     const target = join(dir, 'clipboard.png')
-    const result = ctx.exec(
-      osascript,
-      ['-l', 'JavaScript', '-e', JXA_CLIPBOARD_IMAGE_SCRIPT, target],
-      { timeoutMs: ctx.timeoutMs, maxBuffer: ctx.maxBuffer },
-    )
-    if (result.timedOut === true) return failure('error', `osascript timed out after ${ctx.timeoutMs} ms`)
-    if (result.code === 'ENOENT') return failure('tool-missing', 'osascript not found on PATH')
-    if (result.code === 'ENOBUFS' || result.stdout.length > ctx.maxBuffer) {
-      return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
-    }
-    if (result.error !== undefined) return failure('error', commandFailureMessage('osascript', result))
-    if (isRegularFile(target)) {
-      const loaded = loadImageFile(target)
-      if (loaded.ok) return { ok: true, image: withoutLabel(loaded.image) }
-      if (loaded.reason === 'too-large') {
-        return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
-      }
-      if (loaded.reason === 'empty') return failure('invalid', 'clipboard image is empty')
-      return failure('invalid', 'clipboard image is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)')
-    }
-    const statusText = result.stdout.toString('utf8').trim()
-    const normalized = statusText.toLowerCase()
-    if (result.stdout.length > 0) {
-      const loaded = loadImageBuffer(result.stdout)
-      if (loaded.ok) return { ok: true, image: withoutLabel(loaded.image) }
-      if (loaded.reason === 'too-large') {
-        return failure('too-large', `clipboard image is too large (limit ${MAX_IMAGE_BYTES} bytes)`)
-      }
-      if (normalized === '' || normalized === 'ok') {
-        return result.ok
-          ? failure('no-image', 'clipboard has no image')
-          : failure('error', commandFailureMessage('osascript', result))
-      }
-      if (normalized.includes('no-image')) return failure('no-image', 'clipboard has no image')
-      if (normalized.includes('write-failed')) return failure('error', 'osascript could not write the clipboard image')
-      if (!result.ok) return failure('error', commandFailureMessage('osascript', result))
-      return failure('invalid', 'clipboard image is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)')
-    }
-    if (!result.ok) return failure('error', commandFailureMessage('osascript', result))
-    if (normalized.includes('no-image')) return failure('no-image', 'clipboard has no image')
-    if (normalized.includes('write-failed')) return failure('error', 'osascript could not write the clipboard image')
-    return failure('no-image', 'clipboard has no image')
+    const result = exec(osascript, jxaArgs(target), { timeoutMs, maxBuffer })
+    return evaluateJxaResult(result, target, timeoutMs, maxBuffer)
   } catch (error) {
     return failure('error', `clipboard image read failed: ${errorMessage(error)}`)
   } finally {
-    if (dir !== undefined) {
-      try {
-        rmSync(dir, { recursive: true, force: true })
-      } catch {
-        /* best effort: a temp dir removal failure never blocks the result */
-      }
-    }
+    cleanupTempDir(dir)
   }
 }
 
-function readMacClipboardImage(ctx: ClipboardContext): ClipboardImageResult {
-  const pngpaste = lookupExecutable(ctx.findExecutable, 'pngpaste')
-  if (pngpaste !== undefined) return readMacPngpaste(pngpaste, ctx)
-  const osascript = lookupExecutable(ctx.findExecutable, 'osascript')
-  if (osascript === undefined) return failure('tool-missing', 'neither pngpaste nor osascript found on PATH')
-  return readMacJxa(osascript, ctx)
+async function runJxaAsync(
+  osascript: string,
+  exec: ClipboardExecAsync,
+  timeoutMs: number,
+  maxBuffer: number,
+): Promise<ClipboardImageResult> {
+  let dir: string | undefined
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dsh-tui-clipboard-'))
+    const target = join(dir, 'clipboard.png')
+    const result = await exec(osascript, jxaArgs(target), { timeoutMs, maxBuffer })
+    return evaluateJxaResult(result, target, timeoutMs, maxBuffer)
+  } catch (error) {
+    return failure('error', `clipboard image read failed: ${errorMessage(error)}`)
+  } finally {
+    cleanupTempDir(dir)
+  }
 }
 
-function readUnixClipboardImage(ctx: ClipboardContext, env: NodeJS.ProcessEnv): ClipboardImageResult {
-  const waylandDisplay = (env.WAYLAND_DISPLAY ?? '').trim()
-  const xDisplay = (env.DISPLAY ?? '').trim()
-  if (waylandDisplay.length > 0) {
-    const wlPaste = lookupExecutable(ctx.findExecutable, 'wl-paste')
-    if (wlPaste !== undefined) return readWaylandImage(wlPaste, ctx)
-    if (xDisplay.length > 0) {
-      const xclip = lookupExecutable(ctx.findExecutable, 'xclip')
-      if (xclip !== undefined) return readX11Image(xclip, ctx)
-    }
-    return failure(
-      'tool-missing',
-      'wl-paste not found on PATH (install wl-clipboard for Wayland clipboard images)',
-    )
+function cleanupTempDir(dir: string | undefined): void {
+  if (dir === undefined) return
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {
+    /* best effort: a temp dir removal failure never blocks the result */
   }
-  if (xDisplay.length > 0) {
-    const xclip = lookupExecutable(ctx.findExecutable, 'xclip')
-    if (xclip === undefined) {
-      return failure('tool-missing', 'xclip not found on PATH (install xclip for X11 clipboard images)')
+}
+
+function runBackendSync(
+  backend: ClipboardBackend,
+  exec: ClipboardExec,
+  timeoutMs: number,
+  maxBuffer: number,
+): ClipboardImageResult {
+  switch (backend.kind) {
+    case 'failure':
+      return backend.result
+    case 'probe': {
+      const probe = exec(backend.path, backend.probeArgs, { timeoutMs, maxBuffer })
+      const probed = probeMime(backend.tool, probe, timeoutMs, maxBuffer)
+      if (!probed.ok) return probed.result
+      const read = exec(backend.path, backend.readArgs(probed.mime), { timeoutMs, maxBuffer })
+      return interpretImageRead(backend.tool, read, timeoutMs, maxBuffer)
     }
-    return readX11Image(xclip, ctx)
+    case 'pngpaste': {
+      const result = exec(backend.path, ['-'], { timeoutMs, maxBuffer })
+      return interpretImageRead('pngpaste', result, timeoutMs, maxBuffer)
+    }
+    case 'jxa':
+      return runJxaSync(backend.path, exec, timeoutMs, maxBuffer)
   }
-  // No display variable: still use an installed tool so test seams and minimal environments
-  // with a working selection owner can be probed, otherwise report the missing helper.
-  const wlPaste = lookupExecutable(ctx.findExecutable, 'wl-paste')
-  if (wlPaste !== undefined) return readWaylandImage(wlPaste, ctx)
-  const xclip = lookupExecutable(ctx.findExecutable, 'xclip')
-  if (xclip !== undefined) return readX11Image(xclip, ctx)
-  return failure('tool-missing', 'no clipboard image tool found on PATH (need wl-paste or xclip)')
+}
+
+async function runBackendAsync(
+  backend: ClipboardBackend,
+  exec: ClipboardExecAsync,
+  timeoutMs: number,
+  maxBuffer: number,
+): Promise<ClipboardImageResult> {
+  switch (backend.kind) {
+    case 'failure':
+      return backend.result
+    case 'probe': {
+      const probe = await exec(backend.path, backend.probeArgs, { timeoutMs, maxBuffer })
+      const probed = probeMime(backend.tool, probe, timeoutMs, maxBuffer)
+      if (!probed.ok) return probed.result
+      const read = await exec(backend.path, backend.readArgs(probed.mime), { timeoutMs, maxBuffer })
+      return interpretImageRead(backend.tool, read, timeoutMs, maxBuffer)
+    }
+    case 'pngpaste': {
+      const result = await exec(backend.path, ['-'], { timeoutMs, maxBuffer })
+      return interpretImageRead('pngpaste', result, timeoutMs, maxBuffer)
+    }
+    case 'jxa':
+      return await runJxaAsync(backend.path, exec, timeoutMs, maxBuffer)
+  }
+}
+
+function resolveTimeout(raw: number | undefined): number {
+  return raw !== undefined && Number.isFinite(raw) && raw > 0
+    ? Math.floor(raw)
+    : CLIPBOARD_IMAGE_TIMEOUT_MS
+}
+
+function resolveMaxBuffer(raw: number | undefined): number {
+  return raw !== undefined && Number.isFinite(raw) && raw > 0
+    ? Math.floor(raw)
+    : CLIPBOARD_IMAGE_MAX_BUFFER
 }
 
 /**
- * Read one validated image from the system clipboard.
+ * Read one validated image from the system clipboard (synchronous `spawnSync` runner).
  *
  * Never throws: every failure is a `{ ok: false, reason, message }` result. Each command
  * runs under a bounded timeout and `maxBuffer`, so a wedged or oversized clipboard helper
@@ -535,16 +803,51 @@ export function readClipboardImage(options: ClipboardReadOptions = {}): Clipboar
       }
       return normalizeExecResult(raw)
     }
-    const timeoutMs = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-      ? Math.floor(options.timeoutMs)
-      : CLIPBOARD_IMAGE_TIMEOUT_MS
-    const maxBuffer = options.maxBuffer !== undefined && Number.isFinite(options.maxBuffer) && options.maxBuffer > 0
-      ? Math.floor(options.maxBuffer)
-      : CLIPBOARD_IMAGE_MAX_BUFFER
-    const ctx: ClipboardContext = { findExecutable, exec, timeoutMs, maxBuffer }
-    if (platform === 'darwin') return readMacClipboardImage(ctx)
-    if (platform === 'linux') return readUnixClipboardImage(ctx, env)
-    return failure('tool-missing', `clipboard image reading is not supported on ${platform}`)
+    const timeoutMs = resolveTimeout(options.timeoutMs)
+    const maxBuffer = resolveMaxBuffer(options.maxBuffer)
+    const backend = selectBackend(platform, env, findExecutable)
+    return runBackendSync(backend, exec, timeoutMs, maxBuffer)
+  } catch (error) {
+    return failure('error', `clipboard image read failed: ${errorMessage(error)}`)
+  }
+}
+
+/**
+ * Read one validated image from the system clipboard without blocking the event loop.
+ *
+ * Identical backend routing, MIME preference and `loadImageBuffer` validation to
+ * {@link readClipboardImage}, but the default runner uses async `spawn` with a bounded
+ * timeout (`SIGKILL` escalation) and `maxBuffer`, so the Ink render loop and active
+ * streaming turns stay responsive while the clipboard helper runs.
+ */
+export async function readClipboardImageAsync(
+  options: ClipboardReadAsyncOptions = {},
+): Promise<ClipboardImageResult> {
+  try {
+    const platform = options.platform ?? process.platform
+    const env = options.env ?? process.env
+    const findExecutable = options.findExecutable
+      ?? ((command: string) => findExecutableOnPath(command, env, platform))
+    const baseExec: ClipboardExecAsync = options.exec
+      ?? ((command, args, execOptions) => defaultClipboardExecAsync(command, args, execOptions, env))
+    const exec: ClipboardExecAsync = async (command, args, execOptions) => {
+      try {
+        return normalizeExecResult(await baseExec(command, args, execOptions))
+      } catch (error) {
+        const code = errorCode(error)
+        return {
+          ok: false,
+          stdout: Buffer.alloc(0),
+          stderr: '',
+          error: errorMessage(error),
+          ...(code === undefined ? {} : { code }),
+        }
+      }
+    }
+    const timeoutMs = resolveTimeout(options.timeoutMs)
+    const maxBuffer = resolveMaxBuffer(options.maxBuffer)
+    const backend = selectBackend(platform, env, findExecutable)
+    return await runBackendAsync(backend, exec, timeoutMs, maxBuffer)
   } catch (error) {
     return failure('error', `clipboard image read failed: ${errorMessage(error)}`)
   }

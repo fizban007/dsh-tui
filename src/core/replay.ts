@@ -1,7 +1,8 @@
 /** Convert persisted dsh session events into transcript items for resume replay. */
 import { cleanToolOutput, diffsFromMeta, textFromBlocks } from './tools.js'
 import { reasoningTitle } from '../ui/text.js'
-import type { Item, SessionUsage } from './session.js'
+import type { ImageMediaType } from './images.js'
+import type { Item, SessionUsage, UserImageMeta } from './session.js'
 
 export const COMPACTION_NOTICE = 'Context compacted · earlier turns summarized for the model'
 
@@ -45,6 +46,60 @@ export function countTurnEnds(events: readonly unknown[]): number {
 
 function record(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
+}
+
+const IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+])
+
+function imageMediaType(value: unknown): ImageMediaType | undefined {
+  return typeof value === 'string' && IMAGE_MEDIA_TYPES.has(value) ? value as ImageMediaType : undefined
+}
+
+function base64ByteLength(value: unknown): number {
+  if (typeof value !== 'string') return 0
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((value.length * 3) / 4) - padding)
+}
+
+/** User-turn image metadata from a replayed `user/message` block list. */
+function replayUserImages(content: unknown): UserImageMeta[] {
+  if (!Array.isArray(content)) return []
+  const images: UserImageMeta[] = []
+  for (const raw of content) {
+    const block = record(raw)
+    if (block?.type !== 'image') continue
+    const attachment = record(block.attachment)
+    const source = attachment ?? block
+    const mediaType = imageMediaType(source.mediaType ?? block.mimeType)
+    if (mediaType === undefined) continue
+    const rawBytes = source.bytes ?? block.bytes
+    const bytes = typeof rawBytes === 'number' && Number.isFinite(rawBytes) && rawBytes >= 0
+      ? Math.floor(rawBytes)
+      : base64ByteLength(block.data)
+    const rawLabel = source.name ?? block.name ?? source.label ?? block.label
+    const label = typeof rawLabel === 'string' && rawLabel.trim().length > 0 ? rawLabel.trim() : undefined
+    images.push({
+      id: images.length + 1,
+      mediaType,
+      bytes,
+      ...(label === undefined ? {} : { label }),
+    })
+  }
+  return images
+}
+
+function replayUserText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(raw => {
+      const block = record(raw)
+      return block?.type === 'text' ? String(block.text ?? '') : ''
+    })
+    .filter(text => text.length > 0)
+    .join('\n')
+    .trim()
 }
 
 /**
@@ -297,14 +352,20 @@ export function replayEvents(
         const source = record(data.source)
         const sourceKind = typeof source?.kind === 'string' ? source.kind : 'user'
         if (sourceKind !== 'user') break
-        const text = textFromBlocks(data.content).trim()
-        if (text.length > 0) {
-          if (firstPrompt === undefined) firstPrompt = text.replace(/\s+/g, ' ').slice(0, 80)
+        const text = replayUserText(data.content)
+        const images = replayUserImages(data.content)
+        if (text.length > 0 || images.length > 0) {
+          if (firstPrompt === undefined && text.length > 0) firstPrompt = text.replace(/\s+/g, ' ').slice(0, 80)
           // The turn's label is its FIRST user message: a steered follow-up inside the same
           // turn stays a message of that turn instead of renaming it (review B05).
-          if (pendingTurnPrompt === undefined) pendingTurnPrompt = text
+          if (pendingTurnPrompt === undefined) pendingTurnPrompt = text.length > 0 ? text : (images[0]?.label ?? '')
           const turn = ensureTurn(time)
-          turn.items.push({ id: nextId(), kind: 'user', text })
+          turn.items.push({
+            id: nextId(),
+            kind: 'user',
+            text,
+            ...(images.length > 0 ? { images } : {}),
+          })
           if (compacted) {
             turn.items.push({ id: nextId(), kind: 'notice', text: COMPACTION_NOTICE, style: 'dim' })
             compacted = false
