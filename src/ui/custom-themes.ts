@@ -14,6 +14,7 @@
  * banner = "full"           # full | compact | hidden
  * density = "comfortable"   # comfortable | compact
  * footer = "full"           # full | minimal
+ * notify = "auto"           # auto | off | bel | osc9 | osc777
  *
  * [themes.my-tokyo]
  * name = "My Tokyo"
@@ -36,6 +37,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { parse as parseToml } from 'smol-toml'
 import { configPath } from '../config.js'
+import { NOTIFY_MODES, isNotifyMode, type NotifyMode } from '../core/notify.js'
 import {
   BUILTIN_THEMES,
   PALETTE_TOKEN_KEYS,
@@ -76,7 +78,7 @@ const LAYOUT_ENUMS: Record<'rail' | 'timelineRail' | 'banner' | 'density' | 'foo
 }
 
 const UI_THEME_KEYS = ['theme', 'darkTheme', 'lightTheme'] as const
-const UI_KEYS: readonly string[] = [...UI_THEME_KEYS, ...Object.keys(LAYOUT_ENUMS)]
+const UI_KEYS: readonly string[] = [...UI_THEME_KEYS, 'notify', ...Object.keys(LAYOUT_ENUMS)]
 
 /**
  * The validated `[ui]` defaults of one config file. Theme values are canonical theme ids
@@ -91,6 +93,8 @@ export interface UiDefaults {
   banner?: BannerStyle
   density?: DensityStyle
   footer?: FooterStyle
+  /** Terminal notification mode (`auto` when missing or invalid). */
+  notify?: NotifyMode
 }
 
 /** The result of one lazy theme-config load. */
@@ -358,6 +362,14 @@ function parseUiDefaults(
       case 'footer': ui.footer = value as FooterStyle; break
     }
   }
+  if (rawUi.notify !== undefined) {
+    if (isNotifyMode(rawUi.notify)) {
+      ui.notify = rawUi.notify
+    } else {
+      warnings.push(`config ${file}: ui.notify: must be one of ${NOTIFY_MODES.join(', ')} (got ${JSON.stringify(rawUi.notify)}) — falling back to auto`)
+      ui.notify = 'auto'
+    }
+  }
   return { ui, warnings }
 }
 
@@ -422,6 +434,15 @@ export function loadThemeConfig(env: NodeJS.ProcessEnv = process.env): ThemeConf
     const parsed = parseUiDefaults(doc.ui, registry, file)
     ui = parsed.ui
     warnings.push(...parsed.warnings)
+  }
+  // Accept a top-level `notify = "..."` as a fallback when [ui] did not set one.
+  if (ui.notify === undefined && doc.notify !== undefined) {
+    if (isNotifyMode(doc.notify)) {
+      ui.notify = doc.notify
+    } else {
+      warnings.push(`config ${file}: notify: must be one of ${NOTIFY_MODES.join(', ')} (got ${JSON.stringify(doc.notify)}) — falling back to auto`)
+      ui.notify = 'auto'
+    }
   }
   const autoPair: AutoThemePair = {
     ...(ui.darkTheme === undefined ? {} : { darkTheme: ui.darkTheme }),

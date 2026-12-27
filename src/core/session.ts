@@ -257,6 +257,12 @@ export interface QuestionAnswer { id: string; selected: string[]; custom?: strin
 export type QuestionResult = { answers: QuestionAnswer[] } | { cancelled: true }
 
 export interface PendingQuestion {
+  /**
+   * Opaque controller-lifetime token for this request, analogous to
+   * {@link PendingApproval.id}: terminal notifications deduplicate on it so re-renders
+   * never fire twice for the same ask-user modal.
+   */
+  id?: string
   requestId?: string
   questions: QuestionItem[]
   resolve: (result: QuestionResult) => void

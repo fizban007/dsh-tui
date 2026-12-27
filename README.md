@@ -170,6 +170,7 @@ timelineRail = "auto"               # auto | off
 banner = "full"                     # full | compact | hidden
 density = "comfortable"             # comfortable | compact
 footer = "full"                     # full | minimal
+notify = "auto"                     # auto | off | bel | osc9 | osc777 (turn complete, approvals, input)
 
 [themes.my-tokyo]
 name = "My Tokyo"
@@ -189,7 +190,7 @@ patches = ["~/patches/extra.yml"]   # optional extra --patch overlays
 SOME_FLAG = "1"
 ```
 
-Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`) > `[ui]` defaults > built-in defaults.
+Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`) > `[ui]` defaults > built-in defaults. The `/config` Notifications row persists `[ui] notify` in `config.toml` (and the preferences file): `auto` picks OSC 777 for Ghostty/kitty/VTE/rxvt, OSC 9 for iTerm2/WezTerm/Windows Terminal/ConEmu, BEL inside tmux/screen or on unknown terminals.
 
 Environment variables:
 - `DSH_HOME` — `dsh` home / session store (default `~/.dsh`)

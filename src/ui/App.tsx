@@ -8,6 +8,10 @@ import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandida
 import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
+  DEFAULT_NOTIFY_MODE, NOTIFY_MODES, NotificationTracker, emitTerminalNotification, isNotifyMode,
+  resolveNotifyProtocol, type NotifyEmitOptions, type NotifyMode, type TerminalNotification,
+} from '../core/notify.js'
+import {
   allocatePasteId, countPasteLines, deleteBackwardWithPills, deleteForwardWithPills, expandPastePills,
   formatPastePill, highestPasteIdIn, isPasteId, nextPasteIdAfter, pruneUnusedPills, reconcilePastePills,
   segmentTextWithPills, shouldFoldPaste,
@@ -16,6 +20,7 @@ import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
 import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffTab } from './diff.js'
 import { appendHistory, loadHistory } from '../state/history.js'
+import { saveNotifyMode } from '../state/config.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
   deleteBackward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
@@ -84,6 +89,17 @@ export function effectiveThemePreference(
 function cycleValue<T extends string>(values: readonly T[], current: T): T {
   const index = values.indexOf(current)
   return values[(index + 1) % values.length] ?? values[0]!
+}
+
+/** The `/config` Notifications row description: effective protocol plus a short purpose. */
+function notifyModeDetail(mode: NotifyMode, env: NodeJS.ProcessEnv): string {
+  switch (mode) {
+    case 'auto': return `auto (${resolveNotifyProtocol('auto', env)}) · turn done, approvals, input`
+    case 'off': return 'off · silent'
+    case 'bel': return 'bel · terminal bell'
+    case 'osc9': return 'osc9 · OSC 9'
+    case 'osc777': return 'osc777 · OSC 777 notify'
+  }
 }
 
 /** The default theme registry and `auto` pairing when the caller supplies no config.toml. */
@@ -453,8 +469,10 @@ function pickerWithFilter<T extends Picker>(picker: T, filter: string): T {
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange, onLayoutChange,
+  initialNotify,
   themeRegistry, themeAutoPair,
   persistPreferences = updatePreferences, enableHyperlinks,
+  persistNotify, notificationOptions,
   runShell = runLocalShell,
   editExternal = editInExternalEditor,
   loadGitDiff = readWorkingTreeDiff,
@@ -486,6 +504,19 @@ export function App({
    * endpoints; injectable so tests never touch the state dir.
    */
   persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
+  /** Initial terminal-notification mode; overrides `initialPreferences.notify`. */
+  initialNotify?: NotifyMode
+  /**
+   * Where `/config`'s Notifications row persists its choice (`[ui] notify` in config.toml).
+   * Defaults to `saveNotifyMode` in the real app; a test that injects `persistPreferences`
+   * stays off disk unless it injects this too.
+   */
+  persistNotify?: (mode: NotifyMode) => { ok: boolean; error?: string }
+  /**
+   * Test/override seam for terminal notifications: `env` resolves `auto`, `isTTY` overrides
+   * the Ink stdout TTY check, and `write` receives the formatted escape sequence.
+   */
+  notificationOptions?: NotifyEmitOptions
   /**
    * Whether painted rows may carry OSC 8 hyperlinks for a validated `span.href`. Defaults to
    * `hyperlinksSupported()`, which checks the terminal; injectable so tests are deterministic.
@@ -513,6 +544,16 @@ export function App({
   writeExport?: typeof writeSessionExport
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  /**
+   * Terminal notification mode (config.toml `[ui] notify` / preferences.json `notify`):
+   * live-switchable from `/config`, read synchronously by the notification emitter.
+   */
+  const initialNotifyPref: NotifyMode | undefined = isNotifyMode(initialNotify)
+    ? initialNotify
+    : isNotifyMode(initialPreferences?.notify) ? initialPreferences.notify : undefined
+  const initialNotifyMode: NotifyMode = initialNotifyPref ?? DEFAULT_NOTIFY_MODE
+  const [notifyMode, setNotifyModeState] = useState<NotifyMode>(initialNotifyMode)
+  const notifyModeRef = useRef<NotifyMode>(initialNotifyMode)
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
   const nativeCommands = controller.nativeCommandNames()
   /**
@@ -528,6 +569,36 @@ export function App({
   // real ones, so nothing is wrapped at a placeholder width and reprinted on resize (S11).
   const { stdout } = useStdout()
   const [dims, setDims] = useState(() => streamDims(stdout))
+  /** Keep the latest notification options without restarting the controller subscription. */
+  const notificationOptionsRef = useRef(notificationOptions)
+  notificationOptionsRef.current = notificationOptions
+  /** The per-mount tracker turning controller snapshots into deduplicated drafts. */
+  const notifyTrackerRef = useRef<NotificationTracker | undefined>(undefined)
+  /** Warned once per mount when config.toml could not record the notification mode. */
+  const notifyWarned = useRef(false)
+  /**
+   * Emit one sanitized notification to Ink's stdout when the mode is enabled and the
+   * stream is a TTY. Writing to `stdout` (not `process.stdout`) keeps the TTY gate and the
+   * bytes in one place, and `notificationOptions` lets tests capture them deterministically.
+   */
+  const emitNotification = (payload: TerminalNotification): void => {
+    if (isTuiExiting()) return
+    const options = notificationOptionsRef.current
+    const stream = stdout as unknown as { isTTY?: boolean; write?: (chunk: string) => unknown }
+    const isTTY = options?.isTTY ?? stream.isTTY === true
+    if (!isTTY || notifyModeRef.current === 'off') return
+    const write = options?.write ?? ((sequence: string): void => {
+      if (typeof stream.write === 'function') stream.write(sequence)
+      else process.stdout.write(sequence)
+    })
+    emitTerminalNotification(notifyModeRef.current, payload, {
+      env: options?.env ?? process.env,
+      isTTY,
+      write,
+    })
+  }
+  const emitNotificationRef = useRef(emitNotification)
+  emitNotificationRef.current = emitNotification
   /** What the terminal said its background is; fixed for the mount, probed before Ink. */
   const detectedTheme = useRef<ThemeName>(initialDetectedTheme ?? detectTheme()).current
   // The palette that applies right now: the highlighted `/theme` row while the picker is
@@ -578,6 +649,7 @@ export function App({
       banner: initialPreferences?.banner ?? 'full',
       density: initialPreferences?.density ?? 'comfortable',
       footer: initialPreferences?.footer ?? 'full',
+      ...(initialNotifyPref === undefined ? {} : { notify: initialNotifyPref }),
     },
   })
   const ui = uiRef.current
@@ -1062,6 +1134,24 @@ export function App({
     return () => { stream.off?.('resize', update) }
   }, [stdout])
 
+  // Terminal notifications observe every controller snapshot synchronously (so a cancel
+  // that sets `stopping` and an idle status in the same tick are both seen). The baseline
+  // observation on mount records any already-pending approval/question as seen, so initial
+  // connect, resume replay and retries never fire on state that was already on screen.
+  useEffect(() => {
+    const tracker = new NotificationTracker()
+    notifyTrackerRef.current = tracker
+    const observe = (): void => {
+      for (const draft of tracker.observe(controller.getSnapshot())) emitNotificationRef.current(draft)
+    }
+    observe()
+    const unsubscribe = controller.subscribe(observe)
+    return () => {
+      unsubscribe()
+      if (notifyTrackerRef.current === tracker) notifyTrackerRef.current = undefined
+    }
+  }, [controller])
+
   const busy = state.inFlight || state.status === 'running'
   /** A local `!<command>` is still running: its card streams output and repaints on the tick. */
   const shellRunning = state.items.some(item => item.kind === 'shell' && item.status === 'running')
@@ -1510,12 +1600,13 @@ export function App({
   /** Warned once per mount when the preferences file could not be written. */
   const prefsWarned = useRef(false)
   /** Persist the live values plus one change; a write failure warns once and never interrupts. */
-  const persistPrefs = (overrides: Partial<TuiPreferences>): void => {
+  const persistPrefs = (overrides: Partial<TuiPreferences>): { ok: boolean; error?: string } => {
     // Merge against the synchronous snapshot, not the render closure's state: two keys in
     // one stdin write (a coalesced `/config` chunk) must build on the change the previous
     // key just made, or the second write reverted the first to the value it had before the
     // chunk (v0.6.4 L01).
     const current = ui.get().prefs
+    const notify = overrides.notify ?? current.notify
     const next: UiPrefsState = {
       theme: overrides.theme ?? current.theme,
       thinking: overrides.thinking ?? current.thinking,
@@ -1526,6 +1617,7 @@ export function App({
       banner: overrides.banner ?? current.banner,
       density: overrides.density ?? current.density,
       footer: overrides.footer ?? current.footer,
+      ...(notify === undefined ? {} : { notify }),
     }
     setPrefs(next)
     const result = persistPreferences({
@@ -1540,12 +1632,14 @@ export function App({
       banner: next.banner,
       density: next.density,
       footer: next.footer,
+      ...(next.notify === undefined ? {} : { notify: next.notify }),
       ...overrides,
     })
     if (result?.ok !== true && !prefsWarned.current) {
       prefsWarned.current = true
       controller.addNotice(`preferences not saved: ${result?.error ?? 'unknown error'}`, 'warn')
     }
+    return result ?? { ok: true }
   }
 
   const themeLabel = (pref: ThemePreference): string => (pref === 'auto' ? `auto (${detectedTheme})` : pref)
@@ -1619,6 +1713,11 @@ export function App({
       label: 'Mouse capture',
       detail: fullscreen ? (mousePref ? 'on' : 'off') : 'fullscreen only',
       value: 'mouse',
+    },
+    {
+      label: 'Notifications',
+      detail: notifyModeDetail(notifyMode, notificationOptions?.env ?? process.env),
+      value: 'notify',
     },
   ]
 
@@ -2081,6 +2180,20 @@ export function App({
           persistPrefs({ mouse: next })
           showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
         }
+      } else if (row.value === 'notify') {
+        // Cycle from the live ref so coalesced Enters step through the modes in order.
+        const next = cycleValue(NOTIFY_MODES, notifyModeRef.current)
+        notifyModeRef.current = next
+        setNotifyModeState(next)
+        persistPrefs({ notify: next })
+        const saved = persistNotify !== undefined
+          ? persistNotify(next)
+          : persistPreferences !== updatePreferences ? { ok: true } : saveNotifyMode(next)
+        if (saved?.ok === false && !notifyWarned.current) {
+          notifyWarned.current = true
+          controller.addNotice(`notification config not saved: ${saved.error ?? 'unknown error'}`, 'warn')
+        }
+        showFlash(`Notifications: ${next}`, 2)
       }
       return
     }
@@ -3954,7 +4067,7 @@ export function App({
           if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
-        if (busy) { lastEsc.current = undefined; void controller.cancel(); return }
+        if (busy) { lastEsc.current = undefined; notifyTrackerRef.current?.cancelTurn(); void controller.cancel(); return }
         if (ui.get().input.length > 0) {
           lastEsc.current = undefined
           // History keeps what the draft really said: a folded paste expands before it is
@@ -3997,7 +4110,7 @@ export function App({
           if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
-        if (busy) { void controller.cancel(); return }
+        if (busy) { notifyTrackerRef.current?.cancelTurn(); void controller.cancel(); return }
         if (ui.get().input.length > 0) {
           remember(expandPastePills(ui.get().input, pasteStore.current))
           clearPasteStore()

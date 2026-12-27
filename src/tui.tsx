@@ -15,6 +15,7 @@ import { markTuiExiting } from './ui/shutdown.js'
 import { loadPreferences } from './state/preferences.js'
 import type { ThemePreference, TuiPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
+import { DEFAULT_NOTIFY_MODE } from './core/notify.js'
 import { effectiveSecretValues, redactSecrets } from './core/redact.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
 
@@ -175,7 +176,7 @@ export const LAYOUT_DEFAULTS: Readonly<{
  *
  * Precedence, highest first: `DSH_TUI_THEME` env > `preferences.json` > `config.toml [ui]`
  * > the built-in defaults (`auto`, `freehand`, `auto`, `full`, `comfortable`, `full`). The
- * env override only covers the theme: layout knobs are a saved/config choice.
+ * env override only covers the theme: layout knobs and `notify` are saved/config choices.
  */
 export function resolveStartupPreferences(
   prefs: TuiPreferences,
@@ -192,6 +193,7 @@ export function resolveStartupPreferences(
     banner: prefs.banner ?? ui.banner ?? LAYOUT_DEFAULTS.banner,
     density: prefs.density ?? ui.density ?? LAYOUT_DEFAULTS.density,
     footer: prefs.footer ?? ui.footer ?? LAYOUT_DEFAULTS.footer,
+    notify: prefs.notify ?? ui.notify ?? DEFAULT_NOTIFY_MODE,
   }
 }
 

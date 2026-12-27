@@ -45,7 +45,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
     commands: [
       { name: '/mouse', about: 'turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)', group: 'Setup', kind: 'local' },
       { name: '/theme', about: 'theme picker: auto, the curated palettes and custom config.toml themes; previews live (/theme [name])', group: 'Setup', kind: 'local' },
-      { name: '/config', about: 'preferences: theme, layout (turn rail, timeline rail, banner, density, footer), reasoning summaries, tool output and mouse capture', group: 'Setup', kind: 'local' },
+      { name: '/config', about: 'preferences: theme, layout (turn rail, timeline rail, banner, density, footer), reasoning summaries, tool output, mouse capture and notifications', group: 'Setup', kind: 'local' },
       { name: '/diag', about: 'version, target, overlay and child stderr diagnostics', group: 'Setup', kind: 'local' },
       { name: '/help', about: 'commands and keys', group: 'Setup', kind: 'local' },
     ],

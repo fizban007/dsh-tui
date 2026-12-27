@@ -1,5 +1,6 @@
 import type { PendingQuestion, QuestionAnswer, ThinkingMode } from './controller.js'
 import type { Picker } from './chrome.js'
+import type { NotifyMode } from '../core/notify.js'
 import type { ThemePreference } from '../state/preferences.js'
 import type {
   BannerStyle, DensityStyle, FooterStyle, TimelineRailMode, TurnRailStyle,
@@ -79,6 +80,8 @@ export interface UiPrefsState {
   banner: BannerStyle
   density: DensityStyle
   footer: FooterStyle
+  /** Set once a notification mode was loaded or chosen; omitted when untouched. */
+  notify?: NotifyMode
 }
 
 /**

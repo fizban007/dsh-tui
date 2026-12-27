@@ -392,6 +392,8 @@ export class SessionController {
   /** Approval requests waiting for an answer, oldest first; `state.pendingApproval` is the head. */
   private approvalQueue: PendingApproval[] = []
   private approvalSeq = 0
+  /** Monotonic token for a new user-question request (notification dedupe identity). */
+  private questionSeq = 0
   /**
    * User-question requests waiting to be asked, oldest first; `state.pendingQuestion` is
    * the head. Parallel tool calls can each ask: replacing the unanswered one would leave
@@ -2356,6 +2358,11 @@ export class SessionController {
     return `approval-${this.approvalSeq}`
   }
 
+  private nextQuestionId(): string {
+    this.questionSeq += 1
+    return `question-${this.questionSeq}`
+  }
+
   /**
    * Settle an approval request. Without an id this answers the one the modal is
    * showing; with an id it answers exactly that request (a stale id is a no-op).
@@ -3513,6 +3520,7 @@ export class SessionController {
       return new Promise(resolve => {
         let settled = false
         const pending: PendingQuestion = {
+          id: this.nextQuestionId(),
           ...(typeof p.requestId === 'string' ? { requestId: p.requestId } : {}),
           questions,
           resolve: (result) => {

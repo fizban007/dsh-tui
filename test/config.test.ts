@@ -1,8 +1,10 @@
-import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { configPath, loadConfigDefault, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
+import { loadNotifyConfig, loadNotifyMode, saveNotifyMode } from '../src/state/config.js'
+import { loadThemeConfig } from '../src/ui/custom-themes.js'
 
 describe('targets', () => {
   it('has the two built-ins and a default target', () => {
@@ -156,5 +158,36 @@ describe('resolveAddDirs (--add-dir)', () => {
 
   it('yields an empty list when nothing was asked for', () => {
     expect(resolveAddDirs([])).toEqual([])
+  })
+})
+
+describe('config.toml notify setting', () => {
+  const withConfig = (body: string): { env: NodeJS.ProcessEnv; file: string } => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-notify-toml-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'config.toml')
+    writeFileSync(file, body)
+    return { env: { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv, file }
+  }
+
+  it('round-trips a saved notify mode while preserving the rest of config.toml', () => {
+    const { env, file } = withConfig('default = "flare"\n# keep\n[ui]\ntheme = "dark"\n')
+    expect(loadNotifyMode(env)).toBe('auto')
+    expect(saveNotifyMode('osc777', env)).toEqual({ ok: true })
+    expect(loadNotifyConfig(env)).toEqual({ notify: 'osc777', configured: true, warnings: [] })
+    expect(loadThemeConfig(env).ui.notify).toBe('osc777')
+    const stored = readFileSync(file, 'utf8')
+    expect(stored).toContain('# keep')
+    expect(stored).toContain('theme = "dark"')
+    expect(stored).toContain('notify = "osc777"')
+  })
+
+  it('falls back to auto on an invalid value with a warning', () => {
+    const { env } = withConfig('[ui]\nnotify = "loud"\n')
+    const loaded = loadNotifyConfig(env)
+    expect(loaded.notify).toBe('auto')
+    expect(loaded.warnings.some(line => line.includes('ui.notify'))).toBe(true)
+    expect(loadThemeConfig(env).ui.notify).toBe('auto')
   })
 })

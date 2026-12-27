@@ -4,10 +4,11 @@
  * A small, strictly validated JSON file under the user's state directory: the
  * theme preference, reasoning-summary verbosity, mouse capture, expanded tool
  * output, the five layout knobs (`rail`, `timelineRail`, `banner`, `density`,
- * `footer`), and the remembered server endpoints (saved servers plus the last one
- * selected). Like prompt history (`src/state/history.ts`) this is a convenience,
- * never a requirement: every failure is reported instead of thrown, so a
- * read-only or corrupt state path can never stop the TUI from starting.
+ * `footer`), the terminal notification mode (`notify`), and the remembered server
+ * endpoints (saved servers plus the last one selected). Like prompt history
+ * (`src/state/history.ts`) this is a convenience, never a requirement: every
+ * failure is reported instead of thrown, so a read-only or corrupt state path can
+ * never stop the TUI from starting.
  *
  * `theme` is validated structurally — `auto`, or any id matching
  * {@link THEME_ID_PATTERN} — because a theme may be a built-in palette or a custom
@@ -20,6 +21,7 @@
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import type { NotifyMode } from '../core/notify.js'
 import type { ThinkingMode } from '../core/session.js'
 import type { BannerStyle, DensityStyle, FooterStyle, ThemeName, TimelineRailMode, TurnRailStyle } from '../ui/theme.js'
 import { stateDir } from './paths.js'
@@ -75,6 +77,8 @@ export interface TuiPreferences {
   density?: DensityStyle
   /** Footer chrome (`full` telemetry or `minimal`). */
   footer?: FooterStyle
+  /** Terminal notification mode (`auto`, `off`, `bel`, `osc9` or `osc777`). */
+  notify?: NotifyMode
   servers?: SavedServer[]
   lastServer?: LastServerSelection
 }
@@ -92,7 +96,7 @@ export interface SavePreferencesResult {
 
 /** Preference fields this version writes; each is validated before it reaches disk. */
 const FIELD_KEYS = [
-  'theme', 'thinking', 'mouse', 'expanded', 'rail', 'timelineRail', 'banner', 'density', 'footer', 'servers', 'lastServer',
+  'theme', 'thinking', 'mouse', 'expanded', 'rail', 'timelineRail', 'banner', 'density', 'footer', 'notify', 'servers', 'lastServer',
 ] as const
 
 /** Keys this version owns; anything else in the file is preserved verbatim on save. */
@@ -180,6 +184,7 @@ const TIMELINE_RAIL_VALUES: readonly TimelineRailMode[] = ['auto', 'off']
 const BANNER_VALUES: readonly BannerStyle[] = ['full', 'compact', 'hidden']
 const DENSITY_VALUES: readonly DensityStyle[] = ['comfortable', 'compact']
 const FOOTER_VALUES: readonly FooterStyle[] = ['full', 'minimal']
+const NOTIFY_VALUES: readonly NotifyMode[] = ['auto', 'off', 'bel', 'osc9', 'osc777']
 
 /** The allowed enum value `raw` names, or `undefined` when it is absent or anything else. */
 function oneOf<T extends string>(raw: unknown, allowed: readonly T[]): T | undefined {
@@ -221,6 +226,8 @@ function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
   if (density !== undefined) prefs.density = density
   const footer = oneOf(input.footer, FOOTER_VALUES)
   if (footer !== undefined) prefs.footer = footer
+  const notify = oneOf(input.notify, NOTIFY_VALUES)
+  if (notify !== undefined) prefs.notify = notify
   const servers = normalizeServers(input.servers)
   if (servers !== undefined) prefs.servers = servers
   const lastServer = normalizeLastServer(input.lastServer)
