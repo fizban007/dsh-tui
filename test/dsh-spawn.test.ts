@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { compileCacheDir, dshProcessEnv, enableCompileCache, resolveCompileCache } from '../src/dsh/spawn.js'
+import { compileCacheDir, dshCliVersion, dshProcessEnv, enableCompileCache, resolveCompileCache } from '../src/dsh/spawn.js'
 import type { ResolvedTarget } from '../src/types.js'
 
 const BASE_TARGET: ResolvedTarget = { name: 'stub', profile: 'stub', dshHome: '/h', cwd: '/repo', patches: [], env: {} }
@@ -74,5 +74,34 @@ describe('V8 compile cache for dst and its dsh children (v0.6.2 Pass 1, P0)', ()
     expect(compileCacheDir({ XDG_CACHE_HOME: '/x/cache', HOME: '/home/someone' })).toBe('/x/cache/dsh-tui/v8-compile-cache')
     // A blank XDG_CACHE_HOME falls back to the home cache root.
     expect(compileCacheDir({ XDG_CACHE_HOME: '   ', HOME: '/home/someone' })).toBe('/home/someone/.cache/dsh-tui/v8-compile-cache')
+  })
+})
+
+describe('dsh CLI version lookup', () => {
+  it('reads the installed @deepseek-ai/dsh package version beside the binary', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-dsh-version-'))
+    try {
+      const pkg = join(root, 'node_modules', '@deepseek-ai', 'dsh')
+      const bin = join(pkg, 'lib', 'bin.js')
+      mkdirSync(join(pkg, 'lib'), { recursive: true })
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0-rc.1' }))
+      writeFileSync(bin, '#!/usr/bin/env node\n')
+      expect(dshCliVersion({ DSH_TUI_DSH_BIN: bin })).toBe('0.4.0-rc.1')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('ignores unrelated package metadata and unresolved binaries', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-dsh-version-'))
+    try {
+      const bin = join(root, 'wrapper.js')
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'my-wrapper', version: '1.2.3' }))
+      writeFileSync(bin, '#!/usr/bin/env node\n')
+      expect(dshCliVersion({ DSH_TUI_DSH_BIN: bin })).toBeUndefined()
+      expect(dshCliVersion({ DSH_TUI_DSH_BIN: join(root, 'missing-dsh') })).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

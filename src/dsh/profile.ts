@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import type { DshRow, ModelRoute, ResolvedTarget } from '../types.js'
-import { dshProcessEnv, dshBin, userCacheHome } from './spawn.js'
+import { dshBin, dshProcessEnv, nearestPackageJson, resolveBinaryPath, userCacheHome } from './spawn.js'
 
 export interface ProfileDump {
   rows: DshRow[]
@@ -153,35 +153,6 @@ function stampContentFile(filePath: string): FileStamp {
   } catch {
     return { path: filePath, missing: true }
   }
-}
-
-/** A bare binary name resolved against `PATH`; an explicit path is returned as given. */
-function resolveBinaryPath(bin: string, env: NodeJS.ProcessEnv): string | undefined {
-  if (bin.includes('/') || bin.includes('\\')) return bin
-  const pathValue = env.PATH ?? env.Path ?? ''
-  for (const dir of pathValue.split(delimiter)) {
-    if (dir.length === 0) continue
-    const candidate = join(dir, bin)
-    try {
-      if (statSync(candidate).isFile()) return candidate
-    } catch { /* not in this directory */ }
-  }
-  return undefined
-}
-
-/** The `package.json` nearest a resolved dsh binary (a few levels up), when one exists. */
-function nearestPackageJson(realBin: string): string | undefined {
-  let dir = dirname(realBin)
-  for (let depth = 0; depth < 5; depth += 1) {
-    const candidate = join(dir, 'package.json')
-    try {
-      if (statSync(candidate).isFile()) return candidate
-    } catch { /* keep walking up */ }
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return undefined
 }
 
 /** Collect every file under one directory, bounded in depth and count, cycle-safe. */

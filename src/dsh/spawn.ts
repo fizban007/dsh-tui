@@ -1,11 +1,67 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { enableCompileCache as nodeEnableCompileCache } from 'node:module'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import type { ResolvedTarget } from '../types.js'
 
 export function dshBin(env: NodeJS.ProcessEnv = process.env): string {
   return env.DSH_TUI_DSH_BIN ?? 'dsh'
+}
+
+/** A bare binary name resolved against PATH; an explicit path is returned as given. */
+export function resolveBinaryPath(bin: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (bin.includes('/') || bin.includes('\\')) return bin
+  const pathValue = env.PATH ?? env.Path ?? ''
+  for (const dir of pathValue.split(delimiter)) {
+    if (dir.length === 0) continue
+    const candidate = join(dir, bin)
+    try {
+      if (statSync(candidate).isFile()) return candidate
+    } catch { /* not in this directory */ }
+  }
+  return undefined
+}
+
+/** The `package.json` nearest a resolved dsh binary (a few levels up), when one exists. */
+export function nearestPackageJson(realBin: string): string | undefined {
+  let dir = dirname(realBin)
+  for (let depth = 0; depth < 5; depth += 1) {
+    const candidate = join(dir, 'package.json')
+    try {
+      if (statSync(candidate).isFile()) return candidate
+    } catch { /* keep walking up */ }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
+
+/**
+ * The installed `@deepseek-ai/dsh` CLI version, read from its package metadata beside the
+ * resolved binary. dsh's JSON-RPC `initialize` advertises a hardcoded `serverInfo.version`
+ * (`0.0.1`), so it is not the CLI version the banner wants. Returns `undefined` when the
+ * binary or its package metadata cannot be resolved (custom wrapper scripts, missing dsh).
+ */
+export function dshCliVersion(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const resolved = resolveBinaryPath(dshBin(env), env)
+  if (resolved === undefined) return undefined
+  let real: string
+  try {
+    real = realpathSync(resolved)
+  } catch {
+    return undefined
+  }
+  const packageJson = nearestPackageJson(real)
+  if (packageJson === undefined) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(packageJson, 'utf8')) as { name?: unknown; version?: unknown }
+    if (parsed.name !== '@deepseek-ai/dsh' || typeof parsed.version !== 'string') return undefined
+    const version = parsed.version.trim()
+    return version.length > 0 ? version : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**

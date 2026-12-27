@@ -1237,9 +1237,11 @@ export class SessionController {
     id: number = this.nextId++,
   ): Item {
     const route = this.state?.route ?? this.connection.route
+    const dshVersion = this.connection.dshVersion?.trim()
     return {
       id, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
       model: route.model, provider: route.provider, cwd, version: VERSION,
+      ...(dshVersion === undefined || dshVersion.length === 0 ? {} : { dshVersion }),
       ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
     }
   }

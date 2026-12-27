@@ -181,6 +181,7 @@ export function makeFakeConnection(
     // covered.
     capabilities: { dshTui: { version: 1, methods: [...(options.methods ?? FLARE_BRIDGE_METHODS)] } },
     serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '9.9.9' },
+    dshVersion: '9.9.9',
     overlaySummary,
     stderrLines,
     diagnostics: () => stderrLines,

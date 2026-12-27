@@ -737,9 +737,10 @@ describe('log grammar', () => {
     expect(lines.map(line => line.slice(2)).join('')).toBe('x'.repeat(90))
   })
   it('draws the welcome banner with the dsh wordmark', () => {
-    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
+    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0', dshVersion: '0.4.2' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
     expect(text).toContain('dsh-tui')
+    expect(text).toContain('v0.0.0 · dsh v0.4.2')
     // The banner carries no slogan line (it used to read "Give the model a freehand!").
     expect(text).not.toContain('freehand')
     expect(text).toContain('profile flare')
@@ -748,7 +749,11 @@ describe('log grammar', () => {
     expect(text).toContain('╚══════╝')
     expect(text).not.toContain('⢰⠋⢳')
     const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
-    expect(textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')).toContain('profile fast · dsh profile flare')
+    const aliasedText = textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')
+    expect(aliasedText).toContain('profile fast · dsh profile flare')
+    // Without a server version the banner still shows dsh-tui's own version, never a placeholder.
+    expect(aliasedText).toContain('v0.0.0')
+    expect(aliasedText).not.toContain('dsh v')
   })
   it('coalesces the banner wordmark into quantized gradient stops', () => {
     const banner = (): Item => ({

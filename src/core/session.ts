@@ -47,7 +47,7 @@ export interface SessionSpan {
 
 /** One entry of the transcript: everything the session has shown so far. */
 export type Item =
-  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string }
+  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string; dshVersion?: string }
   | { id: number; kind: 'user'; text: string }
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: SessionSpan[][] }

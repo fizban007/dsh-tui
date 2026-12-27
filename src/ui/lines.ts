@@ -155,7 +155,13 @@ function bannerLines(
   }
   const beside: Span[][] = [
     [],
-    [{ text: BRAND_NAME, bold: true }, { text: `  v${item.version}`, dim: true }],
+    [
+      { text: BRAND_NAME, bold: true },
+      { text: `  v${item.version}`, dim: true },
+      ...(item.dshVersion === undefined || item.dshVersion.length === 0
+        ? []
+        : [{ text: ' · ', dim: true }, { text: `dsh v${item.dshVersion}`, dim: true }]),
+    ],
     // Blank row: one line of breathing room between the wordmark block and the profile.
     [],
     [

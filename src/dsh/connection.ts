@@ -6,7 +6,7 @@ import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDumpAsync } from './profile.js'
-import { dshBin, dshProcessEnv } from './spawn.js'
+import { dshBin, dshCliVersion, dshProcessEnv } from './spawn.js'
 import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
 
 export type ConnectionMode = 'bridge' | 'stock'
@@ -74,6 +74,8 @@ export interface Connection {
   child: ChildProcessWithoutNullStreams
   client: JsonRpcClient
   serverInfo: ServerInfo
+  /** Installed `@deepseek-ai/dsh` CLI version when it can be resolved from the binary. */
+  dshVersion?: string
   capabilities: unknown
   overlayPath: string
   overlayText: string
@@ -157,6 +159,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   // signal aborts the dump too (startup audit H1): an aborted launch never waits for it.
   const dump = await readProfileDumpAsync(target, callerSignal)
   if (signalAborted()) throw connectAbortedError()
+  const dshVersion = dshCliVersion()
   const rows = dump.rows
   const fallback = defaultRouteFromDump(rows)
   const provider = target.provider ?? fallback?.provider
@@ -391,6 +394,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   return {
     target, mode, route, child, client, serverInfo, capabilities,
+    ...(dshVersion === undefined ? {} : { dshVersion }),
     overlayPath: overlay.path, overlayText: overlay.text, overlaySummary, rows,
     stderrLines, protocolWarnings, onExit, diagnostics, close,
   }

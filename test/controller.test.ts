@@ -16,7 +16,7 @@ describe('SessionController', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
-    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare' })
+    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', dshVersion: '9.9.9' })
     expect(controller.getSnapshot().target).toBe('flare')
     await controller.submit('hi')
     expect(controller.getSnapshot().items.find(item => item.kind === 'user')).toMatchObject({ kind: 'user', text: 'hi' })
@@ -4848,6 +4848,7 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
     // A provisional banner is there from the first frame (rendered in the live region
     // while connecting) and the profile resolves by the target's profile name.
     expect(state.items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare' })
+    expect(state.items[0]).not.toHaveProperty('dshVersion')
     expect(state.bridgeMethods).toEqual([])
     expect(controller.profile.id).toBe('flare')
     expect(controller.nativeCommandNames()).toBeUndefined()
@@ -4876,7 +4877,7 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
     expect(attached.connecting).toBe(false)
     // Hydrated in place: same session, same banner item, real route/model from the bridge.
     expect(attached.sessionId).toBe(sessionId)
-    expect(attached.items[0]).toMatchObject({ kind: 'banner', id: bannerId, model: 'local-model', provider: 'flare' })
+    expect(attached.items[0]).toMatchObject({ kind: 'banner', id: bannerId, model: 'local-model', provider: 'flare', dshVersion: '9.9.9' })
     // The connection's capabilities and profile resolution took effect on attach.
     expect(attached.bridgeMethods).toContain('permission/catalog')
     expect(controller.profile.id).toBe('flare')
