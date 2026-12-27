@@ -355,8 +355,11 @@ export function renderUnifiedDiff(
   const max = Math.max(8, Math.floor(Number.isFinite(width) ? width : 8) - indentWidth - 2)
   const rawLines = diff.split('\n')
   const rows: RenderedLine[] = []
-  const isAdd = (raw: string): boolean => raw.startsWith('+') && !raw.startsWith('+++')
-  const isDel = (raw: string): boolean => raw.startsWith('-') && !raw.startsWith('---')
+  let inHunk = false
+  // File headers (`+++`/`---`) only count outside a hunk: inside a hunk a line like
+  // `+++count` or `----` is content added/removed by the patch.
+  const isAdd = (raw: string): boolean => raw.startsWith('+') && (inHunk || !raw.startsWith('+++'))
+  const isDel = (raw: string): boolean => raw.startsWith('-') && (inHunk || !raw.startsWith('---'))
 
   const pushRow = (raw: string, kind: 'add' | 'del' | 'other', segments?: readonly DiffSegment[]): void => {
     const add = kind === 'add'
@@ -412,6 +415,8 @@ export function renderUnifiedDiff(
   let index = 0
   while (index < rawLines.length) {
     const raw = rawLines[index] ?? ''
+    if (raw.startsWith('@@')) inHunk = true
+    else if (raw.startsWith('diff --git ') || raw.startsWith('... [truncated')) inHunk = false
     if (isDel(raw)) {
       // A contiguous block of removed lines followed by added lines: pair them for word diffs.
       let endOfDels = index
@@ -511,7 +516,8 @@ export function renderSplitDiff(
       Number(match[3]) + Math.max(0, newCount - 1),
     )
   }
-  const numW = Math.max(3, String(Number.isFinite(maxLine) ? maxLine : 1).length)
+  const lineScale = Math.max(maxLine, rawLines.length)
+  const numW = Math.max(3, String(Number.isFinite(lineScale) ? lineScale : 1).length)
   const gutterWidth = numW + 3
   const leftTextWidth = Math.max(1, leftWidth - gutterWidth)
   const rightTextWidth = Math.max(1, rightWidth - gutterWidth)
@@ -520,12 +526,15 @@ export function renderSplitDiff(
     ...(indent.trim().length === 0 ? {} : { color: 'rule' as const }),
   }
 
-  const padRow = (spans: Span[]): Span[] => {
-    const used = cellWidth(plainSpans(spans))
-    if (used >= totalWidth) return spans
-    return [...spans, { text: ' '.repeat(totalWidth - used) }]
-  }
   const plainSpans = (spans: readonly Span[]): string => spans.map(span => span.text).join('')
+  // Direct callers can pass an over-wide indent or huge hunk metadata; always clamp to the
+  // requested width before padding so no split row can ever exceed the terminal width.
+  const padRow = (spans: Span[]): Span[] => {
+    const clamped = clampSpans(spans, totalWidth)
+    const used = cellWidth(plainSpans(clamped))
+    if (used >= totalWidth) return clamped
+    return [...clamped, { text: ' '.repeat(totalWidth - used) }]
+  }
   const makeRow = (spans: Span[]): RenderedLine => ({
     spans: mergeSpans(padRow(spans)),
     decor: indentWidth,
@@ -549,6 +558,12 @@ export function renderSplitDiff(
     return makeRow([indentSpan, ...body])
   }
   const blankSide = (sideWidth: number): Span[] => [{ text: ' '.repeat(sideWidth) }]
+  const fitSide = (spans: Span[], sideWidth: number, fillBg?: Span['bg']): Span[] => {
+    const clamped = clampSpans(spans, sideWidth)
+    const used = cellWidth(plainSpans(clamped))
+    if (used >= sideWidth) return clamped
+    return [...clamped, { text: ' '.repeat(sideWidth - used), ...(fillBg === undefined ? {} : { bg: fillBg }) }]
+  }
   const sideSpans = (
     sideWidth: number,
     textWidth: number,
@@ -569,7 +584,7 @@ export function renderSplitDiff(
       ]
       const used = cellWidth(shown)
       if (used < textWidth) spans.push({ text: ' '.repeat(textWidth - used) })
-      return spans
+      return fitSide(spans, sideWidth)
     }
     const bg = kind === 'add' ? 'add_bg' : 'del_bg'
     let bodySpans: Span[]
@@ -589,7 +604,7 @@ export function renderSplitDiff(
       ...bodySpans,
     ]
     if (bodyWidth < textWidth) spans.push({ text: ' '.repeat(textWidth - bodyWidth), bg })
-    return spans
+    return fitSide(spans, sideWidth, bg)
   }
   const splitRow = (
     left: { kind: 'add' | 'del' | 'context' | 'blank'; lineNumber?: number; text?: string; segments?: readonly DiffSegment[] },
@@ -601,12 +616,12 @@ export function renderSplitDiff(
     ...sideSpans(rightWidth, rightTextWidth, right.kind, right.lineNumber, right.text ?? '', right.segments),
   ])
 
-  const isAdd = (raw: string): boolean => raw.startsWith('+') && !raw.startsWith('+++')
-  const isDel = (raw: string): boolean => raw.startsWith('-') && !raw.startsWith('---')
   const rows: RenderedLine[] = []
   let oldLine = 1
   let newLine = 1
   let inHunk = false
+  const isAdd = (raw: string): boolean => raw.startsWith('+') && (inHunk || !raw.startsWith('+++'))
+  const isDel = (raw: string): boolean => raw.startsWith('-') && (inHunk || !raw.startsWith('---'))
   let index = 0
   while (index < rawLines.length) {
     const raw = rawLines[index] ?? ''
@@ -653,7 +668,6 @@ export function renderSplitDiff(
       }
       oldLine = oldStart + deletes.length
       newLine = newStart + adds.length
-      inHunk = true
       index = end
       continue
     }
@@ -668,8 +682,8 @@ export function renderSplitDiff(
       index += 1
       continue
     }
+    if (raw.startsWith('diff --git ') || raw.startsWith('... [truncated')) inHunk = false
     rows.push(headerRow(raw))
-    if (raw.startsWith('... [truncated')) inHunk = false
     index += 1
   }
   return rows

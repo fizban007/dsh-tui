@@ -58,6 +58,14 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume', 'update'])).toEqual({ args: ['update'], resumePicker: true })
     expect(extractResume(['--resume', 'setup', '--only', 'flare'])).toEqual({ args: ['setup', '--only', 'flare'], resumePicker: true })
   })
+  it('treats --resume after an explicit tui subcommand as bare for a positional prompt', () => {
+    expect(extractResume(['tui', '--resume', 'fix', 'it']))
+      .toEqual({ args: ['tui', 'fix', 'it'], resumePicker: true })
+    expect(extractResume(['tui', '--resume=abc123']))
+      .toEqual({ args: ['tui'], resumeId: 'abc123', resumePicker: false })
+    expect(extractResume(['--resume', 'abc123', 'tui']))
+      .toEqual({ args: ['tui'], resumeId: 'abc123', resumePicker: false })
+  })
 })
 
 describe('--fork argument parsing and validation', () => {
@@ -870,6 +878,23 @@ describe('interactive initial prompt (Piece #7)', () => {
     const bothReversed = await runCli(['-i', 'flag', 'tui', 'positional'])
     expect(bothReversed.code).toBe(2)
     expect(bothReversed.err).toContain('choose either -i/--initial-prompt')
+  })
+
+  it('rejects bare --resume combined with -i or a positional tui prompt with exit 2', async () => {
+    const message = '-i/--initial-prompt cannot be combined with bare --resume; pass --resume <id-or-title> -i <prompt>'
+    for (const argv of [
+      ['--resume', '-i', 'continue'],
+      ['tui', '--resume', 'prompt'],
+    ]) {
+      const result = await runCli(argv)
+      expect(result.code, argv.join(' ')).toBe(2)
+      expect(result.err, argv.join(' ')).toContain(message)
+      expect(result.err, argv.join(' ')).not.toContain('needs a TTY')
+    }
+    // A direct resume id with an initial prompt is still allowed and reaches the TTY check.
+    const direct = await runCli(['--resume', 'abc123', '-i', 'continue'])
+    expect(direct.code).toBe(2)
+    expect(direct.err).toContain('needs a TTY')
   })
 })
 

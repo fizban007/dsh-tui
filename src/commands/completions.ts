@@ -130,10 +130,16 @@ const PROFILE_AWK = String.raw`BEGIN { q = sprintf("%c", 39) }
   sub(/^[[:space:]]*\[profiles\./, "", line)
   sub(/\][[:space:]]*(#.*)?$/, "", line)
   gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+  quoted = 0
   if (length(line) >= 2 && substr(line, 1, 1) == q && substr(line, length(line), 1) == q) {
     line = substr(line, 2, length(line) - 2)
+    quoted = 1
   } else if (length(line) >= 2 && substr(line, 1, 1) == "\"" && substr(line, length(line), 1) == "\"") {
     line = substr(line, 2, length(line) - 2)
+    quoted = 1
+  }
+  if (quoted) {
+    if (line !~ /^[A-Za-z0-9._-]+$/) next
   } else if (line !~ /^[A-Za-z0-9_-]+$/) {
     next
   }
@@ -275,10 +281,6 @@ _dst_complete() {
       _dst_complete_profile_prefix "--profile=" "%%{cur#--profile=}"
       return
       ;;
-    -p=*)
-      _dst_complete_profile_prefix "-p=" "%%{cur#-p=}"
-      return
-      ;;
     --output-format=*)
       COMPREPLY=($(compgen -W "${formatWords}" -P "--output-format=" -- "%%{cur#*=}"))
       return
@@ -287,8 +289,12 @@ _dst_complete() {
       COMPREPLY=($(compgen -W "${effortWords}" -P "--effort=" -- "%%{cur#*=}"))
       return
       ;;
-    -e=*)
-      COMPREPLY=($(compgen -W "${effortWords}" -P "-e=" -- "%%{cur#*=}"))
+    --permission=*)
+      COMPREPLY=($(compgen -W "${permissionWords}" -P "--permission=" -- "%%{cur#*=}"))
+      return
+      ;;
+    --only=*)
+      COMPREPLY=($(compgen -W "${onlyWords}" -P "--only=" -- "%%{cur#*=}"))
       return
       ;;
   esac
@@ -350,8 +356,8 @@ _dst_complete() {
 }
 
 if [[ -n "$BASH_VERSION" ]]; then
-  complete -F _dst_complete dst
-  complete -F _dst_complete dsh-tui
+  complete -F _dst_complete -o default dst
+  complete -F _dst_complete -o default dsh-tui
 fi
 `)
 }
@@ -416,8 +422,7 @@ _dst_profiles() {
       awk '${PROFILE_AWK}' "$config" 2>/dev/null
     fi
     if [[ -d "$dsh_home/profiles" ]]; then
-      for dir in "$dsh_home/profiles"/*; do
-        [[ -d "$dir" ]] || continue
+      for dir in "$dsh_home/profiles"/*(N/); do
         name="$dir:t"
         [[ -n "$name" ]] && print -l -- "$name"
       done

@@ -152,6 +152,10 @@ describe('dynamic profile completion reads config.toml and DSH_HOME/profiles saf
       'dshProfile = "x"',
       '[profiles.bad.name]',
       'dshProfile = "x"',
+      '[profiles."beta"."env"]',
+      'dshProfile = "nested"',
+      '[profiles."$(touch /tmp/pwn)"]',
+      'dshProfile = "pwn"',
       'body = "[profiles.not-a-header]"',
     ].join('\n') + '\n')
     const dshHome = join(root, 'dsh-home')
@@ -175,9 +179,10 @@ describe('dynamic profile completion reads config.toml and DSH_HOME/profiles saf
   function expectProfiles(output: string, shell: string): void {
     const lines = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0)
     for (const name of EXPECTED) expect(lines, `${shell}: ${name}`).toContain(name)
-    expect(lines, shell).not.toContain('bad.name')
-    expect(lines, shell).not.toContain('plain-file')
-    expect(lines, shell).not.toContain('not-a-header')
+    for (const bad of ['bad.name', 'plain-file', 'not-a-header', 'beta', '$(touch /tmp/pwn)', 'pwn']) {
+      expect(lines, `${shell}: ${bad}`).not.toContain(bad)
+    }
+    expect(lines.some(line => line.includes('pwn')), shell).toBe(false)
   }
 
   it('bash completes dynamic profile names (and never executes config values)', () => {
@@ -193,6 +198,13 @@ describe('dynamic profile completion reads config.toml and DSH_HOME/profiles saf
     ], { encoding: 'utf8', env })
     expect(result.status, result.stderr).toBe(0)
     expectProfiles(result.stdout, 'bash')
+    expect(existsSync(marker)).toBe(false)
+
+    const direct = spawnSync('bash', [
+      '-c', 'source "$1"; _dst_profiles', 'bash', script,
+    ], { encoding: 'utf8', env })
+    expect(direct.status, direct.stderr).toBe(0)
+    expectProfiles(direct.stdout, 'bash')
     expect(existsSync(marker)).toBe(false)
 
     // `--profile=<prefix>` also completes through the same safe reader.
@@ -225,6 +237,36 @@ describe('dynamic profile completion reads config.toml and DSH_HOME/profiles saf
     for (const shell of COMPLETION_VALUES.shell) expect(shells.stdout).toContain(shell)
   })
 
+  it('bash completes --permission=/--only= values, drops short = forms and registers default path completion', () => {
+    if (!haveCommand('bash')) return
+    const script = join(scratch(), 'dst.bash')
+    writeFileSync(script, completionScript('bash'))
+    const env = { ...process.env, PATH: process.env.PATH ?? '' }
+    for (const [word, expected] of [
+      ['--permission=', '--permission=workspace-write'],
+      ['--only=', '--only=flare'],
+    ] as const) {
+      const result = spawnSync('bash', [
+        '-c',
+        'source "$1"; COMP_WORDS=(dst "$2"); COMP_CWORD=1; _dst_complete; printf "%s\\n" "${COMPREPLY[@]}"',
+        'bash',
+        script,
+        word,
+      ], { encoding: 'utf8', env })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout, word).toContain(expected)
+    }
+    const registration = spawnSync('bash', [
+      '-c', 'source "$1"; complete -p dst; complete -p dsh-tui', 'bash', script,
+    ], { encoding: 'utf8', env })
+    expect(registration.status, registration.stderr).toBe(0)
+    expect(registration.stdout).toContain('complete -o default -F _dst_complete dst')
+    expect(registration.stdout).toContain('complete -o default -F _dst_complete dsh-tui')
+    const source = completionScript('bash')
+    expect(source).not.toContain('-p=*')
+    expect(source).not.toContain('-e=*')
+  })
+
   it('zsh reads dynamic profile names safely', () => {
     if (!haveCommand('zsh')) return
     const { root, env, marker } = profileEnv()
@@ -234,6 +276,27 @@ describe('dynamic profile completion reads config.toml and DSH_HOME/profiles saf
     expect(result.status, result.stderr).toBe(0)
     expectProfiles(result.stdout, 'zsh')
     expect(existsSync(marker)).toBe(false)
+  })
+
+  it('zsh _dst_profiles exits 0 with empty stderr on an empty profiles directory', () => {
+    if (!haveCommand('zsh')) return
+    const root = scratch()
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(join(dshHome, 'profiles'), { recursive: true })
+    const script = join(root, 'dst.zsh')
+    writeFileSync(script, completionScript('zsh'))
+    const env = {
+      ...process.env,
+      HOME: join(root, 'home'),
+      XDG_CONFIG_HOME: join(root, 'xdg-config'),
+      DSH_HOME: dshHome,
+      PATH: process.env.PATH ?? '',
+    }
+    const result = spawnSync('zsh', ['-c', 'source "$1"; _dst_profiles', 'zsh', script], { encoding: 'utf8', env })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('dsh-tui')
+    expect(result.stdout).toContain('flare')
   })
 
   it('fish reads dynamic profile names safely and registers completions', () => {

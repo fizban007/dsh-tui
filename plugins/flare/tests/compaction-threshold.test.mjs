@@ -162,3 +162,37 @@ test('the flare provider service fails clearly when no flare-compaction engine i
     service.adapter.close();
   }
 });
+
+test('the flare provider refuses a basic compaction engine instead of mutating its config', () => {
+  const provided = {};
+  const basicCompaction = { config: { thresholdRatio: 0.85, retainRatio: 0.2 } };
+  const ctx = {
+    provide(name, value) { provided[name] = value; },
+    effect(fn) { fn(); return () => {}; },
+    llm: { registerAdapter: () => () => {} },
+    get(name) {
+      if (name === 'flare') return provided.flare;
+      if (name === 'compaction') return basicCompaction;
+      return undefined;
+    },
+  };
+  applyFlare(ctx, {
+    provider: 'flare',
+    baseURL: 'http://127.0.0.1:8001',
+    apiKeyEnv: 'FLARE_API_KEY',
+    timeoutMs: 1000,
+    catalog: 'flare',
+    followMaxConcurrency: false,
+    retireTrunkOnSessionClose: false,
+  });
+  const service = provided.flare;
+  try {
+    assert.throws(() => service.getCompactionThreshold(), /flare-compaction engine/);
+    assert.throws(() => service.setCompactionThreshold(0.75), /flare-compaction engine/);
+    assert.deepEqual(basicCompaction.config, { thresholdRatio: 0.85, retainRatio: 0.2 });
+    // Validation still runs before the engine check.
+    assert.throws(() => service.setCompactionThreshold(0.99), /0\.50.*0\.95/);
+  } finally {
+    service.adapter.close();
+  }
+});

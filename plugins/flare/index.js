@@ -116,8 +116,6 @@ export function apply(ctx, config) {
       if (compaction !== undefined && typeof compaction.getCompactionThreshold === 'function') {
         return compaction.getCompactionThreshold();
       }
-      const configured = compaction?.config?.thresholdRatio;
-      if (typeof configured === 'number' && Number.isFinite(configured)) return configured;
       throw new Error('compaction threshold needs the flare-compaction engine in this profile');
     },
     /**
@@ -130,15 +128,11 @@ export function apply(ctx, config) {
     setCompactionThreshold(ratio) {
       const next = validateCompactionThreshold(ratio);
       const compaction = compactionService();
-      if (compaction !== undefined && typeof compaction.setCompactionThreshold === 'function') {
-        const applied = compaction.setCompactionThreshold(next);
-        return typeof applied === 'number' && Number.isFinite(applied) ? applied : next;
+      if (compaction === undefined || typeof compaction.setCompactionThreshold !== 'function') {
+        throw new Error('compaction threshold needs the flare-compaction engine in this profile');
       }
-      if (compaction !== undefined && compaction.config !== undefined && typeof compaction.config === 'object') {
-        Object.assign(compaction.config, { thresholdRatio: next });
-        return next;
-      }
-      throw new Error('compaction threshold needs the flare-compaction engine in this profile');
+      const applied = compaction.setCompactionThreshold(next);
+      return typeof applied === 'number' && Number.isFinite(applied) ? applied : next;
     },
     /** Publish one JSON-serializable worker progress event to local listeners. */
     emitWorkerProgress(event) {

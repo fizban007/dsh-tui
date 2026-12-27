@@ -16,6 +16,7 @@ import { mkdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import {
   BASE_NEUTRAL_CONFIG,
+  checkRepoLocalGitFilters,
   cleanGitEnv,
   inspectGitRepoRoot,
   withGitCeilingForCwd,
@@ -317,6 +318,17 @@ async function tryResolveName(
   if (branchRef.ok) return { collision: `branch ${branch} already exists in ${repoRoot}` }
   if (branchRef.code !== 1) throw new WorktreeError(`cannot inspect branch ${branch} in ${repoRoot}: ${gitDetail(branchRef)}`)
 
+  // Creating a worktree checks out HEAD, which can run a repo-local smudge/filter command.
+  // Run the same allowlist guard checkpoints use before `git worktree add` can execute one;
+  // reuse is exempt because it checks out nothing.
+  const filterCheck = await checkRepoLocalGitFilters(repoRoot, env, {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
+  if (!filterCheck.ok) {
+    if (filterCheck.aborted === true) throw new WorktreeError('worktree creation aborted')
+    throw new WorktreeError(filterCheck.error ?? 'untrusted repo-local git filter configured in .git/config')
+  }
+
   try {
     mkdirSync(dirname(worktreePath), { recursive: true })
   } catch (error) {
@@ -356,6 +368,7 @@ async function tryResolveName(
  *   touching git; a flag-like ref, NUL, control character or blank ref is rejected.
  * - Existing registered worktree at the state path: reused (`reused: true`).
  * - Branch `dst/<name>` already exists without a registered worktree: clear error/hint.
+ * - Repo-local git filters outside stock `git-lfs`: {@link WorktreeError} before checkout.
  * - Otherwise `git worktree add -b dst/<name> <path> -- <ref|HEAD>`; a requested ref only
  *   applies to creation and is reported as `ignoredRef` (never resetting the branch) on reuse.
  * - A generated name (no explicit name) retries up to five random slugs on collision.

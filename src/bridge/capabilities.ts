@@ -111,9 +111,10 @@ export interface BridgeServiceAvailability {
    */
   flareAnswerFormat?: boolean
   /**
-   * The mounted Flare provider also exposes `setCompactionThreshold` (live Flare
-   * compaction threshold control, `0.50`–`0.95`). Probed as a callable so an older
-   * provider without the hook advertises no verb it would only fail.
+   * The mounted Flare provider exposes `setCompactionThreshold` AND the profile mounts
+   * the `flare-compaction` engine with the safe setter (live Flare compaction threshold
+   * control, `0.50`–`0.95`). Probed as callables on both services so a provider-only or
+   * basic-compaction profile advertises no verb it could only fail.
    */
   flareCompactionThreshold?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
@@ -354,7 +355,9 @@ export function bridgeCapabilities(
 }
 
 /** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
-export type BridgeServiceLookup = (name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry') => unknown
+export type BridgeServiceLookup = (
+  name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry' | 'compaction'
+) => unknown
 
 /** Whether `service` exposes a callable `name` — the narrowest probe a verb can make. */
 function hasFunction(service: unknown, name: string): boolean {
@@ -430,6 +433,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const permissionPresets = serviceOf('permissionPresets')
   const agentPresets = serviceOf('agentPresets')
   const flare = serviceOf('flare')
+  const compaction = serviceOf('compaction')
   const agents = serviceOf('agents')
   const subagents = serviceOf('subagents')
   const jobs = serviceOf('jobs')
@@ -453,7 +457,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flareBtwCancel: hasFunction(flare, 'cancelBtw'),
     flareInterruptTool: hasFunction(flare, 'interruptActiveTool'),
     flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
-    flareCompactionThreshold: hasFunction(flare, 'setCompactionThreshold'),
+    flareCompactionThreshold: hasFunction(flare, 'setCompactionThreshold')
+      && hasFunction(compaction, 'setCompactionThreshold'),
     subagents: subagents !== undefined,
     subagentCancel: hasFunction(subagents, 'interrupt'),
     jobs: hasFunction(jobs, 'list'),

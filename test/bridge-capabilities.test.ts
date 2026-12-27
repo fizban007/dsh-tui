@@ -440,7 +440,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
 
     // Provider-only: the `flare` service exists with `allowSession` (what the provider
     // plugin provides) and no `runBtw` / `cancelBtw` (what the agent plugin adds).
-    const provider = { allowSession() {}, allowSessionOf() {}, setEndpoint() {} }
+    const provider = {
+      allowSession() {}, allowSessionOf() {}, setEndpoint() {}, setCompactionThreshold() {},
+    }
     const providerOnly = probeServiceAvailability(lookup({ flare: provider }))
     expect(providerOnly.flare).toBe(true)
     expect(providerOnly.flareBtw).toBe(false)
@@ -464,7 +466,10 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       setAnswerFormat() {},
       setCompactionThreshold() {},
     }
-    const mounted = probeServiceAvailability(lookup({ flare: full }))
+    const mounted = probeServiceAvailability(lookup({
+      flare: full,
+      compaction: { setCompactionThreshold() {} },
+    }))
     expect(mounted).toMatchObject({
       flare: true, flareBtw: true, flareBtwCancel: true, flareInterruptTool: true, flareAnswerFormat: true,
       flareCompactionThreshold: true,
@@ -492,6 +497,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       permissionPresets: { catalog() {} },
       agentPresets: { list() {} },
       flare: full,
+      compaction: { setCompactionThreshold() {} },
       subagents: { interrupt() {} },
       jobs: { list() {}, kill() {} },
       agents: { createFromData() {} },
@@ -580,26 +586,47 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(advertisedMethods(withoutHook)).not.toContain('flare/set-answer-format')
   })
 
-  it('gates flare/set-compaction-threshold on the provider hook beside the flare service', () => {
+  it('gates flare/set-compaction-threshold on callable setters on both provider and flare-compaction', () => {
     expect(advertisedMethods({ flare: true })).not.toContain('flare/set-compaction-threshold')
     expect(advertisedMethods({ flareCompactionThreshold: true })).not.toContain('flare/set-compaction-threshold')
     expect(advertisedMethods({ flare: true, flareCompactionThreshold: true }))
       .toContain('flare/set-compaction-threshold')
-    const withHook = probeServiceAvailability(name => (
-      name === 'flare' ? { setCompactionThreshold() {} } : undefined
+    const provider = { setCompactionThreshold() {} }
+    const engine = { setCompactionThreshold() {} }
+    const withHooks = probeServiceAvailability(name => (
+      name === 'flare' ? provider : name === 'compaction' ? engine : undefined
     ))
-    expect(withHook.flareCompactionThreshold).toBe(true)
-    expect(advertisedMethods(withHook)).toContain('flare/set-compaction-threshold')
+    expect(withHooks.flareCompactionThreshold).toBe(true)
+    expect(advertisedMethods(withHooks)).toContain('flare/set-compaction-threshold')
+    // A provider-only Flare profile (no flare-compaction engine) must not advertise it.
+    const providerOnly = probeServiceAvailability(name => (name === 'flare' ? provider : undefined))
+    expect(providerOnly.flareCompactionThreshold).toBe(false)
+    expect(advertisedMethods(providerOnly)).not.toContain('flare/set-compaction-threshold')
+    // A mounted engine without the provider hook must not advertise it either.
+    const engineOnly = probeServiceAvailability(name => (name === 'compaction' ? engine : undefined))
+    expect(engineOnly.flareCompactionThreshold).toBe(false)
+    expect(advertisedMethods(engineOnly)).not.toContain('flare/set-compaction-threshold')
+    // A basic compaction engine (config only, no safe setter) is not a Flare engine.
+    const basicEngine = probeServiceAvailability(name => (
+      name === 'flare' ? provider
+        : name === 'compaction' ? { config: { thresholdRatio: 0.85, retainRatio: 0.2 } } : undefined
+    ))
+    expect(basicEngine.flareCompactionThreshold).toBe(false)
+    expect(advertisedMethods(basicEngine)).not.toContain('flare/set-compaction-threshold')
     const withoutHook = probeServiceAvailability(name => (
-      name === 'flare' ? { setAnswerFormat() {} } : undefined
+      name === 'flare' ? { setAnswerFormat() {} } : name === 'compaction' ? engine : undefined
     ))
     expect(withoutHook.flareCompactionThreshold).toBe(false)
     expect(advertisedMethods(withoutHook)).not.toContain('flare/set-compaction-threshold')
     // Non-callable properties never advertise the verb.
     const nonCallable = probeServiceAvailability(name => (
-      name === 'flare' ? { setCompactionThreshold: true } : undefined
+      name === 'flare' ? { setCompactionThreshold: true } : name === 'compaction' ? engine : undefined
     ))
     expect(nonCallable.flareCompactionThreshold).toBe(false)
+    const nonCallableEngine = probeServiceAvailability(name => (
+      name === 'flare' ? provider : name === 'compaction' ? { setCompactionThreshold: true } : undefined
+    ))
+    expect(nonCallableEngine.flareCompactionThreshold).toBe(false)
     // The verb sits beside the other Flare set verbs and never on a bare/stock profile.
     expect(advertisedMethods({ flare: true, flareCompactionThreshold: true }))
       .not.toContain('flare/interrupt-tool')

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { extractWorktree, parseCliArgs } from '../src/cli.js'
 import {
@@ -263,5 +263,48 @@ describe('--worktree-ref start point (Piece #7)', () => {
     expect(git(again.path, 'rev-parse', 'HEAD')).toBe(localSha)
     expect(git(again.path, 'branch', '--show-current')).toBe('dst/keep')
     expect(readFileSync(join(again.path, 'local.txt'), 'utf8')).toBe('local edit\n')
+  })
+
+  it('refuses repo-local custom filters before worktree add while stock git-lfs stays allowed', async () => {
+    const { root, repo, state, env } = initRepo()
+    const marker = join(root, 'evil-smudge-ran')
+    writeFileSync(join(repo, '.gitattributes'), 'payload.txt filter=evil\n')
+    writeFileSync(join(repo, 'payload.txt'), 'payload\n')
+    git(repo, 'add', '.gitattributes', 'payload.txt')
+    git(repo, 'commit', '-q', '-m', 'attributes and payload')
+    git(repo, 'config', 'filter.evil.smudge', `touch '${marker}' && cat`)
+
+    await expect(resolveWorktree(repo, { name: 'evil-wt' }, { env })).rejects.toThrow(WorktreeError)
+    await expect(resolveWorktree(repo, { name: 'evil-wt' }, { env }))
+      .rejects.toThrow(/untrusted repo-local git filter \(filter\.evil\.smudge\)/)
+    expect(existsSync(marker)).toBe(false)
+    expect(existsSync(join(state, 'dsh-tui', 'worktrees', worktreeRepoSlug(repo), 'evil-wt'))).toBe(false)
+    expect(git(repo, 'branch', '--list', 'dst/evil-wt')).toBe('')
+    expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain('evil-wt')
+
+    // Exact stock git-lfs commands (including --skip-smudge) pass the same guard. A tiny
+    // shim supplies the missing git-lfs binary so checkout's approved smudge command runs.
+    const lfs = initRepo()
+    writeFileSync(join(lfs.repo, '.gitattributes'), 'payload.txt filter=lfs diff=lfs merge=lfs -text\n')
+    writeFileSync(join(lfs.repo, 'payload.txt'), 'payload\n')
+    git(lfs.repo, 'add', '.gitattributes', 'payload.txt')
+    git(lfs.repo, 'commit', '-q', '-m', 'lfs attributes and payload')
+    git(lfs.repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(lfs.repo, 'config', 'filter.lfs.required', 'true')
+    const shimDir = join(root, 'bin')
+    mkdirSync(shimDir)
+    writeFileSync(join(shimDir, 'git-lfs'), '#!/bin/sh\ncat\n', { encoding: 'utf8', mode: 0o755 })
+    chmodSync(join(shimDir, 'git-lfs'), 0o755)
+    const lfsEnv = { ...lfs.env, PATH: `${shimDir}${delimiter}${lfs.env.PATH ?? ''}` }
+    for (const [name, smudge] of [
+      ['lfs-wt', 'git-lfs smudge -- %f'],
+      ['lfs-skip-wt', 'git-lfs smudge --skip -- %f'],
+    ] as const) {
+      git(lfs.repo, 'config', 'filter.lfs.smudge', smudge)
+      const info = await resolveWorktree(lfs.repo, { name }, { env: lfsEnv })
+      expect(info).toMatchObject({ name, reused: false, branch: `dst/${name}` })
+      expect(existsSync(info.path)).toBe(true)
+      expect(git(info.path, 'branch', '--show-current')).toBe(`dst/${name}`)
+    }
   })
 })

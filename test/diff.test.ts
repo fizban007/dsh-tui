@@ -358,6 +358,28 @@ describe('renderUnifiedDiff', () => {
       }
     }
   })
+
+  it('treats +++/--- content inside a hunk as additions/deletions, not file headers', () => {
+    const tricky = [
+      'diff --git a/rules.md b/rules.md',
+      '--- a/rules.md',
+      '+++ b/rules.md',
+      '@@ -1,4 +1,4 @@',
+      ' keep',
+      '----',
+      '+++count',
+      ' tail',
+    ].join('\n')
+    const rows = renderUnifiedDiff(tricky, 80)
+    const text = rows.map(textOf)
+    expect(text[1]).toBe(`${INDENT}  --- a/rules.md`)
+    expect(text[2]).toBe(`${INDENT}  +++ b/rules.md`)
+    expect(text[5]).toContain(`${INDENT}- ---`)
+    expect(text[6]).toContain(`${INDENT}+ ++count`)
+    expect(rows[5]?.spans.every(span => span.bg === 'del_bg')).toBe(true)
+    expect(rows[6]?.spans.every(span => span.bg === 'add_bg')).toBe(true)
+    expect(text[7]).toBe(`${INDENT}   tail`)
+  })
 })
 
 /** The right-padding span of a shaded diff row (the last span, all spaces, line width). */
@@ -777,5 +799,53 @@ describe('wide side-by-side /diff layout (Piece #8)', () => {
     expect(textOf(diffOverlayHeader(overlayData(), 'all', 160))).not.toContain('Split')
     expect(textOf(diffOverlayFooter(0, 100, 30, 160))).not.toContain('s unified')
     expect(textOf(diffOverlayFooter(0, 100, 30, 160))).toContain('s split')
+  })
+
+  it('keeps hunk ---/+++ lines as del/add rows with accurate subsequent line numbers', () => {
+    const tricky = [
+      'diff --git a/rules.md b/rules.md',
+      '--- a/rules.md',
+      '+++ b/rules.md',
+      '@@ -1,4 +1,4 @@',
+      ' keep',
+      '----',
+      '+++count',
+      ' tail',
+    ].join('\n')
+    const rows = renderSplitDiff(tricky, 160, { indent: ' ' })
+    const text = rows.map(textOf)
+    expect(text[0]).toContain('diff --git a/rules.md b/rules.md')
+    expect(text.some(line => line.includes('--- a/rules.md'))).toBe(true)
+    expect(text.some(line => line.includes('+++ b/rules.md'))).toBe(true)
+    const pair = rows.find(row => textOf(row).includes('│') && textOf(row).includes('++count'))
+    expect(pair).toBeDefined()
+    const pairText = textOf(pair as RenderedLine)
+    expect(pairText).toMatch(/2\s+-\s+---\s+│\s+2\s+\+\s+\+\+count/)
+    expect(pair?.spans.some(span => span.bg === 'del_bg')).toBe(true)
+    expect(pair?.spans.some(span => span.bg === 'add_bg')).toBe(true)
+    const after = rows.find(row => textOf(row).includes('│') && textOf(row).includes('tail'))
+    expect(after).toBeDefined()
+    expect(textOf(after as RenderedLine).match(/3\s+tail/g) ?? []).toHaveLength(2)
+    for (const row of rows) expect(cellWidth(textOf(row))).toBeLessThanOrEqual(160)
+  })
+
+  it('never exceeds width for a hunkless diff over 999 lines or an over-wide indent', () => {
+    const hunkless = Array.from(
+      { length: 1005 },
+      (_, index) => `+const line${index + 1} = ${index + 1}`,
+    ).join('\n')
+    const rows = renderSplitDiff(hunkless, 160, { indent: ' ' })
+    expect(rows).toHaveLength(1005)
+    for (const row of rows) {
+      expect(cellWidth(textOf(row))).toBeLessThanOrEqual(160)
+      expect(textOf(row)).not.toContain('\n')
+    }
+    expect(textOf(rows[999] as RenderedLine)).toContain('1000')
+    expect(textOf(rows[1004] as RenderedLine)).toContain('1005')
+
+    const hugeIndent = renderSplitDiff('@@ -1 +1 @@\n-a\n+b', 160, { indent: 'x'.repeat(200) })
+    for (const row of hugeIndent) {
+      expect(cellWidth(textOf(row))).toBeLessThanOrEqual(160)
+    }
   })
 })
