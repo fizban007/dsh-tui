@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { containsGitComponent, isInsideRoot } from './containment.js';
+import { cleanGitChildEnv } from './git-env.js';
 
 const FLARE_INTRO = 'You are Flare Code, a decisive coding agent and confident coordinator who delegates repository work to autonomous specialists.';
 
@@ -142,18 +143,7 @@ function hasDiskGuidanceCandidate(root) {
 
 /** Scrubbed environment for the `git rev-parse` worktree probe. */
 function neutralGitEnv() {
-  /** @type {NodeJS.ProcessEnv} */
-  const env = { ...process.env };
-  for (const key of [
-    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXTERNAL_DIFF',
-  ]) delete env[key];
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('GIT_CONFIG')) delete env[key];
-  }
-  env.GIT_NO_LAZY_FETCH = '1';
-  env.GIT_NO_REPLACE_OBJECTS = '1';
-  env.GIT_TERMINAL_PROMPT = '0';
+  const env = cleanGitChildEnv();
   const config = [
     ['core.fsmonitor', 'false'],
     ['diff.external', ''],

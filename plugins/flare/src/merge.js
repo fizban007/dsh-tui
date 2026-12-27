@@ -468,6 +468,17 @@ function preservedLabel(candidates, subject) {
 }
 
 /**
+ * How a conflict reason describes preservation of one payload (the incoming proposal):
+ * `preserved <subject> as <written>` when that payload reached a candidate, otherwise an
+ * explicit failure even when another candidate (a `.base` or sibling copy) was written.
+ * Existing empty-candidate wording is kept for the complete-failure case.
+ */
+function preservedContentLabel(candidates, written, subject) {
+  if (written !== undefined || candidates.length === 0) return preservedLabel(candidates, subject);
+  return `could not preserve ${subject} (no conflict candidate could be written for it; kept ${candidates.join(', ')})`;
+}
+
+/**
  * Atomically replace `dest` with `content` through a short randomized sibling temp file.
  *
  * The temp name is `.dsh-apply-<16 hex>`: 27 bytes, independent of the destination's
@@ -847,6 +858,21 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       return undefined;
     }
   };
+  /**
+   * Preserve one piece of content at a candidate name and record it in `candidates` when
+   * written. Whenever real bytes (non-undefined) fail to write, flag `hasUnpreserved`
+   * immediately: a cleanly written `.base` or sibling candidate must never mask a lost
+   * incoming file or symlink payload.
+   */
+  const preserveCandidate = async (firstRel, bytes, candidates) => {
+    const written = await allocateCandidate(firstRel, bytes);
+    if (written !== undefined) {
+      if (!candidates.includes(written)) candidates.push(written);
+      return written;
+    }
+    if (bytes !== undefined) hasUnpreserved = true;
+    return undefined;
+  };
   // A leaf-vs-directory conflict across siblings — a regular file or a symlink against a
   // path beneath it (re-audit H09) — is resolved before any layer is applied: applying `f`
   // and `f/child` one after the other silently converts (and destroys) the first result.
@@ -855,6 +881,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   const { ancestors: structural, typeClashes, symlinkTargets } = await structuralConflicts(changedByWorkspace);
   /** The ancestor paths whose entries were preserved as candidates, by candidate name. */
   const ancestorCandidates = new Map();
+  /** Whether each structural ancestor's own proposal reached a candidate. */
+  const ancestorPreserved = new Map();
   /** Each structural ancestor path → what kind of entry it proposed: `file` or `symlink`. */
   const ancestorLabels = new Map();
   /** `${index}\u0000${rel}` of a descendant → the ancestor paths it collides with. */
@@ -882,23 +910,19 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const symlinkProposal = incomingStat?.isSymbolicLink() === true;
       const incoming = await incomingCandidateBytes(change);
       const candidates = [];
-      for (const [suffix, bytes] of [['conflict', incoming], ['base', base.get(change.rel)]]) {
-        const written = await allocateCandidate(`${change.rel}.${suffix}`, bytes);
-        if (written !== undefined && !candidates.includes(written)) candidates.push(written);
-      }
-      if (candidates.length === 0 && (incoming !== undefined || base.get(change.rel) !== undefined)) {
-        hasUnpreserved = true;
-      }
+      const incomingWritten = await preserveCandidate(`${change.rel}.conflict`, incoming, candidates);
+      await preserveCandidate(`${change.rel}.base`, base.get(change.rel), candidates);
       const known = ancestorCandidates.get(change.rel);
       if (known === undefined) ancestorCandidates.set(change.rel, [...candidates]);
       else for (const candidate of candidates) if (!known.includes(candidate)) known.push(candidate);
+      ancestorPreserved.set(change.rel, incomingWritten !== undefined);
       ancestorLabels.set(change.rel, symlinkProposal ? 'symlink' : 'file');
       const descendants = record.descendants.map(entry => entry.rel).join(', ');
       const proposalLabel = symlinkProposal ? 'this symlink' : 'this file';
       conflicts.push({
         rel: change.rel,
         kind: 'structural',
-        reason: `structural conflict — ${descendants} need${record.descendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the directory and ${preservedLabel(candidates, proposalLabel)}`,
+        reason: `structural conflict — ${descendants} need${record.descendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the directory and ${preservedContentLabel(candidates, incomingWritten, proposalLabel)}`,
         candidates,
         ...owned,
       });
@@ -926,12 +950,13 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
      * two proposals the `.conflict` copy and `.conflict.1` copy belong to different
      * siblings, so attributing both to the file's owner lost the link's attribution.
      */
-    let hadContent = false;
+    let lostProposal = false;
     const preserve = async (bytes, sourceOwner) => {
-      if (bytes !== undefined) hadContent = true;
-      const written = await allocateCandidate(`${rel}.conflict`, bytes);
-      if (written === undefined) return;
-      if (!candidates.includes(written)) candidates.push(written);
+      const written = await preserveCandidate(`${rel}.conflict`, bytes, candidates);
+      if (written === undefined) {
+        if (bytes !== undefined) lostProposal = true;
+        return;
+      }
       if (sourceOwner !== undefined && sourceOwner !== null) addModified(written, sourceOwner);
     };
     const fileChanges = clash.files.map(index => ({ index, change: changedByWorkspace[index].find(entry => entry.rel === rel) }));
@@ -943,14 +968,16 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       if (bytes !== undefined) targetTexts.push(bytes.toString('utf8'));
       await preserve(bytes, ownerAt(entry.index));
     }
-    if (candidates.length === 0 && hadContent) hasUnpreserved = true;
+    const bothLabel = lostProposal
+      ? preservedContentLabel(candidates, undefined, 'both proposals')
+      : preservedLabel(candidates, 'both proposals');
     const targetLabel = targetTexts.map(text => `-> ${text}`).join(', ');
     for (const entry of symlinkChanges) {
       const owner = ownerAt(entry.index);
       conflicts.push({
         rel,
         kind: 'structural',
-        reason: `structural conflict — sibling file ${rel} cannot share this path with this symlink (${targetLabel}); kept the file and ${preservedLabel(candidates, 'both proposals')}`,
+        reason: `structural conflict — sibling file ${rel} cannot share this path with this symlink (${targetLabel}); kept the file and ${bothLabel}`,
         candidates: [...candidates],
         ...(owner === undefined || owner === null ? {} : { owner }),
       });
@@ -961,7 +988,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       conflicts.push({
         rel,
         kind: 'structural',
-        reason: `structural conflict — sibling symlink ${rel} (${targetLabel}) cannot share this path with sibling file ${rel}; kept the file at ${rel} and ${preservedLabel(candidates, 'both proposals')}`,
+        reason: `structural conflict — sibling symlink ${rel} (${targetLabel}) cannot share this path with sibling file ${rel}; kept the file at ${rel} and ${bothLabel}`,
         candidates: [...candidates],
         ...(owner === undefined || owner === null ? {} : { owner }),
       });
@@ -990,17 +1017,17 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     if (structural.has(rel) || typeClashes.has(rel)) continue;
     const winner = entries[0];
     const candidates = [];
+    let lostTarget = false;
     for (const loser of entries.slice(1)) {
       const owner = ownerAt(loser.index);
       const owned = owner === undefined || owner === null ? {} : { owner };
-      const written = await allocateCandidate(`${rel}.conflict`, Buffer.from(loser.target, 'utf8'));
-      if (written !== undefined && !candidates.includes(written)) candidates.push(written);
-      if (written === undefined) hasUnpreserved = true;
+      const written = await preserveCandidate(`${rel}.conflict`, Buffer.from(loser.target, 'utf8'), candidates);
+      if (written === undefined) lostTarget = true;
       blockedTypeClashes.add(`${loser.index}\u0000${rel}`);
       conflicts.push({
         rel,
         kind: 'structural',
-        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} already claims this path; kept that symlink and ${preservedLabel(candidates, `this symlink (-> ${loser.target})`)}`,
+        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} already claims this path; kept that symlink and ${preservedContentLabel(candidates, written, `this symlink (-> ${loser.target})`)}`,
         candidates: [...candidates],
         ...owned,
       });
@@ -1011,7 +1038,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       conflicts.push({
         rel,
         kind: 'structural',
-        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} and another symlink target cannot share this path; kept this symlink and ${preservedLabel(candidates, 'the other target')}`,
+        reason: `structural conflict — sibling symlink ${rel} -> ${winner.target} and another symlink target cannot share this path; kept this symlink and ${lostTarget ? preservedContentLabel(candidates, undefined, 'the other target') : preservedLabel(candidates, 'the other target')}`,
         candidates: [...candidates],
         ...(winnerOwner === undefined || winnerOwner === null ? {} : { owner: winnerOwner }),
       });
@@ -1040,16 +1067,20 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const bytes = await landedLeafBytes(canonicalRoot, ancestor, leaf.kind);
       if (bytes === undefined) return undefined;
       const candidates = [];
-      for (const [suffix, content] of [['conflict', bytes], ['base', base.get(ancestor) ?? providedBytes?.get(ancestor)]]) {
-        const written = await allocateCandidate(`${ancestor}.${suffix}`, content);
-        if (written !== undefined && !candidates.includes(written)) candidates.push(written);
-      }
-      if (candidates.length === 0) return undefined;
+      const landedWritten = await preserveCandidate(`${ancestor}.conflict`, bytes, candidates);
+      const baseContent = base.get(ancestor) ?? providedBytes?.get(ancestor);
+      const baseWritten = await preserveCandidate(`${ancestor}.base`, baseContent, candidates);
+      // The landed leaf's own bytes must reach a candidate before its path is freed: a
+      // cleanly written `.base` candidate cannot stand in for the bytes about to be removed.
+      if (landedWritten === undefined) return undefined;
       await fs.rm(path.join(canonicalRoot, ancestor), { force: true }).catch(() => {});
+      const baseNote = baseContent !== undefined && baseWritten === undefined
+        ? ' (could not preserve the base bytes)'
+        : '';
       conflicts.push({
         rel: ancestor,
         kind: 'structural',
-        reason: `structural conflict — ${why}; kept ${kept} and preserved this ${leaf.kind} as ${candidates.join(', ')}`,
+        reason: `structural conflict — ${why}; kept ${kept} and preserved this ${leaf.kind} as ${candidates.join(', ')}${baseNote}`,
         candidates,
         ...(leaf.owner === undefined || leaf.owner === null ? {} : { owner: leaf.owner }),
       });
@@ -1082,21 +1113,19 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const lateTarget = await incomingCandidateBytes(change);
           if (landedTarget !== undefined && lateTarget !== undefined && landedTarget.equals(lateTarget)) continue;
           const candidates = [];
-          const written = await allocateCandidate(`${change.rel}.conflict`, lateTarget);
-          if (written !== undefined) candidates.push(written);
-          if (candidates.length === 0 && lateTarget !== undefined) hasUnpreserved = true;
+          const written = await preserveCandidate(`${change.rel}.conflict`, lateTarget, candidates);
           const landedOwner = landedHere.owner;
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling symlink ${change.rel} -> ${landedTarget?.toString('utf8') ?? '?'} already landed at this path; kept it and ${preservedLabel(candidates, 'this symlink')}`,
+            reason: `structural conflict — sibling symlink ${change.rel} -> ${landedTarget?.toString('utf8') ?? '?'} already landed at this path; kept it and ${preservedContentLabel(candidates, written, 'this symlink')}`,
             candidates: [...candidates],
             ...owned,
           });
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling symlink ${change.rel} -> ${lateTarget?.toString('utf8') ?? '?'} cannot share this path with the landed symlink; kept the landed symlink and ${preservedLabel(candidates, 'the late symlink target')}`,
+            reason: `structural conflict — sibling symlink ${change.rel} -> ${lateTarget?.toString('utf8') ?? '?'} cannot share this path with the landed symlink; kept the landed symlink and ${preservedContentLabel(candidates, written, 'the late symlink target')}`,
             candidates: [...candidates],
             ...(landedOwner === undefined || landedOwner === null ? {} : { owner: landedOwner }),
           });
@@ -1151,20 +1180,18 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // A landed regular file owns the path: keep it and preserve the link's target.
           const candidates = [];
           const linkBytes = await incomingCandidateBytes(change);
-          const written = await allocateCandidate(`${change.rel}.conflict`, linkBytes);
-          if (written !== undefined) candidates.push(written);
-          if (candidates.length === 0 && linkBytes !== undefined) hasUnpreserved = true;
+          const written = await preserveCandidate(`${change.rel}.conflict`, linkBytes, candidates);
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling file ${change.rel} already landed at this path; kept the file and ${preservedLabel(candidates, 'this symlink')}`,
+            reason: `structural conflict — sibling file ${change.rel} already landed at this path; kept the file and ${preservedContentLabel(candidates, written, 'this symlink')}`,
             candidates: [...candidates],
             ...owned,
           });
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling symlink ${change.rel} cannot share this path; kept the landed file and ${preservedLabel(candidates, 'the symlink target')}`,
+            reason: `structural conflict — sibling symlink ${change.rel} cannot share this path; kept the landed file and ${preservedContentLabel(candidates, written, 'the symlink target')}`,
             candidates: [...candidates],
             ...(landedHere.owner === undefined || landedHere.owner === null ? {} : { owner: landedHere.owner }),
           });
@@ -1179,28 +1206,28 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // never land at its own path — keep its bytes as candidates.
           const incoming = await incomingCandidateBytes(change);
           const candidates = [];
-          for (const [suffix, bytes] of [['conflict', incoming], ['base', base.get(change.rel)]]) {
-            const written = await allocateCandidate(`${change.rel}.${suffix}`, bytes);
-            if (written !== undefined && !candidates.includes(written)) candidates.push(written);
-          }
-          if (candidates.length === 0 && (incoming !== undefined || base.get(change.rel) !== undefined)) {
-            hasUnpreserved = true;
-          }
+          const incomingWritten = await preserveCandidate(`${change.rel}.conflict`, incoming, candidates);
+          await preserveCandidate(`${change.rel}.base`, base.get(change.rel), candidates);
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — ${landedDescendants.join(', ')} already landed and need${landedDescendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the landed directory and ${preservedLabel(candidates, `this ${leafLabel}`)}`,
+            reason: `structural conflict — ${landedDescendants.join(', ')} already landed and need${landedDescendants.length === 1 ? 's' : ''} ${change.rel} to be a directory; kept the landed directory and ${preservedContentLabel(candidates, incomingWritten, `this ${leafLabel}`)}`,
             candidates,
             ...owned,
           });
           // Each landed descendant is told which sibling's leaf could not share its path —
           // the same report a one-shot merge gives the descendant's owner.
+          const preservedClause = incomingWritten !== undefined
+            ? `was preserved as ${candidates.join(', ')}`
+            : candidates.length === 0
+              ? 'could not be preserved (no conflict candidate could be written)'
+              : `could not be preserved (no conflict candidate could be written for it; kept ${candidates.join(', ')})`;
           for (const descendant of landedDescendants) {
             const landedOwner = landedLeaves.get(descendant).owner;
             conflicts.push({
               rel: descendant,
               kind: 'structural',
-              reason: `structural conflict — sibling ${leafLabel} ${change.rel} cannot share this path and ${candidates.length === 0 ? 'could not be preserved (no conflict candidate could be written)' : `was preserved as ${candidates.join(', ')}`}; kept the directory form`,
+              reason: `structural conflict — sibling ${leafLabel} ${change.rel} cannot share this path and ${preservedClause}; kept the directory form`,
               candidates: [...candidates],
               ...(landedOwner === undefined || landedOwner === null ? {} : { owner: landedOwner }),
             });
@@ -1327,12 +1354,17 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const ancestorPaths = descendantAncestors.get(`${index}\u0000${change.rel}`);
         if (ancestorPaths !== undefined) {
           const candidates = ancestorPaths.flatMap(ancestor => ancestorCandidates.get(ancestor) ?? []);
-          if (candidates.length === 0) hasUnpreserved = true;
+          const allPreserved = ancestorPaths.every(ancestor => ancestorPreserved.get(ancestor) === true);
+          const preservedClause = allPreserved
+            ? `was preserved as ${candidates.join(', ')}`
+            : candidates.length === 0
+              ? 'could not be preserved (no conflict candidate could be written)'
+              : `could not be preserved (no conflict candidate could be written for one; kept ${candidates.join(', ')})`;
           const labels = [...new Set(ancestorPaths.map(ancestor => ancestorLabels.get(ancestor) ?? 'file'))];
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
-            reason: `structural conflict — sibling ${labels.join(' and ')} ${ancestorPaths.join(', ')} cannot share this path and ${candidates.length === 0 ? 'could not be preserved (no conflict candidate could be written)' : `was preserved as ${candidates.join(', ')}`}; kept the directory form`,
+            reason: `structural conflict — sibling ${labels.join(' and ')} ${ancestorPaths.join(', ')} cannot share this path and ${preservedClause}; kept the directory form`,
             candidates,
             ...owned,
           });
@@ -1376,16 +1408,15 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       if (ancestorChange !== undefined) {
         const candidates = [];
         const incoming = await incomingCandidateBytes(change);
-        const written = await allocateCandidate(flattenedConflictCandidate(change.rel), incoming);
-        if (written !== undefined) candidates.push(written);
-        if (candidates.length === 0 && incoming !== undefined) hasUnpreserved = true;
+        const written = await preserveCandidate(flattenedConflictCandidate(change.rel), incoming, candidates);
         const label = (kind) => ENTRY_KIND_LABEL[kind] ?? kind;
+        const preserved = preservedContentLabel(candidates, written, 'this change');
         conflicts.push({
           rel: change.rel,
           kind: 'structural',
           reason: ancestorChange.contentChanged === true
-            ? `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} whose content changed after this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`
-            : `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`,
+            ? `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} whose content changed after this worker wrote ${change.rel}; kept the repository's entry and ${preserved}`
+            : `structural conflict — the repository entry ${ancestorChange.prefix} is ${label(ancestorChange.current)} now but was ${label(ancestorChange.recorded)} when this worker wrote ${change.rel}; kept the repository's entry and ${preserved}`,
           candidates,
           ...owned,
         });
@@ -1421,23 +1452,24 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       /**
        * Keep the live entry, preserve the incoming proposal (its bytes or its link target)
        * as a candidate beside it, and report the conflict for this sibling.
-       * @param {(candidates: string[]) => string} describe builds the conflict reason
+       * @param {(candidates: string[], written: string | undefined) => string} describe builds
+       *   the conflict reason (`written` is where the incoming payload reached a candidate,
+       *   or `undefined` when it could not be preserved)
        * @param {'structural' | 'text' | 'binary'} [kind]
        */
       const keepLive = async (describe, kind = 'structural') => {
         const candidates = [];
-        const written = await allocateCandidate(`${change.rel}.conflict`, theirsBytes);
-        if (written !== undefined) candidates.push(written);
+        const written = await preserveCandidate(`${change.rel}.conflict`, theirsBytes, candidates);
         // A symlink the editor changed, on top of which the worker proposed something else:
         // keep the base's target text beside the candidates too, as binary conflicts do.
+        let baseLost = false;
         if (recordedLink !== undefined && live.kind === 'symlink' && live.link !== recordedLink) {
-          const writtenBase = await allocateCandidate(`${change.rel}.base`, Buffer.from(recordedLink, 'utf8'));
-          if (writtenBase !== undefined && !candidates.includes(writtenBase)) candidates.push(writtenBase);
+          const baseWritten = await preserveCandidate(`${change.rel}.base`, Buffer.from(recordedLink, 'utf8'), candidates);
+          baseLost = baseWritten === undefined;
         }
-        // Only real incoming bytes (file content or link target) count: a staged directory
-        // over a special file has no bytes to preserve and must not flag the settlement.
-        if (candidates.length === 0 && theirsBytes !== undefined) hasUnpreserved = true;
-        conflicts.push({ rel: change.rel, kind, reason: describe(candidates), candidates, ...owned });
+        let reason = describe(candidates, written);
+        if (baseLost) reason += ' (could not preserve the base symlink target)';
+        conflicts.push({ rel: change.rel, kind, reason, candidates, ...owned });
         for (const candidate of candidates) addModified(candidate, owner);
       };
       /**
@@ -1461,18 +1493,16 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         } catch (error) {
           const detail = describeFsError(error);
           const candidates = [];
-          if (theirsBytes !== undefined) {
-            const written = await allocateCandidate(`${change.rel}.conflict`, theirsBytes);
-            if (written !== undefined) candidates.push(written);
-          }
+          const written = theirsBytes === undefined
+            ? undefined
+            : await preserveCandidate(`${change.rel}.conflict`, theirsBytes, candidates);
           const subject = theirsLink !== undefined ? 'this symlink' : 'this file';
-          if (theirsBytes !== undefined && candidates.length === 0) hasUnpreserved = true;
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
             reason: theirsBytes === undefined
               ? `structural conflict — could not ${action} ${change.rel} (${detail}); kept the repository's entry`
-              : `structural conflict — could not ${action} ${change.rel} (${detail}); kept the repository's entry and ${preservedLabel(candidates, subject)}`,
+              : `structural conflict — could not ${action} ${change.rel} (${detail}); kept the repository's entry and ${preservedContentLabel(candidates, written, subject)}`,
             candidates,
             ...owned,
           });
@@ -1495,7 +1525,8 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
        * or link target) beside it, and report every entry that survived the deletion
        * (Round-4 T12).
        * @param {any} state the deletion-scope classification of the live directory
-       * @param {(candidates: string[]) => string} describe builds the conflict reason
+       * @param {(candidates: string[], written: string | undefined) => string} describe builds
+       *   the conflict reason
        */
       const keepLiveDirectory = async (state, describe, kind = /** @type {'structural' | 'text' | 'binary'} */ ('structural')) => {
         await keepLive(describe, kind);
@@ -1537,7 +1568,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const identicalLink = live.kind === 'symlink' && !deleting && theirsLink !== undefined
           && live.link === theirsLink;
         if (identicalFile || identicalLink) continue;
-        await keepLive(candidates => `structural conflict — the repository entry ${change.rel} cannot be verified against the base this worker started from; kept the repository's entry and ${preservedLabel(candidates, 'this change')}`);
+        await keepLive((candidates, written) => `structural conflict — the repository entry ${change.rel} cannot be verified against the base this worker started from; kept the repository's entry and ${preservedContentLabel(candidates, written, 'this change')}`);
         continue;
       }
 
@@ -1546,7 +1577,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       // as `dir`), so the apply would `rm -rf` the editor's files (Round-3 R12).
       if (live.kind === 'dir' && recordedKind !== undefined && recordedKind !== 'dir') {
         const state = await liveDirectoryScope();
-        await keepLiveDirectory(state, candidates => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker staged the change; kept the directory and ${preservedLabel(candidates, 'this change')}`);
+        await keepLiveDirectory(state, (candidates, written) => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker staged the change; kept the directory and ${preservedContentLabel(candidates, written, 'this change')}`);
         continue;
       }
 
@@ -1573,7 +1604,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             // The worker kept the base target; the editor's link wins.
             continue;
           }
-          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that a sibling symlink (-> ${theirsLink}) cannot replace; kept the repository's symlink and ${preservedLabel(candidates, 'this symlink')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that a sibling symlink (-> ${theirsLink}) cannot replace; kept the repository's symlink and ${preservedContentLabel(candidates, written, 'this symlink')}`);
           continue;
         }
         if (live.kind === 'dir') {
@@ -1590,9 +1621,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLiveDirectory(state, candidates => recordedKind === 'dir'
-            ? `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a symlink (-> ${theirsLink}); kept the directory and ${preservedLabel(candidates, 'this symlink')}`
-            : `structural conflict — the repository entry ${change.rel} changed to a directory after this worker staged this symlink; kept it and ${preservedLabel(candidates, 'this symlink')}`);
+          await keepLiveDirectory(state, (candidates, written) => recordedKind === 'dir'
+            ? `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a symlink (-> ${theirsLink}); kept the directory and ${preservedContentLabel(candidates, written, 'this symlink')}`
+            : `structural conflict — the repository entry ${change.rel} changed to a directory after this worker staged this symlink; kept it and ${preservedContentLabel(candidates, written, 'this symlink')}`);
           continue;
         }
         if (live.kind === 'file') {
@@ -1608,7 +1639,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLive(candidates => `structural conflict — the repository holds a regular file at ${change.rel} that this symlink (-> ${theirsLink}) cannot replace; kept the file and ${preservedLabel(candidates, 'this symlink')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository holds a regular file at ${change.rel} that this symlink (-> ${theirsLink}) cannot replace; kept the file and ${preservedContentLabel(candidates, written, 'this symlink')}`);
           continue;
         }
         if (live.kind === 'absent' && recordedKind === 'symlink' && recordedLink === theirsLink) {
@@ -1616,12 +1647,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           continue;
         }
         if (live.kind !== 'absent') {
-          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} changed to ${ENTRY_KIND_LABEL[live.kind] ?? live.kind} after this worker staged this symlink; kept it and ${preservedLabel(candidates, 'this symlink')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository entry ${change.rel} changed to ${ENTRY_KIND_LABEL[live.kind] ?? live.kind} after this worker staged this symlink; kept it and ${preservedContentLabel(candidates, written, 'this symlink')}`);
           continue;
         }
         if (recordedKind === 'file' || recordedKind === 'symlink') {
           // The editor deleted a path the worker re-staged as a link (Round-4 T19).
-          await keepLive(candidates => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker staged this symlink); kept it deleted and ${preservedLabel(candidates, 'this symlink')}`);
+          await keepLive((candidates, written) => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker staged this symlink); kept it deleted and ${preservedContentLabel(candidates, written, 'this symlink')}`);
           continue;
         }
         const landed = await mutateOrConflict(async () => {
@@ -1638,7 +1669,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         if (live.kind === 'absent') continue;
         if (live.kind === 'dir') {
           if (recordedKind !== undefined && recordedKind !== 'dir') {
-            await keepLive(candidates => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker removed it; kept the directory`, 'text');
+            await keepLive((candidates, written) => `structural conflict — the repository holds a directory at ${change.rel} that appeared after this worker removed it; kept the directory`, 'text');
             continue;
           }
           // The directory the worker removed: remove it only when its live subtree is what
@@ -1648,11 +1679,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // directory is kept and reported instead of `rm -rf`'d (v0.6.4 H09).
           const state = await liveDirectoryScope();
           if (state === undefined) {
-            await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} cannot be verified against the tree this worker removed; kept the directory and ${preservedLabel(candidates, 'this deletion')}`, 'text');
+            await keepLiveDirectory(state, (candidates, written) => `structural conflict — the repository directory ${change.rel} cannot be verified against the tree this worker removed; kept the directory and ${preservedContentLabel(candidates, written, 'this deletion')}`, 'text');
             continue;
           }
           if ((state.preserved ?? []).length > 0) {
-            await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker removed it; kept the directory`, 'text');
+            await keepLiveDirectory(state, (candidates, written) => `structural conflict — the repository directory ${change.rel} gained entries after this worker removed it; kept the directory`, 'text');
             continue;
           }
           const landed = await mutateOrConflict(() => fs.rm(dest, { recursive: true, force: true }), 'remove the directory');
@@ -1666,7 +1697,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that changed after this worker removed it; kept the symlink`, 'text');
+          await keepLive((candidates, written) => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that changed after this worker removed it; kept the symlink`, 'text');
           continue;
         }
         if (live.kind === 'file') {
@@ -1678,7 +1709,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLive(candidates => `delete-vs-edit conflict — the repository changed ${change.rel} after this worker removed it; kept the repository's file`, 'text');
+          await keepLive((candidates, written) => `delete-vs-edit conflict — the repository changed ${change.rel} after this worker removed it; kept the repository's file`, 'text');
           continue;
         }
         const landed = await mutateOrConflict(() => fs.rm(dest, { recursive: true, force: true }), 'remove');
@@ -1703,7 +1734,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLiveDirectory(state, candidates => `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a file; kept the directory and ${preservedLabel(candidates, 'this file')}`);
+          await keepLiveDirectory(state, (candidates, written) => `structural conflict — the repository directory ${change.rel} gained entries after this worker replaced it with a file; kept the directory and ${preservedContentLabel(candidates, written, 'this file')}`);
           continue;
         }
         if (live.kind === 'symlink') {
@@ -1717,7 +1748,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (landed) addModified(change.rel, owner);
             continue;
           }
-          await keepLive(candidates => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that this regular file cannot replace; kept the symlink and ${preservedLabel(candidates, 'this file')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository holds the symlink ${change.rel} -> ${live.link ?? '?'} that this regular file cannot replace; kept the symlink and ${preservedContentLabel(candidates, written, 'this file')}`);
           continue;
         }
         if (live.kind === 'absent' && (recordedKind === 'file' || recordedKind === 'symlink')) {
@@ -1727,11 +1758,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const unchanged = recordedKind === 'file' && baseBytes !== undefined && theirs.equals(baseBytes)
             && !modeChanged(theirsStat?.mode, baseMode);
           if (unchanged) continue;
-          await keepLive(candidates => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker edited it); kept it deleted and ${preservedLabel(candidates, 'this file')}`, 'text');
+          await keepLive((candidates, written) => `delete-vs-edit conflict — the repository no longer holds ${change.rel} (deleted after this worker edited it); kept it deleted and ${preservedContentLabel(candidates, written, 'this file')}`, 'text');
           continue;
         }
         if (live.kind === 'other') {
-          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedLabel(candidates, 'this file')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedContentLabel(candidates, written, 'this file')}`);
           continue;
         }
       }
@@ -1763,7 +1794,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             continue;
           }
         } else if (live.kind === 'other') {
-          await keepLive(candidates => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedLabel(candidates, 'this change')}`);
+          await keepLive((candidates, written) => `structural conflict — the repository entry ${change.rel} is a special file that this change cannot replace; kept it and ${preservedContentLabel(candidates, written, 'this change')}`);
           continue;
         }
         // The worker's own replacement: the live leaf (unchanged since the base, or absent)
@@ -1837,22 +1868,24 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // already in place (ours) and preserve the original bytes and the incoming
         // candidate beside it, so nothing is destroyed.
         const candidates = [];
-        for (const [suffix, bytes] of [['base', baseBytes], ['theirs', theirs]]) {
-          const written = await allocateCandidate(`${change.rel}.${suffix}`, bytes);
-          if (written !== undefined) candidates.push(written);
-        }
+        const baseWritten = await preserveCandidate(`${change.rel}.base`, baseBytes, candidates);
+        const theirsWritten = await preserveCandidate(`${change.rel}.theirs`, theirs, candidates);
         // A `chmod` this sibling made still belongs to the file, even when its bytes
         // conflict: the modes are independent of the content merge.
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
         }
-        if (candidates.length === 0 && (baseBytes !== undefined || theirs !== undefined)) hasUnpreserved = true;
+        const missingPayloads = [];
+        if (baseBytes !== undefined && baseWritten === undefined) missingPayloads.push('base bytes');
+        if (theirs !== undefined && theirsWritten === undefined) missingPayloads.push('incoming bytes');
         conflicts.push({
           rel: change.rel,
           kind: 'binary',
-          reason: candidates.length === 0 && (baseBytes !== undefined || theirs !== undefined)
-            ? 'binary conflict — kept ours in place, no markers written; could not preserve the conflicting bytes (no conflict candidate could be written)'
-            : 'binary conflict — kept ours in place, no markers written',
+          reason: missingPayloads.length === 0
+            ? 'binary conflict — kept ours in place, no markers written'
+            : candidates.length === 0
+              ? 'binary conflict — kept ours in place, no markers written; could not preserve the conflicting bytes (no conflict candidate could be written)'
+              : `binary conflict — kept ours in place, no markers written; kept ${candidates.join(', ')} but could not preserve the ${missingPayloads.join(' and ')} (no conflict candidate could be written for ${missingPayloads.length === 1 ? 'it' : 'them'})`,
           candidates,
           ...owned,
         });
@@ -1870,13 +1903,11 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         // decoded through UTF-8 or stamped over with markers — and the incoming bytes are
         // preserved as a candidate beside it.
         const candidates = [];
-        const written = await allocateCandidate(`${change.rel}.conflict`, theirs);
-        if (written !== undefined) candidates.push(written);
-        if (candidates.length === 0 && theirs !== undefined) hasUnpreserved = true;
+        const written = await preserveCandidate(`${change.rel}.conflict`, theirs, candidates);
         conflicts.push({
           rel: change.rel,
           kind: 'text',
-          reason: `merge tool unavailable — kept the repository's file and ${preservedLabel(candidates, 'this change')}`,
+          reason: `merge tool unavailable — kept the repository's file and ${preservedContentLabel(candidates, written, 'this change')}`,
           candidates,
           ...owned,
         });

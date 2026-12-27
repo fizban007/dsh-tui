@@ -2141,6 +2141,40 @@ test('a conflict whose candidates cannot be written reports unpreserved and clai
   }
 });
 
+test('a written f.base candidate never masks a lost incoming f.theirs payload', async () => {
+  // The binary conflict path preserves `.base` then `.theirs`. When every `.theirs` name is
+  // already taken, `.base` still writes cleanly: the settlement must flag `unpreserved` and
+  // the reason must name the lost incoming bytes instead of claiming everything survived.
+  const repo = await makeRepo('flare-candidate-partial-');
+  try {
+    const base = Buffer.from([0, 1, 2, 3]);
+    const ours = Buffer.from([0, 1, 2, 4]);
+    const theirs = Buffer.from([0, 1, 2, 5]);
+    await fs.writeFile(path.join(repo, 'f'), base);
+    for (let attempt = 0; attempt <= 20; attempt += 1) {
+      await fs.writeFile(path.join(repo, attempt === 0 ? 'f.theirs' : `f.theirs.${attempt}`), 'taken\n');
+    }
+    const first = makeWorkspace(repo);
+    const second = makeWorkspace(repo);
+    await fs.writeFile(path.join(first.upper, 'f'), ours);
+    await fs.writeFile(path.join(second.upper, 'f'), theirs);
+
+    const merged = await mergeModifyWorkspaces(repo, [first, second]);
+
+    assert.equal(merged.conflicts.length, 1, JSON.stringify(merged.conflicts));
+    const conflict = merged.conflicts[0];
+    assert.equal(conflict.kind, 'binary');
+    assert.deepEqual(conflict.candidates, ['f.base'], 'the base candidate was written');
+    assert.equal(merged.unpreserved, true, 'the lost incoming payload flags the settlement');
+    assert.match(conflict.reason, /could not preserve the incoming bytes/);
+    assert.equal((await fs.readFile(path.join(repo, 'f'))).equals(ours), true, 'the live file stays ours');
+    assert.equal((await fs.readFile(path.join(repo, 'f.base'))).equals(base), true);
+    assert.deepEqual(merged.modified_paths, ['f', 'f.base']);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a late sibling blocked by a landed file reports unpreserved when its candidates cannot be written (H08)', async () => {
   // An earlier settlement landed the file `f`; a late sibling adds `f/child`. Preserving
   // the landed file as `f.conflict`/`f.base` fails (EACCES), so the late subtree exists

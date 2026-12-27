@@ -452,7 +452,6 @@ export async function askDstBtw(host: ProfileNotificationHost, question: string)
   await askBtwWith(host, question, {
     method: 'dst/btw',
     missingCapabilityNotice: 'btw needs the dsh-tui bridge in this profile',
-    errorPrefix: 'btw failed',
   })
 }
 

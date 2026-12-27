@@ -11,7 +11,11 @@
  * `core.pager=cat`, `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) through
  * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff` and `--no-textconv` on top,
  * so a repository cannot run an external diff driver, textconv, fsmonitor, pager, or hook
- * through `.git/config` or `.gitattributes`.
+ * through `.git/config` or `.gitattributes`. A narrow repo-local `filter.*` guard (shared
+ * with snapshots/restores) rejects `local`/`worktree`-scope filter commands — including
+ * `include.path` entries — outside `filter.<name>.required` and exact stock `git-lfs`
+ * clean/smudge/filter-process commands, while trusted `global`/`system` `git lfs` config
+ * is allowed.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
  * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
  * missing `git`, a directory that is not a repository, or a failing command all come
@@ -20,7 +24,7 @@
  * Zero UI or profile imports — this is a plain node module.
  */
 import { execFile } from 'node:child_process'
-import { cleanGitEnv, neutralGitEnv, withGitCeilingForCwd } from '../state/checkpoints.js'
+import { checkRepoLocalGitFilters, cleanGitEnv, neutralGitEnv, withGitCeilingForCwd } from '../state/checkpoints.js'
 
 /** Cap on one unified-diff stream (512 KiB), so a giant change cannot flood memory. */
 export const GIT_DIFF_MAX_BYTES = 512 * 1024
@@ -297,6 +301,12 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
     // A directory that is not inside a work tree (e.g. the `.git` directory itself).
     return { ok: false, notRepo: true, error: 'Not a git repository' }
   }
+
+  // A repo-local custom `filter.*` command (including one pulled in through
+  // `include.path`) can run outside the sandbox on a diff read; stock git-lfs commands
+  // and global/system-scope configuration stay trusted.
+  const filters = await checkRepoLocalGitFilters(repoRoot, process.env)
+  if (!filters.ok) return { ok: false, error: filters.error ?? 'untrusted repo-local git filter' }
 
   const branch = await readBranch(repoRoot, env)
 

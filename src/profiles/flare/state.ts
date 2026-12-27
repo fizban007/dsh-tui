@@ -335,7 +335,6 @@ export async function askBtw(host: ProfileNotificationHost, question: string): P
   await askBtwWith(host, question, {
     method: 'flare/btw',
     missingCapabilityNotice: 'btw needs the flare provider and bridge in this profile',
-    errorPrefix: 'btw failed',
     // A Flare `/btw` is a `scout` worker run: its text envelope's `success` decides the
     // card status (DST's plain `dst/btw` answer is always `done`).
     outputStatus: output => flareWorkerResult('scout', output)?.success === true ? 'done' : 'error',

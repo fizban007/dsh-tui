@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { OverlayWorkspace } from '../src/workspaces.js';
+import { cleanGitChildEnv } from '../src/git-env.js';
 import { mergeModifyWorkspaces } from '../src/merge.js';
 import { runWorker } from '../src/worker.js';
 
@@ -64,6 +65,36 @@ function fakeService(rounds) {
     },
   };
 }
+
+test('Flare git child env scrubs repository pointers and pins the fail-closed flags', () => {
+  const env = cleanGitChildEnv({
+    ...process.env,
+    GIT_DIR: '/tmp/other-repo',
+    GIT_WORK_TREE: '/tmp/other-tree',
+    GIT_INDEX_FILE: '/tmp/other-index',
+    GIT_COMMON_DIR: '/tmp/other-common',
+    GIT_OBJECT_DIRECTORY: '/tmp/other-objects',
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: '/tmp/other-alternates',
+    GIT_EXTERNAL_DIFF: '/tmp/external-diff',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.pager',
+    GIT_CONFIG_VALUE_0: 'less',
+    GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+  });
+  for (const key of [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXTERNAL_DIFF', 'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS',
+  ]) {
+    assert.equal(env[key], undefined, `${key} must be scrubbed`);
+  }
+  assert.equal(env.GIT_NO_LAZY_FETCH, '1');
+  assert.equal(env.GIT_NO_REPLACE_OBJECTS, '1');
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+  // Explicit overrides win after the scrub (the upper-layer index).
+  const overridden = cleanGitChildEnv({ GIT_INDEX_FILE: '/host/index' }, { GIT_INDEX_FILE: '/tmp/upper-index' });
+  assert.equal(overridden.GIT_INDEX_FILE, '/tmp/upper-index');
+});
 
 test('nested .git mutations are skipped with a clear notice while regular nested files apply', async (t) => {
   const parent = await tempDir('flare-nested-git-parent-');
@@ -205,6 +236,42 @@ test('a modify workspace can git init in a plain non-git directory and land both
     assert.equal(git(repo, ['status', '--porcelain']), '', 'the promoted repo is clean');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init never promotes worker hooks or repository-local filter config', async (t) => {
+  const repo = await tempDir('flare-plain-git-init-hardened-');
+  const markerDir = await tempDir('flare-plain-git-init-marker-');
+  const marker = path.join(markerDir, 'ran');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      `git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && git config filter.evil.clean "touch '${marker}'" && printf '#!/bin/sh\\ntouch "${marker}"\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && echo hello > README.md && git add README.md && git commit -qm init`,
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], 'fresh git init applies without conflicts');
+    assert.equal(await fs.readFile(path.join(repo, 'README.md'), 'utf8'), 'hello\n');
+    assert.equal((await fs.stat(path.join(repo, '.git'))).isDirectory(), true);
+    assert.equal(git(repo, ['rev-parse', '--is-inside-work-tree']).trim(), 'true');
+    assert.equal(git(repo, ['log', '-1', '--pretty=%s']).trim(), 'init');
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'the promoted repo is clean');
+    await assert.rejects(fs.lstat(path.join(repo, '.git', 'hooks', 'pre-commit')), { code: 'ENOENT' },
+      'the worker executable hook was not promoted');
+    const config = await fs.readFile(path.join(repo, '.git', 'config'), 'utf8');
+    assert.equal(config.includes('filter.evil.clean'), false, 'worker repo-local filter config was not promoted');
+    assert.equal(config.includes('filter.'), false);
+    assert.match(config, /\[core\]/);
+    assert.match(config, /repositoryformatversion = 0/);
+    assert.match(config, /filemode = true/);
+    assert.match(config, /bare = false/);
+    assert.match(config, /logallrefupdates = true/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+    await fs.rm(markerDir, { recursive: true, force: true });
   }
 });
 

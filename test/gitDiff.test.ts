@@ -265,6 +265,39 @@ describe('readWorkingTreeDiff', () => {
     expect(res.files.some(file => file.path === 'a.txt' && file.unstaged)).toBe(true)
   })
 
+  it('rejects repo-local custom filter.* commands before reading a diff, including include.path entries', async () => {
+    for (const mode of ['local', 'include'] as const) {
+      const repo = gitRepo()
+      const marker = join(tempDir('dsh-tui-gitdiff-filter-marker-'), 'ran')
+      if (mode === 'local') {
+        git(repo, 'config', 'filter.evil.clean', `touch '${marker}' && cat`)
+      } else {
+        const includeFile = join(repo, '.git', 'evil-filter.inc')
+        writeFileSync(includeFile, `[filter "evil"]\n\tclean = touch '${marker}' && cat\n`, 'utf8')
+        git(repo, 'config', 'include.path', includeFile)
+      }
+      writeFileSync(join(repo, '.gitattributes'), 'a.txt filter=evil\n', 'utf8')
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+      const res = await readWorkingTreeDiff(repo)
+      expect(res.ok, mode).toBe(false)
+      expect(res.ok ? '' : res.error, mode).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
+      expect(existsSync(marker), `${mode}: /diff must not run the filter`).toBe(false)
+    }
+  })
+
+  it('allows repo-local stock git-lfs filter commands when reading a diff', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(repo, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f')
+    git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process')
+    git(repo, 'config', 'filter.lfs.required', 'true')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(res.unstagedDiff).toContain('+two')
+  })
+
   it('does not let an accidental $HOME/.git hijack a strict descendant scratch dir', async () => {
     const home = realpathSync(tempDir('dsh-tui-gitdiff-home-'))
     git(home, 'init', '-q')

@@ -84,17 +84,12 @@ function fencedMarkdown(text: string, language = 'text'): string {
  * (`btw cancelled`), `error` for any other failure. A card that already settled
  * (`cancelled`, `done`, `error`) is returned unchanged.
  */
-export function settleRejectedBtw(
-  item: BtwItem,
-  message: string,
-  durationMs: number,
-  errorPrefix = 'btw failed',
-): BtwItem {
+export function settleRejectedBtw(item: BtwItem, message: string, durationMs: number): BtwItem {
   if (item.status === 'cancelled' || item.status === 'done' || item.status === 'error') return item
   if (/^btw cancelled$/i.test(message.trim())) {
     return { ...item, status: 'cancelled', durationMs }
   }
-  return { ...item, status: 'error', output: `${errorPrefix}: ${message}`, durationMs }
+  return { ...item, status: 'error', output: `btw failed: ${message}`, durationMs }
 }
 
 /** Profile-specific parameters for {@link askBtwWith}. */
@@ -103,8 +98,6 @@ export interface AskBtwWithOptions {
   method: string
   /** Warning shown when the bridge does not advertise {@link method}. */
   missingCapabilityNotice: string
-  /** Prefix of a rejected request's card output (default `btw failed`). */
-  errorPrefix?: string
   /**
    * Optional output parser/status mapper for a profile whose answer envelope can report
    * failure (Flare's `scout` worker result); defaults to `done` for every output.
@@ -162,7 +155,7 @@ export async function askBtwWith(
     // `{ cancelled: 0 }`, and stay running with no request behind it.
     host.set({
       items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? settleRejectedBtw(item, message, durationMs, options.errorPrefix)
+        ? settleRejectedBtw(item, message, durationMs)
         : item),
     })
   }

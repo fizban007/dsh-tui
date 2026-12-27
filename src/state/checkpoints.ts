@@ -506,6 +506,71 @@ function gitStepError(label: string, result: GitRunCode, fallback = 'failed'): s
   return `${label}: ${gitDetail(result.stderr, fallback)}`
 }
 
+export interface RepoLocalGitFilterCheck {
+  ok: boolean
+  error?: string
+  aborted?: boolean
+}
+
+/** Exact stock git-lfs commands trusted in repo-local `filter.*` configuration. */
+const STOCK_GIT_LFS_FILTERS = new Map([
+  ['clean', 'git-lfs clean -- %f'],
+  ['smudge', 'git-lfs smudge -- %f'],
+  ['process', 'git-lfs filter-process'],
+])
+
+/**
+ * Reject repo-local `filter.*` commands outside stock `git-lfs` before git can run them.
+ *
+ * Runs `git config --show-scope --includes --null --get-regexp '^filter\.'` in `repoRoot`
+ * with a scrubbed environment. Exit 1 (no filter entries) is the fast path. Exit 0 inspects
+ * only `local` and `worktree` scope (which also covers `include.path` pulled in from
+ * `.git/config`); `global`/`system` entries (where `git lfs install` writes) are trusted.
+ * Local/worktree `filter.<name>.required` and exact stock `git-lfs` commands are allowed;
+ * any other local/worktree filter command fails closed naming its key, as does any git
+ * config failure other than exit 1.
+ */
+export async function checkRepoLocalGitFilters(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: GitRunOptions = {},
+): Promise<RepoLocalGitFilterCheck> {
+  const listed = await gitRun(
+    ['config', '--show-scope', '--includes', '--null', '--get-regexp', '^filter\.'],
+    repoRoot,
+    cleanGitEnv({ env }),
+    options,
+  )
+  if (listed.aborted === true || options.signal?.aborted === true) {
+    return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+  }
+  if (listed.code === 1) return { ok: true }
+  if (!listed.ok) {
+    const detail = gitDetail(listed.stderr, listed.code === null ? 'git config failed' : `git config exited ${listed.code}`)
+    return { ok: false, error: `could not inspect repo-local git filters: ${detail}` }
+  }
+  // `--show-scope --null` emits NUL-delimited pairs `scope\0key\nvalue\0`.
+  const records = listed.stdout.split('\0')
+  for (let index = 0; index + 1 < records.length; index += 2) {
+    const scope = records[index] ?? ''
+    const entry = records[index + 1] ?? ''
+    if (scope.length === 0) continue
+    if (scope !== 'local' && scope !== 'worktree' && scope !== 'global' && scope !== 'system' && scope !== 'command') {
+      return { ok: false, error: 'could not inspect repo-local git filters: unexpected git config scope' }
+    }
+    if (scope !== 'local' && scope !== 'worktree') continue
+    const newline = entry.indexOf('\n')
+    const key = newline === -1 ? entry : entry.slice(0, newline)
+    const value = newline === -1 ? '' : entry.slice(newline + 1)
+    const variable = key.slice(key.lastIndexOf('.') + 1).toLowerCase()
+    // `required` is boolean metadata and never executes; stock git-lfs commands are safe.
+    if (variable === 'required') continue
+    if (STOCK_GIT_LFS_FILTERS.get(variable) === value.trim()) continue
+    return { ok: false, error: `untrusted repo-local git filter (${key}) configured in .git/config` }
+  }
+  return { ok: true }
+}
+
 function isTreeId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value)
 }
@@ -678,6 +743,9 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
   if (inspected.kind === 'error') return { ok: false, error: inspected.error }
   const root = inspected.root
   const runOptions = signal === undefined ? {} : { signal }
+  const filterCheck = await checkRepoLocalGitFilters(root, process.env, runOptions)
+  if (filterCheck.aborted === true || isAborted(signal)) return abortedSnapshot()
+  if (!filterCheck.ok) return { ok: false, error: filterCheck.error ?? 'untrusted repo-local git filter' }
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
@@ -1433,6 +1501,8 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     const actual = canonicalRoot(root)
     if (expected !== actual) return fail(`refusing to restore: checkpoint belongs to worktree ${expected}, not ${actual}`)
   }
+  const filterCheck = await checkRepoLocalGitFilters(root, process.env)
+  if (!filterCheck.ok) return fail(filterCheck.error ?? 'untrusted repo-local git filter')
   const listing = options.listingMaxBytes === undefined ? {} : { maxBuffer: options.listingMaxBytes }
   const listed = await gitTreeEntriesResult(root, tree, listing)
   if (!listed.ok) {

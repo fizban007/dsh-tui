@@ -594,7 +594,8 @@ export class SessionController {
   private readonly capturesInFlight = new Set<Promise<void>>()
   /**
    * The last capture failure a notice was already shown for: a failure that repeats
-   * (a directory that is not a git work tree fails on every turn) warns once.
+   * (a directory that is not a git work tree, or a repo-local git filter guard, fails on
+   * every turn) warns once rather than spamming the transcript.
    */
   private captureWarned: string | undefined
   /**

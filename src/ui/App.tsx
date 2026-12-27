@@ -652,14 +652,7 @@ export function App({
     if (ui.get().prefs.thinking === state.thinking) return
     setPrefs({ thinking: state.thinking })
   }, [state.thinking])
-  const setThemePref = (next: ThemePreference): void => { setPrefs({ theme: next }) }
-  const setRailStyle = (next: TurnRailStyle): void => { setPrefs({ rail: next }) }
-  const setTimelineRailMode = (next: TimelineRailMode): void => { setPrefs({ timelineRail: next }) }
-  const setBannerStyle = (next: BannerStyle): void => { setPrefs({ banner: next }) }
-  const setDensity = (next: DensityStyle): void => { setPrefs({ density: next }) }
-  const setFooterStyle = (next: FooterStyle): void => { setPrefs({ footer: next }) }
   const setExpanded = (next: boolean): void => { setPrefs({ expanded: next }) }
-  const setMousePref = (next: boolean): void => { setPrefs({ mouse: next }) }
   /** The rendered preference values, derived from the live snapshot. */
   const themePref = uiState.prefs.theme
   const railStyle = uiState.prefs.rail
@@ -1637,7 +1630,6 @@ export function App({
     // Committing ends any live preview: the saved choice is now the effective one, so the
     // repaint that follows the flash paints the committed palette, not the highlighted row.
     setPreviewTheme(undefined)
-    setThemePref(next)
     persistPrefs({ theme: next })
     showFlash(`Theme: ${themeLabel(next)}`, 2)
   }
@@ -1727,22 +1719,32 @@ export function App({
     key: 'rail' | 'timelineRail' | 'banner' | 'density' | 'footer' | 'notify',
     values: readonly V[],
     label: string,
-    apply?: (next: V) => void,
   ): void => {
     const next = cycleValue(values, ui.get().prefs[key] as V)
-    apply?.(next)
     persistPrefs({ [key]: next } as Partial<TuiPreferences>)
     showFlash(`${label}: ${next}`, 2)
+  }
+
+  /**
+   * Apply one mouse-capture toggle from either `/mouse` or the `/config` Mouse capture row:
+   * persist the preference, write the terminal reporting sequence, and clear any active
+   * selection when capture is turned off.
+   */
+  const applyMouseCapture = (next: boolean): void => {
+    persistPrefs({ mouse: next })
+    mouseTracking.current = next
+    process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
+    if (!next) { setSelection(undefined); selectionGesture.current = undefined }
   }
 
   /** The `/config` panel's Enter actions keyed by row value. */
   const configActions: Record<string, () => void> = {
     theme: openThemePicker,
-    rail: () => cycleConfigPref('rail', TURN_RAIL_STYLES, 'Turn rail', setRailStyle),
-    timelineRail: () => cycleConfigPref('timelineRail', TIMELINE_RAIL_MODES, 'Timeline rail', setTimelineRailMode),
-    banner: () => cycleConfigPref('banner', BANNER_STYLES, 'Header banner', setBannerStyle),
-    density: () => cycleConfigPref('density', DENSITY_STYLES, 'Density', setDensity),
-    footer: () => cycleConfigPref('footer', FOOTER_STYLES, 'Footer', setFooterStyle),
+    rail: () => cycleConfigPref('rail', TURN_RAIL_STYLES, 'Turn rail'),
+    timelineRail: () => cycleConfigPref('timelineRail', TIMELINE_RAIL_MODES, 'Timeline rail'),
+    banner: () => cycleConfigPref('banner', BANNER_STYLES, 'Header banner'),
+    density: () => cycleConfigPref('density', DENSITY_STYLES, 'Density'),
+    footer: () => cycleConfigPref('footer', FOOTER_STYLES, 'Footer'),
     thinking: () => {
       const modes: ThinkingMode[] = ['titles', 'full', 'off']
       const next = modes[(modes.indexOf(ui.get().prefs.thinking) + 1) % modes.length] ?? 'titles'
@@ -1752,7 +1754,6 @@ export function App({
     },
     expanded: () => {
       const next = !ui.get().prefs.expanded
-      setExpanded(next)
       persistPrefs({ expanded: next })
       showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
     },
@@ -1762,11 +1763,7 @@ export function App({
         return
       }
       const next = !ui.get().prefs.mouse
-      setMousePref(next)
-      mouseTracking.current = next
-      process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
-      if (!next) { setSelection(undefined); selectionGesture.current = undefined }
-      persistPrefs({ mouse: next })
+      applyMouseCapture(next)
       showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
     },
     notify: () => cycleConfigPref('notify', NOTIFY_MODES, 'Notifications'),
@@ -2391,11 +2388,7 @@ export function App({
           break
         }
         const next = !ui.get().prefs.mouse
-        setMousePref(next)
-        mouseTracking.current = next
-        process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
-        if (!next) { setSelection(undefined); selectionGesture.current = undefined }
-        persistPrefs({ mouse: next })
+        applyMouseCapture(next)
         showFlash(next
           ? 'Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the terminal does). /mouse turns it off.'
           : 'Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.')

@@ -14,6 +14,7 @@ import {
   isInsideRoot,
   writeEscapesRepo,
 } from './containment.js';
+import { cleanGitChildEnv } from './git-env.js';
 import {
   atomicReplaceFile, atomicReplaceSymlink, liveEntryChangedFromBase, mergeModifyWorkspaces, writeConflictCandidate,
 } from './merge.js';
@@ -1094,22 +1095,11 @@ function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
     let child;
     try {
       // Ignore any repository the host process may have pinned through the environment
-      // (a dsh spawned from a git hook, say) so the answer describes `repoRoot`.
-      // `GIT_CONFIG*` is stripped as well: `GIT_CONFIG_PARAMETERS` and friends could
-      // re-enable the repository's `core.fsmonitor` (or point git at another config file)
-      // behind the `-c` overrides below, and a `core.fsmonitor` command runs code from
-      // the repository being inspected. The scrub is inline (this file must not import
-      // from `src/`: the plugin is shipped standalone).
-      const env = { ...process.env };
-      for (const key of Object.keys(env)) {
-        if (key === 'GIT_DIR' || key === 'GIT_WORK_TREE' || key === 'GIT_INDEX_FILE'
-          || key === 'GIT_COMMON_DIR' || key === 'GIT_OBJECT_DIRECTORY' || key.startsWith('GIT_CONFIG')) {
-          delete env[key];
-        }
-      }
-      // A `refs/replace/*` ref rewrites object lookups, so a replace ref on a tree or blob
-      // would answer about a different object than the one named here.
-      env.GIT_NO_REPLACE_OBJECTS = '1';
+      // (a dsh spawned from a git hook, say) so the answer describes `repoRoot`. The shared
+      // Flare helper scrubs `GIT_DIR`/`GIT_CONFIG*`/`GIT_EXTERNAL_DIFF`, disables lazy
+      // fetches, replace refs and terminal prompts (matching the core neutraliser; this
+      // file must not import from `src/`: the plugin ships standalone).
+      const env = cleanGitChildEnv();
       child = spawn('git', [
         '-c', 'core.excludesFile=/dev/null',
         // `check-ignore` reads the index, and reading the index runs `core.fsmonitor`,
@@ -2232,7 +2222,7 @@ function readGitRefBase(repoRoot) {
   // `for-each-ref` resolves loose over packed exactly as git does and walks any ref depth, so
   // the baseline needs neither a recursive `.git/refs` walker nor a depth cap.
   const listed = spawnSync('git', ['-C', repoRoot, 'for-each-ref', '--format=%(refname) %(objectname)'], {
-    env: gitChildEnv(), encoding: 'utf8', timeout: CHECK_IGNORE_TIMEOUT_MS,
+    env: cleanGitChildEnv(), encoding: 'utf8', timeout: CHECK_IGNORE_TIMEOUT_MS,
   });
   if (listed.status === 0) {
     for (const line of String(listed.stdout ?? '').split('\n')) {
@@ -2395,24 +2385,6 @@ async function validateSymbolicHeadRef(repoRoot, raw) {
 }
 
 /**
- * The environment a Git child gets: any repository the host process pinned is scrubbed
- * (`GIT_DIR`, `GIT_CONFIG*`, …) and replace refs are disabled, matching the `check-ignore`
- * neutraliser above.
- * @returns {NodeJS.ProcessEnv}
- */
-function gitChildEnv() {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key === 'GIT_DIR' || key === 'GIT_WORK_TREE' || key === 'GIT_INDEX_FILE'
-      || key === 'GIT_COMMON_DIR' || key === 'GIT_OBJECT_DIRECTORY' || key.startsWith('GIT_CONFIG')) {
-      delete env[key];
-    }
-  }
-  env.GIT_NO_REPLACE_OBJECTS = '1';
-  return env;
-}
-
-/**
  * Run one fail-closed Git command in the repository and report its exit status.
  *
  * `envOverrides` are merged on top of the scrubbed child environment (after the scrubbing,
@@ -2428,7 +2400,7 @@ function gitChildEnv() {
 function runGitCommand(repoRoot, args, envOverrides = undefined, input = undefined) {
   return new Promise((resolve) => {
     let child;
-    const env = envOverrides === undefined ? gitChildEnv() : { ...gitChildEnv(), ...envOverrides };
+    const env = cleanGitChildEnv(process.env, envOverrides);
     try {
       child = spawn('git', [
         '-c', 'core.excludesFile=/dev/null',
@@ -2541,12 +2513,18 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
   }
 }
 
+/** The minimal safe `.git/config` written when promoting a worker's fresh `.git` root. */
+const FRESH_ROOT_GIT_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n';
+
 /**
  * Copy a worker's brand-new upper `.git` tree into the live repository.
  *
  * Only directories and regular files are copied: entries are inspected with `lstat`, so a
  * symlink inside the overlay's `.git` (for example one pointing outside the repository) is
- * skipped instead of being followed, and every destination stays inside `repoRoot`.
+ * skipped instead of being followed, and every destination stays inside `repoRoot`. The
+ * root `.git/hooks` directory and `.git/config` are skipped: `promoteFreshRootGit` writes
+ * the minimal safe config, so a worker's fresh `git init` can never install live hooks or
+ * repository-local `filter.*`/`core.hooksPath`/`core.fsmonitor`/`include.path` commands.
  *
  * @param {string} upperDir upper-layer directory to copy from
  * @param {string} liveDir destination directory (already claimed by the caller)
@@ -2558,6 +2536,7 @@ async function copyFreshGitTree(upperDir, liveDir, repoRoot, relDir) {
   const entries = await fsp.readdir(upperDir, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === '.wh..wh..opq' || entry.name.startsWith('.wh.')) continue;
+    if (relDir === '.git' && (entry.name === 'hooks' || entry.name === 'config')) continue;
     const upperPath = path.join(upperDir, entry.name);
     const rel = `${relDir}/${entry.name}`;
     const dest = path.join(liveDir, entry.name);
@@ -4880,6 +4859,10 @@ export class OverlayWorkspace {
     const upperRootGit = path.join(this.upper, '.git');
     try {
       await copyFreshGitTree(upperRootGit, liveRootGit, this.repoRoot, '.git');
+      // The promoted repository gets standard `git init` core defaults and zero executable
+      // keys: the worker's `.git/config` (filters, hooksPath, fsmonitor, include.path) was
+      // skipped above and never reaches the live checkout.
+      await fsp.writeFile(path.join(liveRootGit, 'config'), FRESH_ROOT_GIT_CONFIG, 'utf8');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return {

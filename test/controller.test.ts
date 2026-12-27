@@ -1848,6 +1848,50 @@ describe('SessionController', () => {
     }
   })
 
+  it('surfaces a repo-local git filter capture failure once, not every turn', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-filter-warn-repo-'))
+    const state = mkdtempSync(join(tmpdir(), 'dsh-tui-filter-warn-state-'))
+    const previousState = process.env.XDG_STATE_HOME
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.invalid'])
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', '-A'])
+    execFileSync('git', ['-C', repo, 'commit', '-qm', 'init'])
+    // A repo-local filter outside stock git-lfs blocks checkpoints before `git add -A`.
+    execFileSync('git', ['-C', repo, 'config', 'filter.evil.clean', `touch '${join(repo, 'filter-ran')}'`])
+    writeFileSync(join(repo, '.gitattributes'), 'a.txt filter=evil\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    process.env.XDG_STATE_HOME = join(state, 'xdg')
+    const waitForNotice = async (controller: SessionController): Promise<void> => {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline && !controller.getSnapshot().items.some(item => item.kind === 'notice')) {
+        await new Promise(resolve => { setTimeout(resolve, 25) })
+      }
+    }
+    try {
+      const { connection, notify } = fakeConnection()
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
+      const controller = new SessionController(connection)
+      const sessionId = controller.getSnapshot().sessionId
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
+      await waitForNotice(controller)
+      notify('session.event', { sessionId, event: { type: 'turn/end', seq: 9, data: { reason: { kind: 'completed' } } } })
+      await new Promise(resolve => { setTimeout(resolve, 300) })
+      const warnings = controller.getSnapshot().items.filter(item => item.kind === 'notice' && item.style === 'warn')
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatchObject({ kind: 'notice', style: 'warn' })
+      const text = (warnings[0] as { text: string }).text
+      expect(text).toMatch(/^checkpoint not recorded for turn 1: /)
+      expect(text).toContain('untrusted repo-local git filter (filter.evil.clean) configured in .git/config')
+    } finally {
+      if (previousState === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previousState
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
   it('cancels an in-flight capture when the session is replaced or closed (audit S13)', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-abort-repo-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-abort-state-'))
