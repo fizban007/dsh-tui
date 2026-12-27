@@ -11,6 +11,7 @@
  * state, which is what lets a resumed, forked or rewound session show what the live one
  * did.
  */
+import type { ContextSkill } from '../../core/context.js'
 import type { Item } from '../../core/session.js'
 import { askBtwWith, cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
@@ -84,6 +85,10 @@ export interface DstState {
    */
   todosStale?: boolean
   subagents: Record<string, DstSubagentProgress>
+  /** User-invocable skill summaries cached from `dst/skills` for this session. */
+  userSkills?: ContextSkill[]
+  /** The session whose skill list was requested (also marks a completed/attempted read). */
+  skillsSessionId?: string
 }
 
 /** Child tool calls kept per running subagent (newest last). */
@@ -111,6 +116,8 @@ export function dstState(state: { profileState?: unknown } | undefined): DstStat
     ...(typeof raw.todosCollapsed === 'boolean' ? { todosCollapsed: raw.todosCollapsed } : {}),
     ...(typeof raw.todosStale === 'boolean' ? { todosStale: raw.todosStale } : {}),
     subagents: isRecord(raw.subagents) ? raw.subagents as Record<string, DstSubagentProgress> : {},
+    ...(Array.isArray(raw.userSkills) ? { userSkills: raw.userSkills as ContextSkill[] } : {}),
+    ...(typeof raw.skillsSessionId === 'string' ? { skillsSessionId: raw.skillsSessionId } : {}),
   }
 }
 

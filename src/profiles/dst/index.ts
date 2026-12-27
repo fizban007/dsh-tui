@@ -11,6 +11,7 @@
  * shape.
  */
 import { parseArgs } from '../../core/tools.js'
+import type { CommandSpec } from '../../core/commands.js'
 import type { SessionState } from '../../core/session.js'
 import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
 import type { ProfileExtension } from '../types.js'
@@ -20,7 +21,7 @@ import {
 } from './render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
 import { createDstExecEvents } from './exec-events.js'
-import { showDstMcp, showDstSkills } from './ecosystem.js'
+import { ensureDstSkillsLoaded, showDstMcp, showDstSkills } from './ecosystem.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -41,6 +42,29 @@ function hasRunningSubagentLane(state: SessionState): boolean {
     item.kind === 'tool-call' && item.name === 'subagent' && !answered.has(item.callId))
 }
 
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+function skillCommands(state: SessionState): CommandSpec[] {
+  const commands: CommandSpec[] = []
+  const seen = new Set<string>()
+  for (const skill of dstState(state).userSkills ?? []) {
+    if (skill === null || typeof skill !== 'object' || skill.userInvocable === false) continue
+    const name = typeof skill.name === 'string' ? skill.name.trim() : ''
+    if (!SKILL_NAME.test(name) || seen.has(name)) continue
+    seen.add(name)
+    const description = typeof skill.description === 'string'
+      ? skill.description.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+      : ''
+    commands.push({
+      name: `/${name}`,
+      about: description.length > 0 ? description : 'skill',
+      group: 'Skills',
+      kind: 'local',
+    })
+  }
+  return commands
+}
+
 export const dstProfile: ProfileExtension = {
   id: 'dst',
   commands: [
@@ -49,6 +73,8 @@ export const dstProfile: ProfileExtension = {
     { name: '/skills', about: 'list loaded skills (/skills [filter])', group: 'Session', kind: 'local', requires: 'dst/skills' },
     { name: '/mcp', about: 'show configured MCP servers and their status', group: 'Session', kind: 'local', requires: 'dst/mcp' },
   ],
+  dynamicCommands: skillCommands,
+  onSessionReady: (_state, host) => ensureDstSkillsLoaded(host),
   shortcutOverrides: {
     esc: 'stop the model or /btw',
   },

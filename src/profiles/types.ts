@@ -220,6 +220,18 @@ export interface ProfileExtension {
   readonly id: string
   /** Extra profile-owned slash commands (local kind). */
   readonly commands?: readonly CommandSpec[]
+  /**
+   * Commands known only at runtime for this session (for example backend-provided
+   * skills). They appear in the `/` menu beside the static commands, while submitting
+   * one still goes through the normal prompt path rather than local command dispatch.
+   */
+  dynamicCommands?(state: SessionState): readonly CommandSpec[]
+  /**
+   * Called once the current session is ready for profile-owned reads (initial attach,
+   * `/new`, resume, fork or rewind). A rejected promise or thrown error is ignored so a
+   * failed background read never disturbs startup.
+   */
+  onSessionReady?(state: SessionState, host: ProfileNotificationHost): Promise<void> | void
   /** Replacements for the core shortcut grid entries, keyed by the key label. */
   readonly shortcutOverrides?: Readonly<Record<string, string>>
   /** Extra shortcut rows appended to the core grid. */

@@ -107,10 +107,16 @@ export function normalizeSkillSummary(raw: any): ContextSkill | undefined {
   if (name.length === 0) return undefined
   const description = boundText(raw.description, MAX_SKILL_DESCRIPTION)
   const source = boundText(raw.source, MAX_SKILL_SOURCE)
+  const invocation = raw.invocation
+  const userInvocable = invocation !== null && typeof invocation === 'object'
+    && typeof invocation.userInvocable === 'boolean'
+    ? invocation.userInvocable
+    : typeof raw.userInvocable === 'boolean' ? raw.userInvocable : undefined
   return {
     name,
     ...(description.length > 0 ? { description } : {}),
     ...(source.length > 0 ? { source } : {}),
+    ...(userInvocable === undefined ? {} : { userInvocable }),
   }
 }
 

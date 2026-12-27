@@ -18,6 +18,7 @@ import { configPath, expandHome, validateConfigText } from '../config.js'
 import { detectClipboardTool } from '../core/clipboard.js'
 import { resolveNotifyProtocol } from '../core/notify.js'
 import { effectiveSecretValues, redactSecrets } from '../core/redact.js'
+import type { Span } from '../ui/text.js'
 import { loadThemeConfig } from '../ui/custom-themes.js'
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'info'
@@ -78,6 +79,12 @@ export interface DoctorOptions {
   json?: boolean
   /** Where the rendered report goes (defaults to `console.log`). */
   write?: (text: string) => void
+  /** Active working directory, when started from the TUI (shown in the DSH_HOME detail). */
+  cwd?: string
+  /** Active dsh profile name, when started from the TUI (shown in the DSH_HOME detail). */
+  dshProfile?: string
+  /** Receives the collected (already redacted) report, e.g. for the TUI info card. */
+  onReport?: (report: DoctorReport) => void
 }
 
 const UNTESTED_DSH_HINT = 'tested with @deepseek-ai/dsh 0.3.x and 0.4.x'
@@ -384,7 +391,15 @@ export function collectDoctorReport(options: DoctorOptions = {}): DoctorReport {
     'DSH_HOME & profiles',
     profileWarn ? 'warn' : 'ok',
     `DSH_HOME: ${dshHome}`,
-    profileLines,
+    [
+      ...profileLines,
+      ...(typeof options.dshProfile === 'string' && options.dshProfile.trim().length > 0
+        ? [`active dsh profile: ${one(options.dshProfile.trim(), 80)}`]
+        : []),
+      ...(typeof options.cwd === 'string' && options.cwd.trim().length > 0
+        ? [`cwd: ${one(resolve(expandHome(options.cwd.trim(), env)), 240)}`]
+        : []),
+    ],
     profileHints.join('; '),
   )
 
@@ -486,9 +501,73 @@ export function formatDoctorReport(report: DoctorReport): string {
   return lines.join('\n')
 }
 
+const DOCTOR_BADGE: Record<DoctorStatus, { mark: string; color: string }> = {
+  ok: { mark: '✓', color: 'ok' },
+  warn: { mark: '!', color: 'warn' },
+  fail: { mark: '✗', color: 'err' },
+  info: { mark: 'i', color: 'dim' },
+}
+
+const MAX_CARD_CHECKS = 40
+const MAX_CARD_DETAIL_LINES = 6
+
+function cardStatus(value: unknown): DoctorStatus {
+  return value === 'ok' || value === 'warn' || value === 'fail' || value === 'info' ? value : 'info'
+}
+
+/**
+ * Render a doctor report as the bounded transcript info card used by the in-TUI
+ * `/doctor` command. The values are already redacted by {@link collectDoctorReport};
+ * this only cleans and bounds them, so redaction tokens pass through untouched.
+ */
+export function doctorCardLines(report: DoctorReport): Span[][] {
+  const checks = Array.isArray(report?.checks) ? report.checks : []
+  const shown = checks.slice(0, MAX_CARD_CHECKS)
+  const counts = { ok: 0, warn: 0, fail: 0, info: 0 }
+  for (const check of checks) counts[cardStatus(check?.status)] += 1
+  const header = `Doctor (${checks.length} check${checks.length === 1 ? '' : 's'} · ${counts.ok} ok · ${counts.warn} warn · ${counts.fail} fail${counts.info > 0 ? ` · ${counts.info} info` : ''})`
+  const rows: Span[][] = [[{ text: header, color: 'accent', bold: true }]]
+  const labelWidth = Math.min(28, Math.max(8, ...shown.map(check => cleanLine(check?.label ?? '', 60).length)))
+  for (const check of shown) {
+    const status = cardStatus(check?.status)
+    const badge = DOCTOR_BADGE[status]
+    const label = cleanLine(check?.label ?? '', 60) || cleanLine(check?.id ?? '', 60) || 'check'
+    const summary = cleanLine(check?.summary ?? '', 240)
+    rows.push([
+      { text: '  ' },
+      { text: badge.mark, color: badge.color, bold: true },
+      { text: ' ' },
+      { text: label.padEnd(labelWidth), bold: true },
+      ...(summary.length > 0 ? [{ text: '  ' }, { text: summary }] : []),
+    ])
+    const detail = typeof check?.detail === 'string' ? check.detail : ''
+    const detailLines = detail.split('\n').map(line => cleanLine(line, 240)).filter(line => line.length > 0)
+    for (const line of detailLines.slice(0, MAX_CARD_DETAIL_LINES)) {
+      rows.push([{ text: `    ${' '.repeat(Math.min(labelWidth, 24))}  ` }, { text: line, dim: true }])
+    }
+    if (detailLines.length > MAX_CARD_DETAIL_LINES) {
+      rows.push([{ text: `      … +${detailLines.length - MAX_CARD_DETAIL_LINES} more`, dim: true }])
+    }
+    const hint = typeof check?.hint === 'string' ? cleanLine(check.hint, 240) : ''
+    if (hint.length > 0) {
+      rows.push([
+        { text: '      hint: ', dim: true },
+        { text: hint, color: status === 'fail' ? 'err' : status === 'warn' ? 'warn' : 'dim' },
+      ])
+    }
+  }
+  if (checks.length > shown.length) {
+    rows.push([{ text: `  … +${checks.length - shown.length} more`, dim: true }])
+  }
+  const ok = report?.ok === true
+  rows.push([{ text: ok ? 'doctor: ok' : 'doctor: failed', color: ok ? 'ok' : 'err', bold: true }])
+  return rows
+}
+
 /** Run `dst doctor`: emit JSON or text and return 1 only when a hard requirement fails. */
 export async function runDoctor(options: DoctorOptions = {}): Promise<number> {
   const report = collectDoctorReport(options)
+  try { options.onReport?.(report) } catch { /* a display callback must not break diagnostics */ }
   const write = options.write ?? ((text: string) => { console.log(text) })
   if (options.json === true) write(JSON.stringify(report, null, 2))
   else write(formatDoctorReport(report))

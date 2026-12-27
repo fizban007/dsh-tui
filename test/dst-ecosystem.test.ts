@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { advertisedMethods, probeServiceAvailability } from '../src/bridge/capabilities.js'
 import { listDstMcp } from '../src/bridge/dst.js'
 import type { SessionState } from '../src/core/session.js'
-import { menuMatches, shownCommands } from '../src/core/commands.js'
+import { menuMatches, mergeProfileCommands, shownCommands } from '../src/core/commands.js'
 import type { Span } from '../src/ui/text.js'
+import { SessionController } from '../src/ui/controller.js'
 import type { ProfileController, ProfileNotificationHost } from '../src/profiles/types.js'
 import {
   filterSkills,
@@ -15,7 +16,9 @@ import {
   skillsCardLines,
 } from '../src/profiles/dst/ecosystem.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
-import { stateWith } from './support/fixtures.js'
+import { dstState } from '../src/profiles/dst/state.js'
+import { flareProfile } from '../src/profiles/flare/index.js'
+import { makeFakeConnection, stateWith } from './support/fixtures.js'
 
 function textOf(lines: Span[][]): string {
   return lines.map(line => line.map(span => span.text).join('')).join('\n')
@@ -113,6 +116,23 @@ describe('DST ecosystem formatting', () => {
       { name: 'bad', toolCount: 0 },
     ])
     expect(normalizeMcpServers(null)).toEqual([])
+  })
+
+  it('keeps userInvocable only when the normalized skill row supplies a boolean', () => {
+    const skills = normalizeSkillList([
+      { name: 'deploy', description: 'Ship it', userInvocable: true },
+      { name: 'internal', invocation: { modelInvocable: true, userInvocable: false } },
+      { name: 'legacy', userInvocable: false },
+      { name: 'plain' },
+      { name: 'malformed', invocation: { userInvocable: 'no' } },
+    ])
+    expect(skills).toEqual([
+      { name: 'deploy', description: 'Ship it', userInvocable: true },
+      { name: 'internal', userInvocable: false },
+      { name: 'legacy', userInvocable: false },
+      { name: 'plain' },
+      { name: 'malformed' },
+    ])
   })
 
   it('renders crisp bounded skill and MCP cards', () => {
@@ -452,5 +472,146 @@ describe('DST command routing and visibility', () => {
     expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toEqual(
       expect.arrayContaining(['/skills', '/mcp']),
     )
+  })
+})
+
+describe('DST dynamic skill commands', () => {
+  const state = stateWith({
+    sessionId: 'sess-1',
+    bridgeMethods: [...DST_METHODS],
+    profile: 'dst',
+    dshProfile: 'dst',
+    profileExtension: dstProfile,
+  })
+
+  it('loads user-invocable skills once per session and exposes validated dynamic commands', async () => {
+    const { controller, requests, notices } = fakeController(state, async () => ({
+      skills: [
+        { name: 'deploy', description: 'Ship production', userInvocable: true },
+        { name: 'internal', description: 'Hidden from users', userInvocable: false },
+        { name: 'review', description: 'Review code' },
+        { name: 'bad name', description: 'Invalid grammar', userInvocable: true },
+        { name: 'deploy', description: 'Duplicate', userInvocable: true },
+      ],
+    }))
+    const first = dstProfile.onSessionReady?.(controller.getSnapshot(), controller.profileHost)
+    const second = dstProfile.onSessionReady?.(controller.getSnapshot(), controller.profileHost)
+    await Promise.all([first, second])
+    expect(requests).toEqual([['dst/skills', { sessionId: 'sess-1' }]])
+    expect(notices).toEqual([])
+    expect(dstState(controller.getSnapshot()).userSkills?.map(skill => skill.name))
+      .toEqual(['deploy', 'review', 'bad name', 'deploy'])
+    expect(dstProfile.dynamicCommands?.(controller.getSnapshot())).toEqual([
+      { name: '/deploy', about: 'Ship production', group: 'Skills', kind: 'local' },
+      { name: '/review', about: 'Review code', group: 'Skills', kind: 'local' },
+    ])
+
+    // Another readiness call for the same session does not re-request the catalog.
+    await dstProfile.onSessionReady?.(controller.getSnapshot(), controller.profileHost)
+    expect(requests).toHaveLength(1)
+    // Unrelated session-event folds preserve the cached skill commands.
+    dstProfile.onSessionEvent?.(
+      { type: 'todo/write', data: { todos: [{ content: 'ship', status: 'pending' }] } },
+      controller.profileHost,
+    )
+    expect(dstProfile.dynamicCommands?.(controller.getSnapshot()).map(command => command.name))
+      .toEqual(['/deploy', '/review'])
+  })
+
+  it('discards stale-session replies and fails silently on RPC errors or missing capability', async () => {
+    let release: ((value: unknown) => void) | undefined
+    const pending = fakeController(state, () => new Promise(resolve => { release = resolve }))
+    const loading = dstProfile.onSessionReady?.(pending.controller.getSnapshot(), pending.controller.profileHost)
+    // The user switches away while the old session's request is still in flight.
+    pending.setSnapshot({ sessionId: 'sess-2', profileState: undefined })
+    release?.({ skills: [{ name: 'stale-skill', description: 'Stale' }] })
+    await loading
+    expect(dstState(pending.controller.getSnapshot()).userSkills).toBeUndefined()
+    expect(dstProfile.dynamicCommands?.(pending.controller.getSnapshot())).toEqual([])
+
+    const failed = fakeController(state, async () => { throw new Error('bridge down') })
+    await dstProfile.onSessionReady?.(failed.controller.getSnapshot(), failed.controller.profileHost)
+    expect(failed.notices).toEqual([])
+    expect(failed.requests).toEqual([['dst/skills', { sessionId: 'sess-1' }]])
+    expect(dstProfile.dynamicCommands?.(failed.controller.getSnapshot())).toEqual([])
+    // A failed load is attempted once too: readiness retries do not hammer the bridge.
+    await dstProfile.onSessionReady?.(failed.controller.getSnapshot(), failed.controller.profileHost)
+    expect(failed.requests).toHaveLength(1)
+
+    const absent = fakeController({ ...state, bridgeMethods: ['session/cancel'] }, async () => ({ skills: [{ name: 'deploy' }] }))
+    await dstProfile.onSessionReady?.(absent.controller.getSnapshot(), absent.controller.profileHost)
+    expect(absent.requests).toEqual([])
+    expect(absent.notices).toEqual([])
+  })
+
+  it('loads when a real controller session becomes ready and reloads for a fresh session', async () => {
+    const { connection, calls } = makeFakeConnection({
+      'dst/skills': (params: any) => ({
+        skills: [{ name: 'deploy', description: `for ${params.sessionId}`, userInvocable: true }],
+      }),
+    }, {
+      methods: ['session/cancel', 'session/close', 'dst/skills'],
+      profile: { name: 'dst', dshProfile: 'dst' },
+    })
+    const controller = new SessionController(connection)
+    expect(controller.profile.id).toBe('dst')
+    const firstId = controller.getSnapshot().sessionId
+    await vi.waitFor(() => {
+      expect(dstProfile.dynamicCommands?.(controller.getSnapshot()).map(command => command.name))
+        .toEqual(['/deploy'])
+    })
+    expect(calls.filter(call => call[0] === 'dst/skills')).toEqual([['dst/skills', { sessionId: firstId }]])
+    expect(controller.dshHome()).toBe('/tmp/.dsh')
+
+    await controller.newSession()
+    const secondId = controller.getSnapshot().sessionId
+    expect(secondId).not.toBe(firstId)
+    await vi.waitFor(() => {
+      const skillCalls = calls.filter(call => call[0] === 'dst/skills')
+      expect(skillCalls).toHaveLength(2)
+      expect(skillCalls[1]?.[1]).toEqual({ sessionId: secondId })
+      expect(dstState(controller.getSnapshot()).skillsSessionId).toBe(secondId)
+    })
+  })
+
+  it('lets built-ins and static profile commands win collisions in the menu merge', () => {
+    const cached = stateWith({
+      sessionId: 's',
+      bridgeMethods: [...DST_METHODS],
+      profileState: {
+        planActive: false,
+        todos: [],
+        subagents: {},
+        skillsSessionId: 's',
+        userSkills: [
+          { name: 'new', description: 'skill called new' },
+          { name: 'compact', description: 'skill called compact' },
+          { name: 'skills', description: 'skill called skills' },
+          { name: 'deploy', description: 'Ship production' },
+        ],
+      },
+    })
+    const merged = mergeProfileCommands(
+      dstProfile.commands,
+      dstProfile.dynamicCommands?.(cached),
+      new Set(['/compact', '/permission']),
+    )
+    expect(merged.map(command => command.name)).toEqual(['/btw', '/todos', '/skills', '/mcp', '/deploy'])
+    const all = menuMatches('/', undefined, merged, ['dst/skills'])
+    expect(all.filter(command => command.name === '/new')).toHaveLength(1)
+    expect(all.find(command => command.name === '/new')?.about).toContain('start a new session')
+    expect(all.filter(command => command.name === '/compact')).toHaveLength(1)
+    expect(all.filter(command => command.name === '/skills')).toHaveLength(1)
+    expect(all.find(command => command.name === '/skills')?.about).toContain('list loaded skills')
+    expect(all.filter(command => command.name === '/deploy')).toHaveLength(1)
+    expect(all.find(command => command.name === '/deploy')).toMatchObject({
+      about: 'Ship production', group: 'Skills', kind: 'local',
+    })
+  })
+
+  it('leaves the Flare profile without dynamic command loading', () => {
+    expect(dstProfile.dynamicCommands).toBeTypeOf('function')
+    expect(flareProfile.dynamicCommands).toBeUndefined()
+    expect(flareProfile.onSessionReady).toBeUndefined()
   })
 })

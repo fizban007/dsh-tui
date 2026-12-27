@@ -23,6 +23,7 @@ import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
 import { markTuiExiting, resetTuiExiting } from '../src/ui/shutdown.js'
 import { ALIASES } from '../src/core/commands.js'
+import type { DoctorOptions, DoctorReport } from '../src/commands/doctor.js'
 import type { ProfileExtension, ProfilePickerSpec } from '../src/profiles/types.js'
 import { cellWidth, plain } from '../src/ui/lines.js'
 import { selectionText } from '../src/ui/selection.js'
@@ -10575,14 +10576,22 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
     await tick()
   }
 
-  function mountCommand(controller: SessionController): {
+  function mountCommand(
+    controller: SessionController,
+    runDoctor?: React.ComponentProps<typeof App>['runDoctor'],
+  ): {
     app: ReturnType<typeof render>
     stdin: PassThrough
     stdout: Capture
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, {
+      controller,
+      profileName: 'test',
+      fullscreen: false,
+      ...(runDoctor === undefined ? {} : { runDoctor }),
+    }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -10828,6 +10837,177 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
     await tick()
     const hiddenFrame = hidden.stdout.text()
     expect(hiddenFrame).not.toContain('/skills')
+  })
+
+  const withCachedSkills = (): SessionState => baseState([], {
+    status: 'idle',
+    inFlight: false,
+    sessionId: 's',
+    profile: 'dst',
+    dshProfile: 'dst',
+    profileExtension: dstProfile,
+    bridgeMethods: ['dst/skills'],
+    profileState: {
+      planActive: false,
+      todos: [],
+      subagents: {},
+      skillsSessionId: 's',
+      userSkills: [
+        { name: 'deploy', description: 'Ship production', userInvocable: true },
+        { name: 'internal', description: 'Hidden from users', userInvocable: false },
+      ],
+    },
+  })
+
+  it('offers cached dynamic skill commands in the / menu', async () => {
+    const { controller } = fakeController(withCachedSkills())
+    ;(controller as unknown as { profile?: ProfileExtension }).profile = dstProfile
+    const { app, stdin, stdout } = mountCommand(controller)
+    await tick()
+    stdin.write('/dep')
+    await tick()
+    await tick()
+    app.unmount()
+    await tick()
+    const menuFrame = stdout.text()
+    expect(menuFrame).toContain('/deploy')
+    expect(menuFrame).toContain('Ship production')
+    expect(menuFrame).not.toContain('/internal')
+  })
+
+  it('submits a dynamic skill from the / menu as a backend prompt without local rejection', async () => {
+    const { controller, sent, notices } = fakeController(withCachedSkills())
+    ;(controller as unknown as { profile?: ProfileExtension }).profile = dstProfile
+    const infos = captureInfo(controller)
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/dep')
+    expect(sent).toEqual(['/deploy'])
+    expect(infos.map(infoText).join('\n')).not.toContain('not available here')
+    await runSlash(stdin, '/deploy --plan')
+    expect(sent).toEqual(['/deploy', '/deploy --plan'])
+    expect(notices).toEqual([])
+    app.unmount()
+    await tick()
+  })
+
+  it('completes a dynamic skill from the / menu with a trailing space for arguments', async () => {
+    const { controller, sent } = fakeController(withCachedSkills())
+    ;(controller as unknown as { profile?: ProfileExtension }).profile = dstProfile
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    stdin.write('/dep')
+    await tick()
+    await tick()
+    stdin.write('\t')
+    await tick()
+    stdin.write('--plan')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(sent).toEqual(['/deploy --plan'])
+    app.unmount()
+    await tick()
+  })
+
+  it('renders /doctor checks as an info card and passes the active context to the seam', async () => {
+    const report: DoctorReport = {
+      ok: false,
+      checks: [
+        { id: 'node', label: 'Node.js', status: 'ok', summary: 'Node.js 24.4.1' },
+        { id: 'git', label: 'git', status: 'warn', summary: 'git not found on PATH', hint: 'install git' },
+        { id: 'dsh', label: 'dsh CLI', status: 'fail', summary: 'dsh CLI not found on PATH' },
+        { id: 'clipboard', label: 'Clipboard', status: 'info', summary: 'OSC 52 fallback' },
+      ],
+    }
+    const { controller } = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      sessionId: 'sess-doc',
+      cwd: '/work/project',
+      profile: 'dst',
+      dshProfile: 'dst',
+      profileExtension: dstProfile,
+    }))
+    ;(controller as unknown as { dshHome?: () => string }).dshHome = () => '/custom/.dsh'
+    const infos = captureInfo(controller)
+    const calls: DoctorOptions[] = []
+    const runDoctor = async (options: DoctorOptions = {}): Promise<number> => {
+      calls.push(options)
+      options.onReport?.(report)
+      return report.ok ? 0 : 1
+    }
+    const { app, stdin } = mountCommand(controller, runDoctor)
+    await tick()
+    await runSlash(stdin, '/doctor')
+    app.unmount()
+    await tick()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ dshHome: '/custom/.dsh', cwd: '/work/project', dshProfile: 'dst' })
+    expect(typeof calls[0]?.write).toBe('function')
+    const shown = infos.map(infoText).join('\n')
+    expect(shown).toContain('Doctor (4 checks · 1 ok · 1 warn · 1 fail · 1 info)')
+    expect(shown).toContain('✓')
+    expect(shown).toContain('!')
+    expect(shown).toContain('✗')
+    expect(shown).toContain('Node.js 24.4.1')
+    expect(shown).toContain('git not found on PATH')
+    expect(shown).toContain('dsh CLI not found on PATH')
+    expect(shown).toContain('OSC 52 fallback')
+    expect(shown).toContain('hint: install git')
+    expect(shown).toContain('doctor: failed')
+  })
+
+  it('runs /doctor in the dst, flare and stock profiles', async () => {
+    const report: DoctorReport = {
+      ok: true,
+      checks: [{ id: 'node', label: 'Node.js', status: 'ok', summary: 'Node.js 24.4.1' }],
+    }
+    const variants: Array<{ label: string; profile?: ProfileExtension; dshProfile: string }> = [
+      { label: 'dst', profile: dstProfile, dshProfile: 'dst' },
+      { label: 'flare', profile: flareProfile, dshProfile: 'flare' },
+      { label: 'stock', dshProfile: 'test' },
+    ]
+    for (const variant of variants) {
+      const { controller } = fakeController(baseState([], {
+        status: 'idle',
+        inFlight: false,
+        profile: variant.label,
+        dshProfile: variant.dshProfile,
+        ...(variant.profile === undefined ? {} : { profileExtension: variant.profile }),
+      }))
+      if (variant.profile !== undefined) {
+        ;(controller as unknown as { profile?: ProfileExtension }).profile = variant.profile
+      }
+      const infos = captureInfo(controller)
+      let calls = 0
+      const runDoctor = async (options: DoctorOptions = {}): Promise<number> => {
+        calls += 1
+        options.onReport?.(report)
+        return 0
+      }
+      const { app, stdin } = mountCommand(controller, runDoctor)
+      await tick()
+      await runSlash(stdin, '/doctor')
+      app.unmount()
+      await tick()
+      expect(calls, variant.label).toBe(1)
+      expect(infoText(infos[0]), variant.label).toContain('Doctor (1 check · 1 ok · 0 warn · 0 fail)')
+    }
+  })
+
+  it('surfaces a /doctor seam failure as a notice', async () => {
+    const { controller, notices } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const infos = captureInfo(controller)
+    const runDoctor = async (): Promise<number> => { throw new Error('spawn failed') }
+    const { app, stdin } = mountCommand(controller, runDoctor)
+    await tick()
+    await runSlash(stdin, '/doctor')
+    app.unmount()
+    await tick()
+    expect(infos).toEqual([])
+    expect(notices).toContainEqual(['doctor failed: spawn failed', 'err'])
   })
 })
 

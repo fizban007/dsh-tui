@@ -8,7 +8,8 @@
  */
 import type { ContextMcpServer, ContextSkill } from '../../core/context.js'
 import type { Span } from '../../ui/text.js'
-import type { ProfileController } from '../types.js'
+import type { ProfileController, ProfileNotificationHost } from '../types.js'
+import { dstState } from './state.js'
 
 const UNSAFE_DISPLAY = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
 const MAX_SKILL_ROWS = 60
@@ -41,13 +42,49 @@ export function normalizeSkillList(raw: unknown): ContextSkill[] {
     if (name.length === 0) continue
     const description = oneLine((entry as Record<string, unknown>).description, 200)
     const source = oneLine((entry as Record<string, unknown>).source, 64)
+    const rawInvocation = (entry as Record<string, unknown>).invocation
+    const userInvocable = rawInvocation !== null && typeof rawInvocation === 'object'
+      && typeof (rawInvocation as Record<string, unknown>).userInvocable === 'boolean'
+      ? (rawInvocation as { userInvocable: boolean }).userInvocable
+      : typeof (entry as Record<string, unknown>).userInvocable === 'boolean'
+        ? (entry as Record<string, unknown>).userInvocable as boolean
+        : undefined
     skills.push({
       name,
       ...(description.length > 0 ? { description } : {}),
       ...(source.length > 0 ? { source } : {}),
+      ...(userInvocable === undefined ? {} : { userInvocable }),
     })
   }
   return skills
+}
+
+/**
+ * Background-load the current session's user-invocable skill catalog through
+ * `dst/skills`, once per session. Failures are silent (the menu simply stays static),
+ * and a reply for a session the user has already left is discarded.
+ */
+export async function ensureDstSkillsLoaded(host: ProfileNotificationHost): Promise<void> {
+  const snapshot = host.state
+  if (!snapshot.bridgeMethods.includes('dst/skills')) return
+  const sessionId = snapshot.sessionId
+  const current = dstState(snapshot)
+  if (current.skillsSessionId === sessionId) return
+  // Mark the attempt synchronously so a concurrent readiness hook cannot duplicate the
+  // request; clear the old session's cached commands at the same time.
+  host.set({ profileState: { ...current, userSkills: [], skillsSessionId: sessionId } })
+  let result: { skills?: unknown }
+  try {
+    result = await host.request('dst/skills', { sessionId }) as { skills?: unknown }
+  } catch {
+    return
+  }
+  const live = host.state
+  if (live.sessionId !== sessionId) return
+  const latest = dstState(live)
+  if (latest.skillsSessionId !== sessionId) return
+  const userSkills = normalizeSkillList(result?.skills).filter(skill => skill.userInvocable !== false)
+  host.set({ profileState: { ...latest, userSkills, skillsSessionId: sessionId } })
 }
 
 /** Keep only valid, bounded MCP server rows from an untrusted bridge reply. */

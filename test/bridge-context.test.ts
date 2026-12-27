@@ -109,6 +109,32 @@ describe('dst/skills bridge verb', () => {
     await expect(listDstSkills(malformed, {})).resolves.toEqual({ skills: [] })
   })
 
+  it('carries the resolved userInvocable policy only when the registry supplies a boolean', async () => {
+    const result = await listDstSkills({
+      ctx: ctxOf({
+        skills: {
+          async list() {
+            return [
+              { name: 'deploy', description: 'Ship it', invocation: { modelInvocable: true, userInvocable: true } },
+              { name: 'internal', invocation: { modelInvocable: true, userInvocable: false } },
+              { name: 'legacy', userInvocable: false },
+              { name: 'plain', invocation: 'model' },
+              { name: 'malformed', invocation: { userInvocable: 'yes' } },
+            ]
+          },
+        },
+      }),
+    }, {})
+    expect(result.skills).toEqual([
+      { name: 'deploy', description: 'Ship it', userInvocable: true },
+      { name: 'internal', userInvocable: false },
+      { name: 'legacy', userInvocable: false },
+      { name: 'plain' },
+      { name: 'malformed' },
+    ])
+    expect(JSON.stringify(result.skills)).not.toContain('invocation')
+  })
+
   it('bounds the skill list and throws a clear error when the service is absent', async () => {
     const many = Array.from({ length: MAX_SKILLS + 25 }, (_, index) => ({ name: `skill-${index}` }))
     const bounded = await listDstSkills({

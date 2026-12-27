@@ -140,6 +140,8 @@ Key `dst exec` flags:
   - Image attachments in the prompt: `Ctrl+V` / `Alt+V` attach a clipboard image (async, non-blocking native reader for Wayland `wl-paste`, X11 `xclip`, macOS `pngpaste`/`osascript`), dropping or bracketed-pasting a local image path attaches it, and `@image.png` completions attach an image file as an atomic `[Image #N]` pill with a compact `[Image #N · PNG · 42 KB]` summary; Enter submits text + image blocks (or an image-only turn) through `session/query` `contentBlocks`, up to 8 images per turn (16 MiB each). Pills survive cursor motion, Backspace/Delete, `Ctrl+Z` undo and `Alt+S` stash/swap; invalid or oversized files warn cleanly instead of attaching.
   - Prompt queueing while busy (`Enter` steers at the next step boundary, `Tab` queues for auto-drain on turn completion, `↑` pops to edit)
   - `/btw <question>` read-only side questions (available mid-turn or idle on both `dsh-tui` and `flare`)
+  - Dynamic `/<skill-name>` autocomplete for loaded DSH skills with user invocation enabled (tab-completes with a trailing space and submits through the normal prompt path so DSH injects the skill instructions)
+  - In-TUI `/doctor` offline diagnostics card (Node.js, `dsh`, `DSH_HOME`/profiles, git, clipboard, terminal/TTY) sharing `dst doctor` checks and secret redaction
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
   - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP), and `/rename <new title>` persistent session titles
 - **Sessions, `/fork`, and `/rewind`:**
@@ -155,8 +157,8 @@ Key `dst exec` flags:
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
 - **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rename <new title>`, `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
-- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/help`
-- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp` (`dsh-tui` profile; `/skills` and `/mcp` appear when the attached bridge advertises the mounted skills/MCP services); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
+- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/doctor`, `/help`
+- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp` (`dsh-tui` profile; `/skills` and `/mcp` appear when the attached bridge advertises the mounted skills/MCP services); loaded user-invocable skills also appear as dynamic `/<skill-name>` rows in the `/` menu and `/help` (Tab inserts `/<skill-name> ` and Enter submits the prompt for DSH to expand; built-in commands win name collisions); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
 - `Enter` send / steer while busy · `Tab` complete / queue while busy · `Shift+Tab` cycle permission preset · `Alt+Enter` / `Ctrl+J` newline

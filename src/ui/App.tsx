@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
-import { menuMatches, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
+import { menuMatches, mergeProfileCommands, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
+import { doctorCardLines, runDoctor as defaultRunDoctor, type DoctorReport } from '../commands/doctor.js'
 import { BRIDGE_METHODS } from '../core/bridge-contract.js'
 import { contextRows, type SessionContextReport } from '../core/context.js'
 import { assistantReplyText } from '../core/copy.js'
@@ -509,6 +510,7 @@ export function App({
   loadGitDiff = readWorkingTreeDiff,
   writeExport = writeSessionExport,
   readClipboardImage = readClipboardImageAsync,
+  runDoctor = defaultRunDoctor,
 }: {
   controller: SessionController
   profileName: string
@@ -571,6 +573,11 @@ export function App({
    * injectable so tests never touch the host clipboard.
    */
   readClipboardImage?: typeof readClipboardImageAsync
+  /**
+   * How `/doctor` collects the local runtime report. Defaults to the real offline
+   * diagnostics; injectable so tests never spawn binaries or touch the machine state.
+   */
+  runDoctor?: typeof defaultRunDoctor
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /**
@@ -585,7 +592,14 @@ export function App({
    * extend the core's. Stubbed controllers in tests carry no profile.
    */
   const profile = controller.profile as ProfileExtension | undefined
+  /** Static profile commands take part in local dispatch; dynamic ones pass through as prompts. */
   const extraCommands = profile?.commands
+  const dynamicCommands = profile?.dynamicCommands?.(state) ?? []
+  const menuCommands = mergeProfileCommands(extraCommands, dynamicCommands, nativeCommands)
+  /** Dynamic rows that actually survived collision precedence (Tab leaves room for arguments). */
+  const dynamicCommandNames = new Set(
+    dynamicCommands.filter(command => menuCommands.includes(command)).map(command => command.name),
+  )
   const capabilities = state.bridgeMethods
   const shortcuts = profileShortcuts(profile?.shortcutOverrides, profile?.extraShortcuts)
   const [, setTick] = useState(0)
@@ -2385,7 +2399,7 @@ export function App({
     // rather than the core switch: the core has no idea they exist.
     if (profile?.handleCommand !== undefined && await profile.handleCommand(name, raw, args, profileController())) return
     switch (name) {
-      case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
+      case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, menuCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
       case '/context': {
         // Prefer the bridge's loaded-context report when advertised; fall back to the
@@ -2471,6 +2485,29 @@ export function App({
         controller.addInfo(statusInfoLines(controller.diagnosticsRows()))
         const stderr = controller.stderrTail(20)
         if (stderr.length > 0) controller.addInfo(stderr.map(line => [{ text: `  ${line}`, dim: true }]))
+        break
+      }
+      case '/doctor': {
+        const liveState = controller.getSnapshot()
+        const sessionId = liveState.sessionId
+        const dshHome = typeof controller.dshHome === 'function' ? controller.dshHome() : undefined
+        const captured: { report?: DoctorReport } = {}
+        try {
+          const code = await runDoctor({
+            write: () => {},
+            onReport: value => { captured.report = value },
+            cwd: liveState.cwd,
+            dshProfile: liveState.dshProfile,
+            ...(dshHome === undefined ? {} : { dshHome }),
+          })
+          // A session switch while the offline checks ran must not paint the old one.
+          if (controller.getSnapshot().sessionId !== sessionId) break
+          if (captured.report !== undefined) controller.addInfo(doctorCardLines(captured.report))
+          else controller.addNotice(code === 0 ? 'doctor: ok' : 'doctor: failed', code === 0 ? 'dim' : 'err')
+        } catch (error) {
+          if (controller.getSnapshot().sessionId !== sessionId) break
+          controller.addNotice(`doctor failed: ${typeError(error)}`, 'err')
+        }
         break
       }
       case '/copy': copyArgs(args); break
@@ -3193,7 +3230,7 @@ export function App({
     mentionMatches: FileCandidate[]
     mentionSelection: number
   } => {
-    const matches = dismissed.menu ? [] : menuMatches(text, nativeCommands, extraCommands, capabilities)
+    const matches = dismissed.menu ? [] : menuMatches(text, nativeCommands, menuCommands, capabilities)
     const slashSelection = Math.min(slashIndex, Math.max(0, matches.length - 1))
     // `@<query>` at the cursor (and no slash menu): the workspace's files, ranked.
     const token = matches.length > 0 || dismissed.mention ? undefined : activeMention(text, position)
@@ -3266,7 +3303,7 @@ export function App({
     rows - (activity.length + dockView.length + queueView.length + 2 + 1 + composerImageRows + MIN_TRANSCRIPT_ROWS),
   )
   const menuView = menu.length > 0
-    ? menuLines(input, palette, width, menuSelection, nativeCommands, extraCommands, capabilities, popupRows)
+    ? menuLines(input, palette, width, menuSelection, nativeCommands, menuCommands, capabilities, popupRows)
     : []
   const mentionView = mentionToken === undefined || mentionMatches.length === 0
     ? []
@@ -4517,7 +4554,10 @@ export function App({
       if (key.downArrow || (key.ctrl && chunk === 'n')) { selectPopupRow('menu', (livePopups.menuSelection + 1) % count); return }
       if (key.tab && !key.shift && !key.meta && !key.ctrl) {
         const match = livePopups.menu[livePopups.menuSelection]
-        if (match !== undefined) { setDraft(match.name); setMenuDismissed(true) }
+        if (match !== undefined) {
+          setDraft(dynamicCommandNames.has(match.name) ? `${match.name} ` : match.name)
+          setMenuDismissed(true)
+        }
         return
       }
       if (key.escape) { setMenuDismissed(true); return }

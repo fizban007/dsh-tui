@@ -744,6 +744,7 @@ export class SessionController {
     connection.client.onRequest((method, params) => this.onRequest(method, params))
     connection.onExit?.((exit) => { this.onChildExit(exit) })
     if (!deferred) this.afterConnectionBound(facts.capabilities)
+    if (!deferred) this.notifyProfileSessionReady()
   }
 
   /**
@@ -813,6 +814,16 @@ export class SessionController {
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.llmModel)) void this.refreshContextWindow()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.presetList)) void this.refreshPreset()
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.permissionCatalog)) void this.seedDefaultPermission()
+  }
+
+  /** Let the active profile start session-scoped reads without letting a failure escape. */
+  private notifyProfileSessionReady(): void {
+    try {
+      const pending = this.profile.onSessionReady?.(this.state, this.profileHost)
+      if (pending !== undefined) void Promise.resolve(pending).catch(() => {})
+    } catch {
+      /* a profile's background read must never disturb the session */
+    }
   }
 
   /**
@@ -893,6 +904,7 @@ export class SessionController {
     this.set({ connecting: false })
     if (startupSelected) this.flushConnectingQueue()
     else this.failStartupSelection()
+    if (!this.closing && !this.childTerminated) this.notifyProfileSessionReady()
   }
 
   /** Whether the follow-up queue is parked (by a failed turn or a failed startup selection). */
@@ -1046,7 +1058,11 @@ export class SessionController {
     images?: readonly PromptImage[]
   }>): void {
     this.queuedEntries = entries
-    const texts = entries.map(entry => entry.text)
+    const texts = entries.map(entry => {
+      const label = imagePromptLabel(entry.images)
+      if (entry.text.length === 0) return label
+      return label.length === 0 ? entry.text : `${entry.text} ${label}`
+    })
     const current = this.state.queuedPrompts ?? []
     if (texts.length === current.length && texts.every((text, index) => text === current[index])) return
     this.set({ queuedPrompts: texts })
@@ -1455,6 +1471,11 @@ export class SessionController {
    */
   nativeCommandNames(): ReadonlySet<string> | undefined {
     return this.nativeCommands
+  }
+
+  /** Resolved DSH home of the attached launch profile (for offline diagnostics). */
+  dshHome(): string {
+    return this.connection.profile.dshHome
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -2464,6 +2485,7 @@ export class SessionController {
       // A brand-new session starts on dsh's default permission preset, not on whatever the
       // session it replaced ran under (v0.5.4).
       void this.seedDefaultPermission(sessionId)
+      this.notifyProfileSessionReady()
     })
   }
 
@@ -2833,6 +2855,7 @@ export class SessionController {
     for (const event of events as Array<Record<string, any>>) {
       this.profile.onSessionEvent?.(event, this.profileHost, { replaying: true })
     }
+    this.notifyProfileSessionReady()
     // A session opened or resumed here may already have turns whose `turn/end` this
     // TUI never saw, so it has no checkpoints for them. The working tree as it is
     // right now is the boundary *before the next turn*: recording it for the turn

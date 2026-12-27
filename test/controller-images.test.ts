@@ -70,7 +70,7 @@ describe('SessionController image contentBlocks', () => {
     await controller.submit('first')
     notify('session.status', { sessionId, status: 'running' })
     expect(controller.enqueuePrompt('next', [IMAGE])).toBe(true)
-    expect(controller.getSnapshot().queuedPrompts).toEqual(['next'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['next [Image #1 · shot.png · PNG · 12 B]'])
     await flush()
     expect(calls.filter(call => call[0] === 'session/query')).toHaveLength(1)
 
@@ -106,13 +106,25 @@ describe('SessionController image contentBlocks', () => {
     expect(controller.popQueuedPrompt()).toBeUndefined()
 
     expect(controller.enqueuePrompt('queued image', [IMAGE])).toBe(true)
-    expect(controller.getSnapshot().queuedPrompts).toEqual(['queued image'])
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['queued image [Image #1 · shot.png · PNG · 12 B]'])
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: { kind: 'aborted' } } } })
     notify('session.status', { sessionId, status: 'idle' })
     await controller.newSession()
     expect(controller.getSnapshot().queuedPrompts).toEqual([])
     await flush()
     expect(calls.filter(call => call[0] === 'session/query')).toHaveLength(1)
+  })
+
+  it('projects an image-only queued follow-up as its badge while popping the exact entry', async () => {
+    const { connection, notify } = fakeConnection()
+    const controller = new SessionController(connection)
+    const sessionId = controller.getSnapshot().sessionId
+    await controller.submit('first')
+    notify('session.status', { sessionId, status: 'running' })
+    expect(controller.enqueuePrompt('', [IMAGE])).toBe(true)
+    expect(controller.getSnapshot().queuedPrompts).toEqual(['[Image #1 · shot.png · PNG · 12 B]'])
+    expect(controller.popQueuedPromptEntry()).toEqual({ text: '', images: [IMAGE] })
+    expect(controller.getSnapshot().queuedPrompts).toEqual([])
   })
 
   it('supports images on a steer through the exact contentBlocks shape', async () => {

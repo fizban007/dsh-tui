@@ -16,6 +16,8 @@ export interface ContextSkill {
   name: string
   description?: string
   source?: string
+  /** Whether a user can invoke the skill as `/<name>` (resolved invocation policy). */
+  userInvocable?: boolean
 }
 
 /** One configured MCP server summary (credential-free). */

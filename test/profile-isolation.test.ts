@@ -498,7 +498,11 @@ describe('core isolation: the core never knows Flare', () => {
     for (const hook of ['isActivityAnimating', 'onEscape', 'interruptActiveTool', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand', 'dockLines']) {
       expect(app, `App must go through profile.${hook}`).toContain(hook)
     }
+    expect(app).toContain('dynamicCommands')
+    expect(controller).toContain('profile.onSessionReady')
     expect(srcOf('profiles/types.ts')).toContain('dockLines?')
+    expect(srcOf('profiles/types.ts')).toContain('dynamicCommands?')
+    expect(srcOf('profiles/types.ts')).toContain('onSessionReady?')
     expect(chrome).toContain('activityStatus')
     expect(lines).toContain('renderCustomItem')
     expect(lines).toContain('renderToolLane')
@@ -510,6 +514,12 @@ describe('core isolation: the core never knows Flare', () => {
     expect(controller).toContain('profile.onSessionEvent')
     expect(controller).toContain('profile.onSessionReset')
     expect(lines).toContain('profileState')
+  })
+
+  it('keeps dynamic slash commands profile-owned and absent from the Flare profile', () => {
+    expect(flareProfile.dynamicCommands).toBeUndefined()
+    expect(flareProfile.onSessionReady).toBeUndefined()
+    expect(dstProfile.dynamicCommands?.(stateWith())).toEqual([])
   })
 
   it('keeps the profile seam types free of runtime imports', () => {

@@ -55,6 +55,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/theme', about: 'theme picker: auto, the curated palettes and custom config.toml themes; previews live (/theme [name])', group: 'Setup', kind: 'local' },
       { name: '/config', about: 'preferences: theme, layout (turn rail, timeline rail, banner, density, footer), reasoning summaries, tool output, mouse capture and notifications', group: 'Setup', kind: 'local' },
       { name: '/diag', about: 'version, profile, overlay and child stderr diagnostics', group: 'Setup', kind: 'local' },
+      { name: '/doctor', about: 'check local runtime, dsh, git, clipboard and TTY', group: 'Setup', kind: 'local' },
       { name: '/help', about: 'commands and keys', group: 'Setup', kind: 'local' },
     ],
   },
@@ -114,6 +115,32 @@ export function parseSlash(text: string): ParsedSlash | undefined {
 export function allCommands(extraCommands?: readonly CommandSpec[]): CommandSpec[] {
   if (extraCommands === undefined || extraCommands.length === 0) return [...COMMANDS]
   return [...COMMANDS, ...extraCommands]
+}
+
+/**
+ * Merge a profile's static commands with its dynamic commands (for example commands
+ * discovered from the attached backend during the session) for menus and `/help`.
+ *
+ * Built-in commands, aliases and native commands the profile can serve always win a
+ * name collision; a static profile command also wins over a dynamic one with the same
+ * name. The result keeps the static commands first, then the remaining dynamic ones.
+ */
+export function mergeProfileCommands(
+  staticCommands: readonly CommandSpec[] | undefined,
+  dynamicCommands: readonly CommandSpec[] | undefined,
+  available?: ReadonlySet<string>,
+): CommandSpec[] {
+  const reserved = new Set<string>()
+  for (const command of COMMANDS) reserved.add(command.name)
+  for (const alias of Object.keys(ALIASES)) reserved.add(alias)
+  if (available !== undefined) for (const name of available) reserved.add(name)
+  const merged: CommandSpec[] = []
+  for (const command of [...(staticCommands ?? []), ...(dynamicCommands ?? [])]) {
+    if (reserved.has(command.name)) continue
+    reserved.add(command.name)
+    merged.push(command)
+  }
+  return merged
 }
 
 /**

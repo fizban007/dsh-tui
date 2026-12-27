@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   collectDoctorReport,
+  doctorCardLines,
   formatDoctorReport,
   runDoctor,
   type DoctorExec,
   type DoctorFs,
   type DoctorOptions,
+  type DoctorReport,
 } from '../src/commands/doctor.js'
 
 const HOME = '/home/tester'
@@ -86,6 +88,12 @@ function healthyOptions(overrides: Partial<DoctorOptions> = {}): DoctorOptions {
 
 function check(report: ReturnType<typeof collectDoctorReport>, id: string) {
   return report.checks.find(entry => entry.id === id)
+}
+
+function cardText(report: DoctorReport): string {
+  return doctorCardLines(report)
+    .map(line => line.map(span => span.text).join(''))
+    .join('\n')
 }
 
 describe('dst doctor report', () => {
@@ -212,6 +220,102 @@ describe('dst doctor report', () => {
     })
     expect(exitCode).toBe(0)
     expect(code).toHaveLength(1)
+  })
+
+  it('passes active profile/cwd context and hands the redacted report to onReport', async () => {
+    const apiKey = 'sk-supersecret-12345678'
+    const env: NodeJS.ProcessEnv = {
+      HOME,
+      XDG_CONFIG_HOME: `${HOME}/.config`,
+      DSH_HOME,
+      PATH: '/usr/local/bin:/usr/bin',
+      TERM: 'xterm-256color',
+      TERM_PROGRAM: 'iTerm.app',
+      DEEPSEEK_API_KEY: apiKey,
+    }
+    const options = healthyOptions({
+      env,
+      dshProfile: 'flare',
+      cwd: `${HOME}/project`,
+      exec: (command) => {
+        if (command.endsWith('dsh')) return { ok: false, stderr: `version failed with ${apiKey}` }
+        if (command.endsWith('git')) return { ok: true, stdout: 'git version 2.45.0\n' }
+        return { ok: false }
+      },
+    })
+    let reported: DoctorReport | undefined
+    const writes: string[] = []
+    const code = await runDoctor({
+      ...options,
+      onReport: report => { reported = report },
+      write: text => { writes.push(text) },
+    })
+    expect(code).toBe(0)
+    expect(reported?.ok).toBe(true)
+    const home = check(reported!, 'dsh-home')
+    expect(home?.detail).toContain('active dsh profile: flare')
+    expect(home?.detail).toContain(`cwd: ${HOME}/project`)
+    const card = cardText(reported!)
+    expect(card).toContain('✓')
+    expect(card).toContain('!')
+    expect(card).toContain('[redacted]')
+    for (const output of [writes.join('\n'), card, JSON.stringify(reported)]) {
+      expect(output).not.toContain(apiKey)
+    }
+  })
+
+  it('renders a bounded info card with styled ok/warn/fail/info badges', () => {
+    const report: DoctorReport = {
+      ok: false,
+      checks: [
+        { id: 'node', label: 'Node.js', status: 'ok', summary: 'Node.js 24.4.1' },
+        { id: 'git', label: 'git', status: 'warn', summary: 'git not found on PATH', hint: 'install git' },
+        {
+          id: 'dsh', label: 'dsh CLI', status: 'fail', summary: 'dsh CLI not found on PATH',
+          detail: 'first detail\nsecond detail',
+        },
+        { id: 'clipboard', label: 'Clipboard', status: 'info', summary: 'OSC 52 fallback' },
+      ],
+    }
+    const rows = doctorCardLines(report)
+    const text = cardText(report)
+    expect(text).toContain('Doctor (4 checks · 1 ok · 1 warn · 1 fail · 1 info)')
+    expect(text).toContain('Node.js 24.4.1')
+    expect(text).toContain('git not found on PATH')
+    expect(text).toContain('dsh CLI not found on PATH')
+    expect(text).toContain('OSC 52 fallback')
+    expect(text).toContain('first detail')
+    expect(text).toContain('second detail')
+    expect(text).toContain('hint: install git')
+    expect(text).toContain('doctor: failed')
+    const failRow = rows.find(line => line.some(span => span.text.includes('dsh CLI')))
+    expect(failRow?.some(span => span.text === '✗' && span.color === 'err')).toBe(true)
+    const okRow = rows.find(line => line.some(span => span.text.includes('Node.js')))
+    expect(okRow?.some(span => span.text === '✓' && span.color === 'ok')).toBe(true)
+    const warnRow = rows.find(line => line.some(span => span.text.includes('git')))
+    expect(warnRow?.some(span => span.text === '!' && span.color === 'warn')).toBe(true)
+    const infoRow = rows.find(line => line.some(span => span.text.includes('Clipboard')))
+    expect(infoRow?.some(span => span.text === 'i' && span.color === 'dim')).toBe(true)
+
+    expect(cardText({ ok: true, checks: [{ id: 'node', label: 'Node.js', status: 'ok', summary: 'ok' }] }))
+      .toContain('doctor: ok')
+    const many: DoctorReport = {
+      ok: true,
+      checks: Array.from({ length: 45 }, (_, index) => ({
+        id: 'node', label: `check-${index}`, status: 'ok', summary: 'fine',
+      })),
+    }
+    const manyText = cardText(many)
+    expect(manyText).toContain('… +5 more')
+    expect(doctorCardLines(many).length).toBeLessThanOrEqual(44)
+    const longDetail: DoctorReport = {
+      ok: true,
+      checks: [{
+        id: 'node', label: 'Node.js', status: 'ok', summary: 'ok',
+        detail: Array.from({ length: 8 }, (_, index) => `line-${index}`).join('\n'),
+      }],
+    }
+    expect(cardText(longDetail)).toContain('… +2 more')
   })
 
   it('warns on continuation profile, git, config parse and dsh version issues', () => {

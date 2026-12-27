@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { commandGroups, isNativeCommand, menuMatches, parseSlash, resolveCommand, shownCommands, type CommandSpec } from '../src/core/commands.js'
+import {
+  commandGroups, isNativeCommand, menuMatches, mergeProfileCommands, parseSlash, resolveCommand,
+  shownCommands, type CommandSpec,
+} from '../src/core/commands.js'
 
 const BTW: CommandSpec = { name: '/btw', about: 'side question', group: 'Conversation', kind: 'local' }
 
@@ -130,6 +133,33 @@ describe('slash commands', () => {
     // `/ex` matches `/export` and the inside match in `/context`.
     expect(menuMatches('/ex').map(command => command.name)).toEqual(['/export', '/context'])
     expect(shownCommands().some(command => command.name === '/export')).toBe(true)
+  })
+  it('offers /doctor in the Setup group as a local diagnostic', () => {
+    const setup = commandGroups().find(group => group.group === 'Setup')
+    expect(setup?.commands.map(command => command.name)).toContain('/doctor')
+    expect(resolveCommand('/doctor')).toMatchObject({ group: 'Setup', kind: 'local' })
+    expect(resolveCommand('/doctor')?.about).toContain('clipboard')
+    expect(isNativeCommand('/doctor')).toBe(false)
+    expect(menuMatches('/doc').map(command => command.name)).toEqual(['/doctor'])
+    expect(shownCommands().some(command => command.name === '/doctor')).toBe(true)
+  })
+  it('merges dynamic profile commands with built-ins, aliases and native commands winning', () => {
+    const staticCommand: CommandSpec = { name: '/deploy', about: 'static deploy', group: 'Setup', kind: 'local' }
+    const dynamic: CommandSpec[] = [
+      { name: '/deploy', about: 'dynamic deploy', group: 'Skills', kind: 'local' },
+      { name: '/new', about: 'shadow built-in', group: 'Skills', kind: 'local' },
+      { name: '/exit', about: 'shadow alias', group: 'Skills', kind: 'local' },
+      { name: '/compact', about: 'shadow native', group: 'Skills', kind: 'local' },
+      { name: '/native-only', about: 'shadow profile native', group: 'Skills', kind: 'local' },
+      { name: '/review', about: 'review code', group: 'Skills', kind: 'local' },
+    ]
+    const merged = mergeProfileCommands([staticCommand], dynamic, new Set(['/compact', '/native-only']))
+    expect(merged.map(command => command.name)).toEqual(['/deploy', '/review'])
+    expect(merged[0]?.about).toBe('static deploy')
+    // A static command colliding with a built-in is also hidden in favour of the built-in.
+    expect(mergeProfileCommands([{ name: '/new', about: 'shadow', group: 'Setup', kind: 'local' }], [])).toEqual([])
+    expect(menuMatches('/review', undefined, merged).map(command => command.name)).toEqual(['/review'])
+    expect(menuMatches('/deploy', undefined, merged).map(command => command.name)).toEqual(['/deploy'])
   })
   it('gates /preset on the preset/list capability when capabilities are known', () => {
     const withPresets = shownCommands(undefined, undefined, ['preset/list']).map(command => command.name)
