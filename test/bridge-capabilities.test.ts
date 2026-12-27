@@ -45,6 +45,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   agents: [],
   skills: ['dst/skills'],
   mcpManager: ['dst/mcp'],
+  mcpResources: ['dst/mcp'],
   sessionTitle: ['session/rename'],
   tools: ['session/tool-filter'],
 }
@@ -63,6 +64,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   agents: [],
   skills: [],
   mcpManager: [],
+  mcpResources: [],
   sessionTitle: [],
   tools: [],
 }
@@ -118,6 +120,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: false,
       skills: false,
       mcpManager: false,
+      mcpResources: false,
       sessionTitle: false,
       tools: false,
     }
@@ -128,11 +131,15 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
   })
 
   it('each optional service unlocks exactly its own verbs', () => {
+    // `dst/mcp` has two interchangeable sources: either the manager or the resource runtime
+    // is enough, so the cross-check below exempts that shared verb between the pair.
+    const sharedDstMcp = new Set<keyof BridgeServiceAvailability>(['mcpManager', 'mcpResources'])
     for (const service of SERVICES) {
       const methods = advertisedMethods({ [service]: true })
       for (const verb of SERVICE_METHODS[service]) expect(methods, `${service} adds ${verb}`).toContain(verb)
       for (const other of SERVICES) {
         if (other === service) continue
+        if (sharedDstMcp.has(service) && sharedDstMcp.has(other)) continue
         for (const verb of SERVICE_METHODS[other]) expect(methods, `${service} must not add ${verb}`).not.toContain(verb)
       }
       expect(methods.filter(method => !ALWAYS_AVAILABLE.includes(method))).toEqual(
@@ -156,6 +163,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
       skills: true,
       mcpManager: true,
+      mcpResources: true,
       sessionTitle: true,
       tools: true,
     }
@@ -449,6 +457,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: { createFromData() {} },
       skills: { list() {} },
       mcpManager: { list() {} },
+      mcpResources: {},
       sessionTitle: { rename() {} },
       tools: { getAll() {} },
     }))
@@ -465,6 +474,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
       skills: true,
       mcpManager: true,
+      mcpResources: true,
       sessionTitle: true,
       tools: true,
     })
@@ -476,6 +486,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: {},
       skills: {},
       mcpManager: {},
+      mcpResources: {},
       sessionTitle: {},
       tools: {},
     }))).toEqual({
@@ -491,6 +502,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: false,
       skills: false,
       mcpManager: false,
+      mcpResources: true,
       sessionTitle: false,
       tools: false,
     })
@@ -560,7 +572,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(ordered.indexOf('dst/mcp')).toBeLessThan(ordered.indexOf('flare/allow-session'))
   })
 
-  it('gates dst/skills and dst/mcp on the usable skills and mcpManager services', () => {
+  it('gates dst/skills and dst/mcp on the usable skills and MCP services', () => {
     // Pure capability table: each verb needs its own service, never its sibling.
     const skillsOnly = advertisedMethods({ skills: true })
     expect(skillsOnly).toContain('dst/skills')
@@ -568,12 +580,19 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     const mcpOnly = advertisedMethods({ mcpManager: true })
     expect(mcpOnly).toContain('dst/mcp')
     expect(mcpOnly).not.toContain('dst/skills')
+    // Either MCP surface is enough: a dsh-base profile mounts mcpResources (and direct
+    // dsh-mcp-client rows) even without the optional manager.
+    const resourcesOnly = advertisedMethods({ mcpResources: true })
+    expect(resourcesOnly).toContain('dst/mcp')
+    expect(resourcesOnly).not.toContain('dst/skills')
+    expect(advertisedMethods({ mcpManager: true, mcpResources: true }).filter(method => method === 'dst/mcp')).toEqual(['dst/mcp'])
     // A flag without a mounted service cannot advertise either verb.
     expect(advertisedMethods({})).not.toContain('dst/skills')
     expect(advertisedMethods({})).not.toContain('dst/mcp')
     expect(advertisedMethods({ flare: true })).not.toContain('dst/skills')
     expect(advertisedMethods({ flare: true })).not.toContain('dst/mcp')
-    // Probe: `skills` is usable with list or snapshot; `mcpManager` with list.
+    // Probe: `skills` is usable with list or snapshot; `mcpManager` with list; `mcpResources`
+    // by presence (the base bundle service has no public server-list method).
     const lookup = (services: Record<string, unknown>) =>
       (name: string): unknown => services[name]
     expect(probeServiceAvailability(lookup({ skills: { list() {} } }))).toMatchObject({
@@ -582,12 +601,17 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(probeServiceAvailability(lookup({ skills: { snapshot() {} } })).skills).toBe(true)
     expect(probeServiceAvailability(lookup({ skills: { list: 'yes', snapshot: 1 } })).skills).toBe(false)
     expect(probeServiceAvailability(lookup({ mcpManager: { list() {} } }))).toMatchObject({
-      skills: false, mcpManager: true,
+      skills: false, mcpManager: true, mcpResources: false,
     })
     expect(probeServiceAvailability(lookup({ mcpManager: { list: 'yes' } })).mcpManager).toBe(false)
+    const resourcesProbe = probeServiceAvailability(lookup({ mcpResources: {} }))
+    expect(resourcesProbe).toMatchObject({ mcpManager: false, mcpResources: true })
+    expect(advertisedMethods(resourcesProbe)).toContain('dst/mcp')
+    expect(probeServiceAvailability(lookup({ mcpResources: false })).mcpResources).toBe(false)
     const absent = probeServiceAvailability(() => undefined)
     expect(absent.skills).toBe(false)
     expect(absent.mcpManager).toBe(false)
+    expect(absent.mcpResources).toBe(false)
     expect(advertisedMethods(absent)).not.toContain('dst/skills')
     expect(advertisedMethods(absent)).not.toContain('dst/mcp')
     // Probed services feed the advertised verbs directly.
@@ -598,6 +622,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     }))
     expect(advertisedMethods(probed)).toEqual(expect.arrayContaining(['dst/skills', 'dst/mcp']))
     expect(advertisedMethods(probed)).not.toContain('dst/btw')
+    // Flare with no MCP surface stays clean.
+    expect(advertisedMethods({ flare: true })).not.toContain('dst/mcp')
   })
 
   it('gates session/rename on the sessionTitle service rename method', () => {

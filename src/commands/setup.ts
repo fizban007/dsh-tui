@@ -1,12 +1,14 @@
 /**
  * `dst setup`: write the two dsh profiles this tool owns — `dsh-tui` (plain base:
- * `@deepseek-ai/dsh-base` plus our progress-updates plugin) and `flare` (base + headless,
- * plus the bundled Flare plugins registered by path out of `plugins/flare/`) — into a
- * `DSH_HOME`, so a freshly installed copy works on a target machine without the dev
- * checkout's Firecrawl plugin.
+ * `@deepseek-ai/dsh-base` plus the mcp-manager row for `/mcp` visibility and our
+ * progress-updates plugin) and `flare` (base + headless, plus the bundled Flare plugins
+ * registered by path out of `plugins/flare/`) — into a `DSH_HOME`, so a freshly installed
+ * copy works on a target machine without the dev checkout's Firecrawl plugin.
  *
  * Both profiles name their bundled plugins by absolute path in `cordis.patch.yml`, so no
- * `node_modules` link, registry install or package name is involved.
+ * `node_modules` link or registry install is involved; `mcp-manager` resolves from the
+ * installed `dsh` runtime's dependency tree (where it exists in 0.3.x and 0.4.x), so the
+ * profile needs no package dependency of its own.
  *
  * Pure filesystem composition: everything is computed first (URL validation, asset check),
  * then each profile is installed, skipped if it already exists without `--force`, or
@@ -297,6 +299,9 @@ export function installProfiles(options: SetupOptions): SetupSummary {
         '- insert:',
         '    - id: progress-updates',
         `      name: ${yamlSingleQuote(plugin)}`,
+        '    - id: mcp-manager',
+        "      name: '@deepseek-ai/dsh-mcp-manager'",
+        '      inject: [credentials]',
         '',
       ].join('\n'))
       results.push({ name, dir, status })

@@ -293,10 +293,10 @@ describe('dst/mcp bridge verb', () => {
       ctx: ctxOf({ mcpManager: { list() { throw new Error('manager exploded') } } }),
     }, {})).resolves.toEqual({ servers: [] })
     await expect(listDstMcp({ ctx: ctxOf({}) }, {})).rejects.toThrow(
-      'dst/mcp needs the mcpManager service in this profile',
+      'dst/mcp needs the mcpManager or mcpResources service in this profile',
     )
     await expect(listDstMcp({ ctx: ctxOf({ mcpManager: { list: 'no' } }) }, {})).rejects.toThrow(
-      'dst/mcp needs the mcpManager service in this profile',
+      'dst/mcp needs the mcpManager or mcpResources service in this profile',
     )
     // A throwing agent lookup is ignored, not fatal.
     await expect(listDstMcp({

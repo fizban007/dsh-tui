@@ -198,7 +198,7 @@ export async function showDstMcp(controller: ProfileController): Promise<void> {
   const snapshot = controller.getSnapshot()
   const host = controller.profileHost
   if (!snapshot.bridgeMethods.includes('dst/mcp')) {
-    host.addNotice('mcp needs the dsh-tui bridge with a mounted mcpManager service in this profile', 'warn')
+    host.addNotice('mcp needs the dsh-tui bridge with a mounted mcpManager or mcpResources service in this profile', 'warn')
     return
   }
   const sessionId = snapshot.sessionId

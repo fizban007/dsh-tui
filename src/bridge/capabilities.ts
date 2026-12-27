@@ -27,8 +27,8 @@
  * only when every one of them is present: the DST `/btw` verbs fork a transcript through
  * `sessionData` and start the ephemeral child through `agents`, so neither service alone
  * is enough to serve them. The DST ecosystem lists are read-only views of optional
- * services (`skills`, `mcpManager`), so each verb is advertised only when its backing
- * service exposes the list API the handler reads. The same per-function honesty applies
+ * services (`skills`, `mcpManager`/`mcpResources`), so each verb is advertised only when
+ * its backing service is mounted and usable. The same per-function honesty applies
  * to the Flare side questions: the side-question verbs are served by the agent plugin mounted on the
  * provider service (`flare.runBtw` / `flare.cancelBtw`), so a provider-only profile
  * (`llm-flare` without `flare-agent`) advertises `flare/allow-session`,
@@ -68,6 +68,7 @@ export type BridgeServiceName =
   | 'agents'
   | 'skills'
   | 'mcpManager'
+  | 'mcpResources'
   | 'sessionTitle'
   | 'tools'
 
@@ -111,6 +112,12 @@ export interface BridgeServiceAvailability {
   skills?: boolean
   /** The profile mounts the DSH MCP server manager (`@deepseek-ai/dsh-mcp-manager` provides `mcpManager`). */
   mcpManager?: boolean
+  /**
+   * The profile mounts the DSH MCP resource runtime (`@deepseek-ai/dsh-mcp-resources` provides
+   * `mcpResources`). Every `dsh-base` profile has it even when the optional `mcpManager` row is
+   * absent; `dst/mcp` falls back to listing direct MCP client tools in that case.
+   */
+  mcpResources?: boolean
   /** The profile mounts the DSH session-title service (`@deepseek-ai/dsh-session-title` provides `sessionTitle` with `rename`). */
   sessionTitle?: boolean
   /** The profile mounts the DSH tools service (`@deepseek-ai/dsh-tools` provides `tools` with `getAll`). */
@@ -125,6 +132,11 @@ interface GatedEntry {
    * `agents`); absent means the entry is unconditional.
    */
   needs?: BridgeServiceName | readonly BridgeServiceName[]
+  /**
+   * Set when serving the entry needs at least one of these services (OR). Combined with
+   * `needs` when both are present.
+   */
+  anyOf?: readonly BridgeServiceName[]
 }
 
 /** One extension verb, in advertisement order, and the service it needs (if any). */
@@ -169,10 +181,12 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'dst/btw', needs: ['sessionData', 'agents'] },
   { method: 'dst/btw-cancel', needs: ['sessionData', 'agents'] },
   // Read-only DSH ecosystem visibility: each verb is served directly by its optional
-  // service (`ctx.skills` / `ctx.mcpManager`), so a bare or Flare profile without the
-  // service advertises neither.
+  // service (`ctx.skills` / `ctx.mcpManager` / `ctx.mcpResources`). A dsh-base profile
+  // without the optional manager still mounts `mcpResources` and may expose direct MCP
+  // client tools, so `dst/mcp` needs either MCP surface; a bare or Flare profile without
+  // both advertises neither.
   { method: 'dst/skills', needs: 'skills' },
-  { method: 'dst/mcp', needs: 'mcpManager' },
+  { method: 'dst/mcp', anyOf: ['mcpManager', 'mcpResources'] },
   { method: 'flare/allow-session', needs: 'flare' },
   // The Flare side-question verbs are served by the Flare agent plugin mounted on the
   // provider service (`flare.runBtw` / `flare.cancelBtw`): a provider-only profile (no
@@ -228,11 +242,14 @@ export interface BridgeCapabilities {
   profile?: Record<string, unknown>
 }
 
-/** Whether every service `needs` names is mounted (an absent requirement is always met). */
-function available(availability: BridgeServiceAvailability, needs: GatedEntry['needs']): boolean {
-  if (needs === undefined) return true
-  const required: readonly BridgeServiceName[] = typeof needs === 'string' ? [needs] : needs
-  return required.every(name => availability[name] === true)
+/** Whether every service `needs` names is mounted and at least one `anyOf` service is (absent requirements are always met). */
+function available(availability: BridgeServiceAvailability, entry: GatedEntry): boolean {
+  if (entry.needs !== undefined) {
+    const required: readonly BridgeServiceName[] = typeof entry.needs === 'string' ? [entry.needs] : entry.needs
+    if (!required.every(name => availability[name] === true)) return false
+  }
+  if (entry.anyOf !== undefined && !entry.anyOf.some(name => availability[name] === true)) return false
+  return true
 }
 
 /**
@@ -247,7 +264,7 @@ function available(availability: BridgeServiceAvailability, needs: GatedEntry['n
 export function advertisedMethods(availability: BridgeServiceAvailability = {}): string[] {
   const methods: string[] = []
   for (const entry of METHODS) {
-    if (!available(availability, entry.needs)) continue
+    if (!available(availability, entry)) continue
     methods.push(entry.method)
   }
   return methods
@@ -261,7 +278,7 @@ export function advertisedMethods(availability: BridgeServiceAvailability = {}):
 export function advertisedNotifications(availability: BridgeServiceAvailability = {}): string[] {
   const notifications: string[] = []
   for (const entry of NOTIFICATION_ENTRIES) {
-    if (!available(availability, entry.needs)) continue
+    if (!available(availability, entry)) continue
     notifications.push(entry.channel)
   }
   return notifications
@@ -299,8 +316,8 @@ function hasFunction(service: unknown, name: string): boolean {
  * `permissionPresets` needs `catalog`, `agents` needs `createFromData`, and the two Flare
  * side-question verbs need the `runBtw` / `cancelBtw` functions the Flare agent plugin adds
  * to the provider service — a provider-only profile mounts `flare` without them. The
- * ecosystem listings probe the real `skills` (`list`/`snapshot`) and `mcpManager` (`list`)
- * services in both 0.3.x and 0.4.x.
+ * ecosystem listings probe the real `skills` (`list`/`snapshot`), `mcpManager` (`list`) and
+ * `mcpResources` services in both 0.3.x and 0.4.x.
  */
 export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability {
   const sessionData = serviceOf('sessionData')
@@ -310,6 +327,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const agents = serviceOf('agents')
   const skills = serviceOf('skills')
   const mcpManager = serviceOf('mcpManager')
+  const mcpResources = serviceOf('mcpResources')
   const sessionTitle = serviceOf('sessionTitle')
   const tools = serviceOf('tools')
   return {
@@ -328,6 +346,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),
     skills: skills !== undefined && (hasFunction(skills, 'list') || hasFunction(skills, 'snapshot')),
     mcpManager: mcpManager !== undefined && hasFunction(mcpManager, 'list'),
+    mcpResources: mcpResources !== undefined && mcpResources !== null && mcpResources !== false,
     sessionTitle: sessionTitle !== undefined && hasFunction(sessionTitle, 'rename'),
     tools: tools !== undefined && hasFunction(tools, 'getAll'),
   }

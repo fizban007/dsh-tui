@@ -27,7 +27,9 @@ dst setup --flare-url http://<host>:8001
   `agent-preset-registry` — so `/model` lists only Flare models there.
 - `dsh-tui/` — `plugins/progress-updates.mjs` provides a concise
   `## Progress updates` block (`dsh-tui:progress`, order 3200), mounted by path
-  the same way over `@deepseek-ai/dsh-base`.
+  the same way over `@deepseek-ai/dsh-base`. The generated `cordis.patch.yml`
+  also inserts the `mcp-manager` row (`@deepseek-ai/dsh-mcp-manager`, resolved
+  from the installed `dsh` runtime) so `/mcp` can list configured servers.
 
 In a dev checkout the profiles directory can also be linked directly so edits
 take effect without copying:

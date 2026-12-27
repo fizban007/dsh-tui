@@ -137,21 +137,15 @@ function mcpEntriesOf(manager: any): Record<string, any> {
   }
 }
 
-/** Collect bounded, credential-free MCP server rows from the mounted `mcpManager` service. */
-export async function readMcpServers(ctx: any, agent?: any): Promise<ContextMcpServer[]> {
-  const manager = serviceOf(ctx, 'mcpManager')
-  if (!hasFunction(manager, 'list')) return []
-  let views: any[]
-  try {
-    const listed = await Promise.resolve(manager.list())
-    views = Array.isArray(listed) ? listed : []
-  } catch {
-    return []
-  }
-  const entries = mcpEntriesOf(manager)
-  // MCP tools are registered on ctx.tools under `mcp__<server>__<raw>`; the live tool list
-  // gives their names without touching the server connection. Scoped to the active agent
-  // when available (on-demand loads and restrictions are scope-sensitive).
+/**
+ * Collect MCP tools from the live `ctx.tools` registry, grouped by server.
+ *
+ * MCP clients (direct `dsh-mcp-client` rows and manager-mounted instances alike) register
+ * their tools on `ctx.tools` under `mcp__<server>__<raw>`; the live tool list gives their
+ * names without touching any connection or configuration. Scoped to the active agent when
+ * available (on-demand loads and restrictions are scope-sensitive).
+ */
+async function readMcpToolsByServer(ctx: any, agent?: any): Promise<Map<string, string[]>> {
   const byServer = new Map<string, string[]>()
   const tools = serviceOf(ctx, 'tools')
   if (hasFunction(tools, 'getAll')) {
@@ -168,7 +162,8 @@ export async function readMcpServers(ctx: any, agent?: any): Promise<ContextMcpS
         const rest = publicName.slice('mcp__'.length)
         const separator = rest.indexOf('__')
         if (separator <= 0) continue
-        const server = rest.slice(0, separator)
+        const server = boundText(rest.slice(0, separator), MAX_MCP_NAME)
+        if (server.length === 0) continue
         const rawTools = byServer.get(server) ?? []
         const rawName = boundText(rest.slice(separator + 2), MAX_MCP_TOOL_NAME)
         if (rawName.length > 0 && !rawTools.includes(rawName)) rawTools.push(rawName)
@@ -176,6 +171,26 @@ export async function readMcpServers(ctx: any, agent?: any): Promise<ContextMcpS
       }
     }
   }
+  return byServer
+}
+
+/**
+ * Collect bounded, credential-free MCP server rows from the mounted `mcpManager` service.
+ * Tool names come from the shared `ctx.tools` namespace; no config/env/headers/URLs leave
+ * the manager.
+ */
+export async function readMcpServers(ctx: any, agent?: any): Promise<ContextMcpServer[]> {
+  const manager = serviceOf(ctx, 'mcpManager')
+  if (!hasFunction(manager, 'list')) return []
+  let views: any[]
+  try {
+    const listed = await Promise.resolve(manager.list())
+    views = Array.isArray(listed) ? listed : []
+  } catch {
+    return []
+  }
+  const entries = mcpEntriesOf(manager)
+  const byServer = await readMcpToolsByServer(ctx, agent)
   const servers: ContextMcpServer[] = []
   for (const view of views.slice(0, MAX_MCP_SERVERS)) {
     if (view === null || typeof view !== 'object') continue
@@ -208,6 +223,35 @@ export async function readMcpServers(ctx: any, agent?: any): Promise<ContextMcpS
       toolCount,
       ...(toolsList.length > 0 ? { tools: toolsList } : {}),
       ...(error.length > 0 ? { error } : {}),
+    })
+  }
+  return servers
+}
+
+/**
+ * Collect bounded, credential-free MCP server rows for a `dsh-base` profile without
+ * `ctx.mcpManager`.
+ *
+ * DSH-base mounts `ctx.mcpResources` (which has no public server-list API) and lets
+ * deployments configure direct `dsh-mcp-client` rows; those clients register their tools on
+ * `ctx.tools` as `mcp__<server>__<raw>`. The discovered tool names are therefore the only
+ * readable source: each discovered server is reported `connected` with its tool count and
+ * bounded tool names, and no transport/config/env/URL data is ever read. Returns `[]` when
+ * no MCP tools are registered so `/mcp` renders `No MCP servers configured` cleanly.
+ */
+export async function readMcpFallbackServers(ctx: any, agent?: any): Promise<ContextMcpServer[]> {
+  const byServer = await readMcpToolsByServer(ctx, agent)
+  const servers: ContextMcpServer[] = []
+  for (const [name, tools] of byServer) {
+    if (servers.length >= MAX_MCP_SERVERS) break
+    const serverName = boundText(name, MAX_MCP_NAME)
+    if (serverName.length === 0) continue
+    const toolsList = tools.slice(0, MAX_MCP_TOOLS)
+    servers.push({
+      name: serverName,
+      status: 'connected',
+      toolCount: tools.length,
+      ...(toolsList.length > 0 ? { tools: toolsList } : {}),
     })
   }
   return servers

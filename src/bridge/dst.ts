@@ -23,7 +23,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ContextMcpServer, ContextSkill } from '../core/context.js'
 import {
-  hasFunction, MAX_SKILLS, normalizeSkillSummary, readMcpServers, serviceOf, skillLookupFor,
+  hasFunction, MAX_SKILLS, normalizeSkillSummary, readMcpFallbackServers, readMcpServers, serviceOf, skillLookupFor,
 } from './context.js'
 
 /** One normalized subagent-progress event, as the TUI's DST profile consumes it. */
@@ -304,14 +304,23 @@ export async function listDstSkills(host: DstEcosystemHost, params: any): Promis
 }
 
 /**
- * `dst/mcp`: bounded, read-only server rows from the mounted DSH MCP manager
- * (`ctx.mcpManager.list()` in 0.3.x and 0.4.0-rc.1), with tool names read from the
- * `ctx.tools` namespace. Environment, headers, auth and URLs never leave the manager.
+ * `dst/mcp`: bounded, read-only server rows.
+ *
+ * Primary path: the mounted DSH MCP manager (`ctx.mcpManager.list()` in 0.3.x and
+ * 0.4.0-rc.1) supplies live statuses, transports and tool counts, with tool names read
+ * from `ctx.tools`. Fallback path for `dsh-base` profiles without the optional manager:
+ * the base bundle mounts `ctx.mcpResources` and direct `dsh-mcp-client` rows register
+ * `mcp__<server>__<raw>` tools on `ctx.tools`, so those discovered servers are reported
+ * (or `[]` when none are configured). Environment, headers, auth, args and URLs never
+ * leave the bridge.
  */
 export async function listDstMcp(host: DstEcosystemHost, params: any): Promise<{ servers: ContextMcpServer[] }> {
   const manager = serviceOf(host.ctx, 'mcpManager')
-  if (!hasFunction(manager, 'list')) {
-    throw new Error('dst/mcp needs the mcpManager service in this profile')
+  const resources = serviceOf(host.ctx, 'mcpResources')
+  const hasManager = hasFunction(manager, 'list')
+  const hasResources = resources !== undefined && resources !== null && resources !== false
+  if (!hasManager && !hasResources) {
+    throw new Error('dst/mcp needs the mcpManager or mcpResources service in this profile')
   }
   let agent: any
   const sessionId = params?.sessionId
@@ -322,7 +331,7 @@ export async function listDstMcp(host: DstEcosystemHost, params: any): Promise<{
       agent = undefined
     }
   }
-  return { servers: await readMcpServers(host.ctx, agent) }
+  return { servers: hasManager ? await readMcpServers(host.ctx, agent) : await readMcpFallbackServers(host.ctx, agent) }
 }
 
 /**

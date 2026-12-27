@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import { advertisedMethods, probeServiceAvailability } from '../src/bridge/capabilities.js'
+import { listDstMcp } from '../src/bridge/dst.js'
 import type { SessionState } from '../src/core/session.js'
 import { menuMatches, shownCommands } from '../src/core/commands.js'
 import type { Span } from '../src/ui/text.js'
@@ -17,6 +19,14 @@ import { stateWith } from './support/fixtures.js'
 
 function textOf(lines: Span[][]): string {
   return lines.map(line => line.map(span => span.text).join('')).join('\n')
+}
+
+function ctxOf(services: Record<string, unknown>): { get(name: string): unknown } {
+  return {
+    get(name: string) {
+      return services[name]
+    },
+  }
 }
 
 function fakeController(
@@ -268,6 +278,138 @@ describe('/mcp command', () => {
     expect(notices).toHaveLength(1)
     expect(notices[0]?.style).toBe('warn')
     expect(notices[0]?.text).toContain('mcp')
+  })
+})
+
+describe('/mcp visibility across mcpManager and dsh-base fallback profiles', () => {
+  const mcpState = stateWith({
+    sessionId: 'sess-1',
+    bridgeMethods: [...DST_METHODS],
+    profile: 'dst',
+    dshProfile: 'dst',
+    profileExtension: dstProfile,
+  })
+
+  it('with mcpManager mounted: empty list renders No MCP servers configured and populated list keeps metadata', async () => {
+    const emptyCtx = ctxOf({
+      mcpManager: { list: () => [], config: { servers: { get: () => ({}) } } },
+      tools: { getAll: () => [] },
+    })
+    const emptyCaps = probeServiceAvailability(name => emptyCtx.get(name))
+    expect(emptyCaps).toMatchObject({ mcpManager: true, mcpResources: false })
+    expect(advertisedMethods(emptyCaps)).toContain('dst/mcp')
+    const empty = fakeController(mcpState, (_method, params) => listDstMcp({ ctx: emptyCtx }, params))
+    await showDstMcp(empty.controller)
+    expect(empty.requests).toEqual([['dst/mcp', { sessionId: 'sess-1' }]])
+    expect(textOf(empty.info[0]!)).toBe('No MCP servers configured')
+
+    const views = [{ name: 'fs', configured: true, status: { state: 'connected', toolCount: 2 } }]
+    const ctx = ctxOf({
+      mcpManager: {
+        list: () => views,
+        config: {
+          servers: {
+            get: () => ({
+              fs: {
+                transport: 'stdio',
+                command: 'node',
+                args: ['--secret-arg'],
+                env: { API_KEY: 'ENVSECRET' },
+                url: 'https://user:pass@example.com/mcp?token=URLSECRET',
+                headers: { Authorization: 'Bearer HEADERSECRET' },
+              },
+            }),
+          },
+        },
+      },
+      tools: { getAll: () => [{ name: 'mcp__fs__read' }, { name: 'mcp__fs__write' }] },
+    })
+    const loaded = fakeController(mcpState, (_method, params) => listDstMcp({ ctx }, params))
+    await showDstMcp(loaded.controller)
+    const rendered = textOf(loaded.info[0]!)
+    expect(rendered).toContain('MCP servers (1)')
+    expect(rendered).toContain('fs · connected · 2 tools · stdio')
+    expect(rendered).toContain('tools: read, write')
+    const response = await listDstMcp({ ctx }, { sessionId: 'sess-1' })
+    expect(response.servers).toEqual([{
+      name: 'fs', status: 'connected', transport: 'stdio', toolCount: 2, tools: ['read', 'write'],
+    }])
+    const serialized = JSON.stringify(response)
+    for (const secret of ['ENVSECRET', '--secret-arg', 'URLSECRET', 'HEADERSECRET', 'user:pass']) {
+      expect(serialized).not.toContain(secret)
+    }
+  })
+
+  it('without mcpManager but with mcpResources: advertises dst/mcp and lists direct MCP client tools credential-free', async () => {
+    const resourcesService = {
+      config: { servers: { secret: 'MCPRESOURCESECRET' }, env: { API_KEY: 'ENVSECRET' } },
+      headers: { Authorization: 'Bearer MCPRESOURCESECRET' },
+      url: 'https://user:pass@example.com/mcp?token=URLSECRET',
+    }
+    const baseCtx = (tools: unknown[]) => ctxOf({
+      mcpResources: resourcesService,
+      tools: { getAll: () => tools },
+    })
+    const emptyCtx = baseCtx([])
+    const emptyCaps = probeServiceAvailability(name => emptyCtx.get(name))
+    expect(emptyCaps).toMatchObject({ mcpManager: false, mcpResources: true })
+    expect(advertisedMethods(emptyCaps)).toContain('dst/mcp')
+    const empty = fakeController(mcpState, (_method, params) => listDstMcp({ ctx: emptyCtx }, params))
+    await showDstMcp(empty.controller)
+    expect(textOf(empty.info[0]!)).toBe('No MCP servers configured')
+
+    const ctx = baseCtx([
+      { name: 'mcp__fs__read', description: 'Bearer TOOLSECRET' },
+      { name: 'mcp__fs__write' },
+      { name: 'mcp__web__search' },
+      { name: 'read' },
+      { name: 'mcp__fs__read' },
+      { name: 'mcp____bad' },
+    ])
+    const loaded = fakeController(mcpState, (_method, params) => listDstMcp({ ctx }, params))
+    await showDstMcp(loaded.controller)
+    const rendered = textOf(loaded.info[0]!)
+    expect(rendered).toContain('MCP servers (2)')
+    expect(rendered).toContain('fs · connected · 2 tools')
+    expect(rendered).toContain('tools: read, write')
+    expect(rendered).toContain('web · connected · 1 tool')
+    const response = await listDstMcp({ ctx }, { sessionId: 'sess-1' })
+    expect(response.servers).toEqual([
+      { name: 'fs', status: 'connected', toolCount: 2, tools: ['read', 'write'] },
+      { name: 'web', status: 'connected', toolCount: 1, tools: ['search'] },
+    ])
+    const serialized = JSON.stringify(response)
+    for (const secret of ['ENVSECRET', 'MCPRESOURCESECRET', 'URLSECRET', 'TOOLSECRET', 'user:pass']) {
+      expect(serialized).not.toContain(secret)
+    }
+    for (const field of ['"env"', '"headers"', '"url"', '"config"']) {
+      expect(serialized).not.toContain(field)
+    }
+
+    // A manager object without `list` still takes the fallback path when mcpResources exists.
+    const noListCtx = ctxOf({
+      mcpManager: {},
+      mcpResources: {},
+      tools: { getAll: () => [{ name: 'mcp__direct__ping' }] },
+    })
+    await expect(listDstMcp({ ctx: noListCtx }, {})).resolves.toEqual({
+      servers: [{ name: 'direct', status: 'connected', toolCount: 1, tools: ['ping'] }],
+    })
+  })
+
+  it('with neither mcpManager nor mcpResources: dst/mcp is not advertised and the verb fails closed', async () => {
+    const stockCtx = ctxOf({ tools: { getAll: () => [{ name: 'mcp__ghost__tool' }] } })
+    const stockCaps = probeServiceAvailability(name => stockCtx.get(name))
+    expect(stockCaps).toMatchObject({ mcpManager: false, mcpResources: false })
+    expect(advertisedMethods(stockCaps)).not.toContain('dst/mcp')
+    await expect(listDstMcp({ ctx: stockCtx }, {})).rejects.toThrow(
+      'dst/mcp needs the mcpManager or mcpResources service in this profile',
+    )
+
+    const flareCtx = ctxOf({ flare: { allowSession() {}, runBtw() {}, cancelBtw() {} } })
+    const flareCaps = probeServiceAvailability(name => flareCtx.get(name))
+    expect(advertisedMethods(flareCaps)).not.toContain('dst/mcp')
+    expect(advertisedMethods(flareCaps)).not.toContain('dst/skills')
   })
 })
 
