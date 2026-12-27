@@ -1159,6 +1159,8 @@ export async function runWorker({
   }
   /** Set once a batch owns the worktree: it is disposed when the batch settles, not here. */
   let workspaceHandedOff = false;
+  /** Set when a single apply reported `unpreserved`: keep the overlay for recovery. */
+  let workspaceRetained = false;
   let currentRound = 0;
   /** Monotonic id per tool call the worker announces, so `tool` and `tool-done` pair up. */
   let toolSeq = 0;
@@ -1934,6 +1936,7 @@ export async function runWorker({
         const applied = onModifyResult !== undefined
           ? await onModifyResult(workspace, diff, true)
           : await workspace.applyToRepo();
+        if (onModifyResult === undefined && applied?.unpreserved === true) workspaceRetained = true;
         if (applied?.discarded === 'read-only') {
           completion = { outcome: 'failed', reason: READ_ONLY_DISCARD_SUMMARY };
           return `success: false\nSummary: ${READ_ONLY_DISCARD_SUMMARY}\n\n[0 file changes were applied to the repository; overlay changes were discarded]`;
@@ -1991,6 +1994,9 @@ export async function runWorker({
         content += formatDiffSection(diff);
         content += formatConflictsBlock(conflicts);
         content += formatSiblingConflictsBlock(siblingConflicts);
+        if (workspaceRetained && typeof workspace.root === 'string' && workspace.root.length > 0) {
+          content += `\n\nRecovery: overlay kept for recovery at ${workspace.root}`;
+        }
         if (queued) content += BATCH_QUEUED_NOTE;
         // What the run is remembered as: the diff was computed (and handed to the repo or
         // the batch), so its changed files belong to the record even when a conflict kept
@@ -2088,6 +2094,6 @@ export async function runWorker({
     // (and every exit above) is untouched by it.
     await reportSummary();
     if (workerContinuation !== undefined) await deleteWorkerContinuation(workerContinuation);
-    if (!workspaceHandedOff) await workspace.dispose();
+    if (!workspaceHandedOff && !workspaceRetained) await workspace.dispose();
   }
 }

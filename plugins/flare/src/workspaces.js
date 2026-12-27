@@ -1884,8 +1884,13 @@ function resolveGitIndexPath(repoRoot) {
   return path.join(dotGit, 'index');
 }
 
+/** Bound on the nested linked-worktree scan so a pathological tree cannot stall open/shell. */
+const LINKED_GIT_SCAN_MAX_DEPTH = 3;
+/** Cap on external Git metadata directories passed to the shell wrapper's argv. */
+const MAX_EXTERNAL_GIT_DIRS = 32;
+
 /**
- * The Git metadata directories of a linked worktree that live OUTSIDE `repoRoot`.
+ * The Git metadata directories of linked worktrees that live OUTSIDE `repoRoot`.
  *
  * A linked worktree's `.git` is a file naming its own gitdir (usually
  * `<main>/.git/worktrees/<name>`), and that gitdir's `commondir` names the shared git
@@ -1893,38 +1898,86 @@ function resolveGitIndexPath(repoRoot) {
  * read-only bind mount of `repoRoot` alone left them writable: `git add` inside a worker
  * wrote the live linked worktree index, persisting after disposal (v0.6.4 H06).
  *
+ * A multi-repo parent directory can itself contain linked worktrees (`wt-c/.git` regular
+ * files), so the top-level `.git` file is not the only candidate: a bounded shallow scan
+ * (max depth 3, skipping always-ignored directories and symlinks) discovers nested `.git`
+ * regular files too. Every resolved gitdir and `commondir` that lies outside `repoRoot` is
+ * bind-mounted read-only in the overlay shell, closing the read-only `scout`/`audit`/`/btw`
+ * escape into an external live repository.
+ *
  * Only directories that lie outside `repoRoot` are returned, deduplicated so a gitdir
- * nested inside its commondir is represented by the outer ancestor alone.
+ * nested inside its commondir is represented by the outer ancestor alone, and capped.
  * @param {string} repoRoot canonical repository root
  * @returns {string[]} canonical external Git metadata directories, outermost first
  */
 function resolveLinkedGitDirs(repoRoot) {
-  const dotGit = path.join(repoRoot, '.git');
-  const candidates = [];
-  try {
-    const stat = fs.lstatSync(dotGit);
-    if (!stat.isFile()) return candidates;
-    const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
-    if (match?.[1] === undefined) return candidates;
-    const rawGitDir = path.resolve(repoRoot, match[1].trim());
-    const gitDir = canonicalizeExisting(rawGitDir) ?? rawGitDir;
-    if (!isInsideRoot(repoRoot, gitDir)) candidates.push(gitDir);
+  /** @type {string[]} */
+  const external = [];
+  const addExternal = (dir) => {
+    if (external.length >= MAX_EXTERNAL_GIT_DIRS) return;
+    if (isInsideRoot(repoRoot, dir, true)) return;
+    if (!external.includes(dir)) external.push(dir);
+  };
+  /** Resolve an existing directory through `realpathSync`; undefined when absent/not a dir. */
+  const realDirectory = (candidate) => {
     try {
-      const commonRaw = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
-      if (commonRaw.length > 0) {
-        const resolvedCommon = path.resolve(gitDir, commonRaw);
-        const commonDir = canonicalizeExisting(resolvedCommon) ?? resolvedCommon;
-        if (!isInsideRoot(repoRoot, commonDir)) candidates.push(commonDir);
+      const real = fs.realpathSync(candidate);
+      return fs.statSync(real).isDirectory() ? real : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /** Parse one `.git` regular file and collect its external gitdir and commondir. */
+  const collectFromDotGitFile = (dotGitFile) => {
+    try {
+      const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGitFile, 'utf8'));
+      if (match?.[1] === undefined) return;
+      const rawGitDir = path.resolve(path.dirname(dotGitFile), match[1].trim());
+      const gitDir = realDirectory(rawGitDir);
+      if (gitDir === undefined) return;
+      addExternal(gitDir);
+      try {
+        const commonRaw = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+        if (commonRaw.length > 0) {
+          const commonDir = realDirectory(path.resolve(gitDir, commonRaw));
+          if (commonDir !== undefined) addExternal(commonDir);
+        }
+      } catch {
+        /* a worktree gitdir without `commondir` names no shared directory */
       }
     } catch {
-      /* a worktree gitdir without `commondir` names no shared directory */
+      /* an unreadable `.git` file names nothing external to protect */
     }
-  } catch {
-    /* not a git checkout: nothing external to protect */
-  }
+  };
+  /** Bounded shallow walk for `.git` regular files; symlinks and ignored dirs are skipped. */
+  const scan = (dir, depth) => {
+    if (external.length >= MAX_EXTERNAL_GIT_DIRS) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (external.length >= MAX_EXTERNAL_GIT_DIRS) return;
+      const full = path.join(dir, entry.name);
+      const stat = lstatSyncOrUndefined(full);
+      if (stat === undefined || stat.isSymbolicLink()) continue;
+      if (isGitSegment(entry.name)) {
+        if (stat.isFile()) collectFromDotGitFile(full);
+        continue;
+      }
+      if (isAlwaysIgnoredDirName(entry.name)) continue;
+      if (!stat.isDirectory()) continue;
+      if (depth < LINKED_GIT_SCAN_MAX_DEPTH) scan(full, depth + 1);
+    }
+  };
+  scan(repoRoot, 0);
   const unique = [];
-  for (const dir of candidates) if (!unique.includes(dir)) unique.push(dir);
-  return unique.filter(dir => !unique.some(other => other !== dir && isInsideRoot(other, dir)));
+  for (const dir of external) if (!unique.includes(dir)) unique.push(dir);
+  return unique
+    .filter(dir => !unique.some(other => other !== dir && isInsideRoot(other, dir, true)))
+    .slice(0, MAX_EXTERNAL_GIT_DIRS);
 }
 
 /**
@@ -2324,6 +2377,39 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
 }
 
 /**
+ * Copy a worker's brand-new upper `.git` tree into the live repository.
+ *
+ * Only directories and regular files are copied: entries are inspected with `lstat`, so a
+ * symlink inside the overlay's `.git` (for example one pointing outside the repository) is
+ * skipped instead of being followed, and every destination stays inside `repoRoot`.
+ *
+ * @param {string} upperDir upper-layer directory to copy from
+ * @param {string} liveDir destination directory (already claimed by the caller)
+ * @param {string} repoRoot canonical repository root
+ * @param {string} relDir repository-relative path of `liveDir` (starts at `.git`)
+ * @returns {Promise<void>}
+ */
+async function copyFreshGitTree(upperDir, liveDir, repoRoot, relDir) {
+  const entries = await fsp.readdir(upperDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const upperPath = path.join(upperDir, entry.name);
+    const rel = `${relDir}/${entry.name}`;
+    const dest = path.join(liveDir, entry.name);
+    const stat = await lstatOrUndefined(upperPath);
+    if (stat === undefined || stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
+      await fsp.mkdir(dest);
+      await copyFreshGitTree(upperPath, dest, repoRoot, rel);
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    if (writeEscapesRepo(repoRoot, rel)) continue;
+    await fsp.copyFile(upperPath, dest);
+    await fsp.chmod(dest, stat.mode & 0o777).catch(() => {});
+  }
+}
+
+/**
  * Whether `bytes` survive a decode/re-encode round trip unchanged.
  *
  * A text edit is read → decode → splice → encode, and decoding a buffer that is not valid
@@ -2390,6 +2476,13 @@ export class OverlayWorkspace {
     this.merged = path.join(this.root, 'merged');
     fs.mkdirSync(this.upper, { recursive: true });
     fs.mkdirSync(this.merged, { recursive: true });
+    /**
+     * Whether `<repoRoot>/.git` existed when this workspace opened. A worker that runs
+     * `git init` in a plain non-git directory leaves a brand-new `.git` directory in the
+     * upper layer; the apply may promote it only when the root had none at open and the
+     * live checkout still has none (never overwriting an existing linked-worktree `.git`).
+     */
+    this.hadRootGitAtOpen = lstatSyncOrUndefined(path.join(this.repoRoot, '.git')) !== undefined;
     this.shellSeq = 0;
     this.authorizer = undefined;
     /**
@@ -4536,6 +4629,49 @@ export class OverlayWorkspace {
   }
 
   /**
+   * Promote the brand-new `.git` directory a worker created with `git init` in a plain
+   * non-git checkout into the live repository.
+   *
+   * The live `.git` path is claimed with a non-recursive `mkdir`: if another process
+   * created a `.git` entry concurrently, `EEXIST` fails closed instead of overwriting it.
+   * The upper tree is then copied without following symlinks. A failed copy removes the
+   * half-created live `.git` directory and reports a structural conflict.
+   *
+   * @returns {Promise<{ ok: boolean, reason?: string }>}
+   */
+  async promoteFreshRootGit() {
+    const liveRootGit = path.join(this.repoRoot, '.git');
+    const upperRootGit = path.join(this.upper, '.git');
+    try {
+      // Non-recursive: `EEXIST` means a `.git` entry appeared concurrently and wins.
+      await fsp.mkdir(liveRootGit);
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        return {
+          ok: false,
+          reason: 'git conflict — the live repository gained a .git entry while this worker ran; kept the live checkout untouched',
+        };
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        reason: `git conflict — the worker's new .git directory could not be promoted (${message}); kept the live checkout untouched`,
+      };
+    }
+    try {
+      await copyFreshGitTree(upperRootGit, liveRootGit, this.repoRoot, '.git');
+    } catch (error) {
+      await fsp.rm(liveRootGit, { recursive: true, force: true }).catch(() => {});
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        reason: `git conflict — the worker's new .git directory could not be promoted (${message}); kept the live checkout untouched`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
    * Verify every Git assumption under `.git/index.lock`, before ANY live write (v0.7.0 Pass
    * 4A). Returns a conflict `{ rel, reason }` when the live repository no longer matches the
    * baseline this workspace opened on: the checkout moved, a touched ref advanced (including
@@ -4729,18 +4865,29 @@ export class OverlayWorkspace {
     const upperGit = await this.collectUpperGitMutations();
     const gitManaged = upperGit.hasMutations
       && this.gitRefBaseSnapshot === true && this.gitHeadBase !== undefined;
+    let promoteFreshGit = false;
     if (upperGit.hasMutations && !gitManaged) {
-      return {
-        changes,
-        modified_paths: [],
-        conflicts: [{
-          rel: '.git/HEAD',
-          kind: 'structural',
-          reason: 'git conflict — this workspace has Git changes that cannot be applied to a non-standard checkout; kept the live checkout untouched',
-          candidates: [],
-        }],
-        unpreserved: true,
-      };
+      const upperGitStat = await lstatOrUndefined(path.join(this.upper, '.git'));
+      const liveRootGitAbsent = await lstatOrUndefined(path.join(this.repoRoot, '.git')) === undefined;
+      // A plain non-git directory where the worker ran `git init`: allow regular files to
+      // apply normally and promote the brand-new upper `.git` directory at the end of the
+      // apply (a linked worktree's existing `.git` file or a non-standard checkout keeps
+      // the fail-closed path below).
+      if (!this.hadRootGitAtOpen && liveRootGitAbsent && upperGitStat?.isDirectory() === true) {
+        promoteFreshGit = true;
+      } else {
+        return {
+          changes,
+          modified_paths: [],
+          conflicts: [{
+            rel: '.git/HEAD',
+            kind: 'structural',
+            reason: 'git conflict — this workspace has Git changes that cannot be applied to a non-standard checkout; kept the live checkout untouched',
+            candidates: [],
+          }],
+          unpreserved: true,
+        };
+      }
     }
     const applyIndexLockPath = path.join(this.repoRoot, '.git', 'index.lock');
     let applyLockHandle;
@@ -4788,7 +4935,7 @@ export class OverlayWorkspace {
         if (problem !== undefined) return await failFast(problem.rel, problem.reason);
         // Objects are immutable and content-addressed: copy them before anything names them.
         if (upperGit.hasObjects) await this.copyUpperGitObjects();
-      } else if (upperGit.hasObjects) {
+      } else if (upperGit.hasObjects && !promoteFreshGit) {
         await this.copyUpperGitObjects();
       }
     const pendingUpperPaths = await this.listPendingUpperPaths();
@@ -4811,6 +4958,8 @@ export class OverlayWorkspace {
     }
     /** True when a conflicted entry, ref or candidate could not be preserved anywhere. */
     let walkUnpreserved = false;
+    /** Nested repositories whose upper layer carries skipped `.git` metadata mutations. */
+    const nestedGitRepos = new Set();
     /** Keep the live entry, preserve the worker's version as a candidate and report a conflict. */
     const keepWalkConflict = async (rel, upperPath, stat, reason) => {
       let bytes;
@@ -4944,8 +5093,14 @@ export class OverlayWorkspace {
       if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) opaqueMarkerDirs.add(relDir);
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-        if (isGitSegment(entry.name)) continue;
+        if (isGitSegment(entry.name)) {
+          if (relDir.length > 0) nestedGitRepos.add(relDir);
+          continue;
+        }
         if (entry.name === '.wh..wh..opq') continue;
+        if (relDir.length > 0 && entry.name.startsWith('.wh.') && isGitSegment(entry.name.slice(4))) {
+          nestedGitRepos.add(relDir);
+        }
         const upperPath = path.join(dir, entry.name);
         const dest = path.join(this.repoRoot, rel);
         const stat = await lstatOrUndefined(upperPath);
@@ -4968,7 +5123,8 @@ export class OverlayWorkspace {
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
-          const targetRel = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
+          const whiteoutName = entry.name.slice(4);
+          const targetRel = relDir.length > 0 ? `${relDir}/${whiteoutName}` : whiteoutName;
           if (targetRel.length === 0 || containsGitComponent(targetRel)) continue;
           if (changeRels.has(targetRel)) continue;
           if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
@@ -5112,6 +5268,18 @@ export class OverlayWorkspace {
         });
       }
     }
+    // Nested `<subrepo>/.git` mutations were skipped above so the live nested repository's
+    // metadata stays untouched. Say so explicitly: an agent that ran `git commit` inside a
+    // nested repository must not believe the commit landed, and regular working-tree files
+    // in `<subrepo>/` still apply normally.
+    for (const subrepo of nestedGitRepos) {
+      conflicts.push({
+        rel: `${subrepo}/.git`,
+        kind: 'git',
+        reason: `skipped git metadata changes in nested repo ${subrepo}/.git — run git commands directly in ${subrepo} or use /cd ${subrepo}`,
+        candidates: [],
+      });
+    }
     /** Outcome of the ref/HEAD step: whether `HEAD` conflicted and what it now names. */
     let refsResult = { unpreserved: false, headConflicted: false, appliedHead: this.gitHeadBase };
     if (gitManaged) {
@@ -5179,6 +5347,29 @@ export class OverlayWorkspace {
       this.gitRefsBase = base.refs;
       this.gitPackedRefsMap = base.packedRefsMap;
       this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
+    }
+    if (promoteFreshGit) {
+      const promoted = await this.promoteFreshRootGit();
+      if (!promoted.ok) {
+        walkUnpreserved = true;
+        conflicts.push({
+          rel: '.git/HEAD',
+          kind: 'structural',
+          reason: promoted.reason ?? 'git conflict — the worker\'s new .git directory could not be promoted; kept the live checkout untouched',
+          candidates: [],
+        });
+      } else {
+        // The promoted `.git` is now the live state this workspace's baseline describes:
+        // re-anchor so a later apply sees the new repository as already applied.
+        this.hadRootGitAtOpen = true;
+        const base = readGitRefBase(this.repoRoot);
+        this.gitHeadBase = base.head;
+        this.gitRefsBase = base.refs;
+        this.gitPackedRefsMap = base.packedRefsMap;
+        this.gitRefBaseSnapshot = base.snapshot;
+        this.gitIndexPath = resolveGitIndexPath(this.repoRoot);
+        this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
+      }
     }
     const seen = new Set();
     const uniqueConflicts = [];
