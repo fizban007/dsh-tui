@@ -10766,3 +10766,162 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
     expect(hiddenFrame).not.toContain('/skills')
   })
 })
+
+describe('session rename command through the mounted App', () => {
+  function mountCommand(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin }
+  }
+
+  function captureInfo(controller: SessionController): unknown[] {
+    const infos: unknown[] = []
+    ;(controller as unknown as { addInfo: (lines: unknown) => void }).addInfo = lines => {
+      infos.push(lines)
+    }
+    return infos
+  }
+
+  function infoText(lines: unknown): string {
+    if (!Array.isArray(lines)) return String(lines ?? '')
+    return lines.map(line => Array.isArray(line)
+      ? line.map(span => typeof span === 'string' ? span : String((span as { text?: unknown })?.text ?? '')).join('')
+      : String(line ?? '')).join('\n')
+  }
+
+  async function runSlash(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+  }
+
+  it('shows the current title and usage when /rename has no arguments', async () => {
+    const { controller } = fakeController(baseState([], {
+      status: 'idle', inFlight: false, title: 'Fix login bug', bridgeMethods: ['session/rename'],
+    }))
+    const infos = captureInfo(controller)
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/rename')
+    app.unmount()
+    await tick()
+    const shown = infos.map(infoText).join('\n')
+    expect(shown).toContain('Current session title: Fix login bug')
+    expect(shown).toContain('Usage: /rename <new title>')
+
+    const untitled = fakeController(baseState([], {
+      status: 'idle', inFlight: false, title: '', bridgeMethods: ['session/rename'],
+    }))
+    const untitledInfos = captureInfo(untitled.controller)
+    const other = mountCommand(untitled.controller)
+    await tick()
+    await runSlash(other.stdin, '/rename')
+    other.app.unmount()
+    await tick()
+    expect(untitledInfos.map(infoText).join('\n')).toContain('Current session title: (none)')
+  })
+
+  it('calls controller.renameSession, updates the title and shows the notice', async () => {
+    const fixture = fakeController(baseState([], {
+      status: 'idle', inFlight: false, title: 'Old title', bridgeMethods: ['session/rename'],
+    }))
+    const requested: string[] = []
+    ;(fixture.controller as unknown as {
+      renameSession?: (title: string) => Promise<{ title: string }>
+    }).renameSession = async (title: string) => {
+      requested.push(title)
+      const renamed = title.trim()
+      fixture.set({ ...fixture.controller.getSnapshot(), title: renamed })
+      return { title: renamed }
+    }
+    const { app, stdin } = mountCommand(fixture.controller)
+    await tick()
+    await runSlash(stdin, '/rename New title')
+    app.unmount()
+    await tick()
+    expect(requested).toEqual(['New title'])
+    expect(fixture.controller.getSnapshot().title).toBe('New title')
+    expect(fixture.notices).toContainEqual(['Renamed session to "New title"', 'dim'])
+  })
+
+  it('warns without the capability and reports bridge failures', async () => {
+    const noCapability = fakeController(baseState([], {
+      status: 'idle', inFlight: false, title: 'Old', bridgeMethods: ['session/cancel'],
+    }))
+    let called = 0
+    ;(noCapability.controller as unknown as { renameSession?: () => Promise<{ title: string }> }).renameSession = async () => {
+      called += 1
+      return { title: 'New' }
+    }
+    const a = mountCommand(noCapability.controller)
+    await tick()
+    await runSlash(a.stdin, '/rename New')
+    a.app.unmount()
+    await tick()
+    expect(called).toBe(0)
+    expect(noCapability.notices).toContainEqual([
+      'rename needs the session/rename capability in this profile', 'warn',
+    ])
+
+    const failing = fakeController(baseState([], {
+      status: 'idle', inFlight: false, title: 'Old', bridgeMethods: ['session/rename'],
+    }))
+    ;(failing.controller as unknown as { renameSession?: () => Promise<{ title: string }> }).renameSession = async () => {
+      throw new Error('bridge down')
+    }
+    const b = mountCommand(failing.controller)
+    await tick()
+    await runSlash(b.stdin, '/rename New')
+    b.app.unmount()
+    await tick()
+    expect(failing.notices).toContainEqual(['rename failed: bridge down', 'err'])
+  })
+
+  it('hides /rename from the menu until session/rename is advertised', async () => {
+    const mounted = (bridgeMethods: string[]): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } => {
+      const { controller } = fakeController(baseState([], {
+        status: 'idle', inFlight: false, bridgeMethods,
+      }))
+      const stdin = fakeStdin()
+      const stdout = new Capture()
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      return { app, stdin, stdout }
+    }
+    const shown = mounted(['session/rename'])
+    await tick()
+    shown.stdin.write('/ren')
+    await tick()
+    shown.app.unmount()
+    await tick()
+    expect(shown.stdout.text()).toContain('/rename')
+    expect(shown.stdout.text()).toContain('rename this session')
+
+    const hidden = mounted(['session/cancel'])
+    await tick()
+    hidden.stdin.write('/ren')
+    await tick()
+    hidden.app.unmount()
+    await tick()
+    expect(hidden.stdout.text()).not.toContain('/rename')
+  })
+})

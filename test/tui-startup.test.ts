@@ -618,6 +618,35 @@ describe('startup resume/continue selection failures hold early prompts back (v0
       restoreTty()
     }
   })
+
+  it('resolves --resume <title> through session/list before resuming the matched id', async () => {
+    const restoreTty = stubTty()
+    try {
+      const resumes: unknown[] = []
+      const { controller, queries, finish } = await bootWithEarlyPrompt(
+        { resumeSessionId: 'fix-login-bug' },
+        {
+          'session/list': () => ({
+            sessions: [
+              { sessionId: 'abc12345-1111-2222-3333-444455556666', title: 'Fix login bug' },
+              { sessionId: 'abc12345-9999-8888-7777-666655554444', title: 'Fix login tests' },
+            ],
+          }),
+          'session/resume': (params: unknown) => {
+            resumes.push(params)
+            return {}
+          },
+        },
+      )
+      await waitFor(() => queries.length === 1)
+      expect(resumes).toEqual([{ sessionId: 'abc12345-1111-2222-3333-444455556666' }])
+      expect(queries[0]).toMatchObject({ sessionId: 'abc12345-1111-2222-3333-444455556666' })
+      expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('resume failed'))).toBe(false)
+      await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
 })
 
 /**

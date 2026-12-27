@@ -41,6 +41,8 @@ export const BRIDGE_METHODS = {
   sessionHistory: 'session/history',
   /** Report a bounded loaded-context breakdown for one active session. */
   sessionContext: 'session/context',
+  /** Rename a session persistently through the host's session-title service. */
+  sessionRename: 'session/rename',
   /** Fork a stored session into a seeded child. */
   sessionFork: 'session/fork',
   /** List the models the provider offers. */
@@ -69,6 +71,7 @@ export const CORE_BRIDGE_METHODS: readonly BridgeMethod[] = [
   BRIDGE_METHODS.sessionSetConfig,
   BRIDGE_METHODS.sessionHistory,
   BRIDGE_METHODS.sessionContext,
+  BRIDGE_METHODS.sessionRename,
   BRIDGE_METHODS.sessionFork,
   BRIDGE_METHODS.llmCatalog,
   BRIDGE_METHODS.llmModel,

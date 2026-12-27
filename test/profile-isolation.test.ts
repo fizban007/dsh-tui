@@ -425,6 +425,8 @@ describe('core isolation: the core never knows Flare', () => {
     'core/tools.ts',
     'core/bridge-contract.ts',
     'core/context.ts',
+    'core/sessions.ts',
+    'core/clipboard.ts',
     'core/session.ts',
     'core/export.ts',
   ]

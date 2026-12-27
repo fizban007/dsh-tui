@@ -68,6 +68,7 @@ export type BridgeServiceName =
   | 'agents'
   | 'skills'
   | 'mcpManager'
+  | 'sessionTitle'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -109,6 +110,8 @@ export interface BridgeServiceAvailability {
   skills?: boolean
   /** The profile mounts the DSH MCP server manager (`@deepseek-ai/dsh-mcp-manager` provides `mcpManager`). */
   mcpManager?: boolean
+  /** The profile mounts the DSH session-title service (`@deepseek-ai/dsh-session-title` provides `sessionTitle` with `rename`). */
+  sessionTitle?: boolean
 }
 
 /** One advertised entry and the services it needs (if any). */
@@ -137,6 +140,9 @@ const METHODS: readonly MethodEntry[] = [
   // Generic active-session context breakdown: works on any profile (optional ecosystem
   // summaries appear only when their services are mounted inside the handler).
   { method: BRIDGE_METHODS.sessionContext },
+  // Session renaming is served by the session-title service (`ctx.sessionTitle.rename`),
+  // which appends the durable `session/title` event with a user source.
+  { method: BRIDGE_METHODS.sessionRename, needs: 'sessionTitle' },
   // Needs `sessionData` (`dsh-session-data`): forks a stored session into a seeded
   // child. Unadvertised when the profile does not mount it, so the TUI's capability
   // check refuses `/fork` and `/rewind` before `/rewind` touches the checkpoint store.
@@ -298,6 +304,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const agents = serviceOf('agents')
   const skills = serviceOf('skills')
   const mcpManager = serviceOf('mcpManager')
+  const sessionTitle = serviceOf('sessionTitle')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
     permissionPresets: permissionPresets !== undefined && hasFunction(permissionPresets, 'catalog'),
@@ -314,5 +321,6 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),
     skills: skills !== undefined && (hasFunction(skills, 'list') || hasFunction(skills, 'snapshot')),
     mcpManager: mcpManager !== undefined && hasFunction(mcpManager, 'list'),
+    sessionTitle: sessionTitle !== undefined && hasFunction(sessionTitle, 'rename'),
   }
 }

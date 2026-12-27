@@ -76,14 +76,17 @@ dst                               # start TUI on default target (dsh-tui)
 dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
-dst --resume [session-id]         # resume a specific session or open the picker
+dst --resume [id-or-title]        # resume by exact id, id prefix, or title; no arg opens the picker
 dst exec "Summarize src/cli.ts"   # run one headless turn (final answer on stdout only)
 dst probe [-p <name>]             # inspect route, capabilities, overlay, and diagnostics
+dst doctor [--json]               # offline diagnostics for Node, dsh, profiles, git, terminal, overlayfs
 dst raw [--yes] "prompt"          # protocol debugger: print raw JSON-RPC notifications
 dst --version                     # print version
 ```
 
-Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id-or-title]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+
+`--resume <id-or-title>` resolves in order: exact session id, unique id prefix (at least 6 characters), exact normalized title (`fix-login-bug` matches `Fix login bug`), then unique normalized title substring. Ambiguous or missing matches fail cleanly with the candidate list (`<short-id>  <title>`) instead of guessing. `dst doctor` runs entirely offline (no network, bridge startup or dsh child except `dsh --version`/`git --version`) and prints `ok`/`warn`/`fail` checks with actionable hints; `--json` returns `{ ok, checks }`.
 
 Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (`flare-agent.allowUnsafe`), `--no-agents-md` (`flare-agent.loadAgentsMd: false`).
 
@@ -112,7 +115,7 @@ dst exec -p flare --output-lark grammar.lark "Emit structured report"
 
 Key `dst exec` flags:
 - **Inputs:** positional `<prompt...>`, piped stdin or `-`, `--prompt-file <path>`, repeatable `--image <path>` (PNG/JPEG/WebP/GIF magic-byte verified).
-- **Sessions & permissions:** `--resume <id>`, `-c`/`--continue`, `--permission <preset>`, repeatable `--add-dir <dir>` (merged into `sandbox-policy` writable roots), `--max-tokens <n>`, `--timeout <duration>`, `--allow-truncated`, `--yes` (auto-approve SDK `approval/request`), `--allow-unsafe` (Flare safety bypass), `--allow-denied` (do not fail on denied approvals).
+- **Sessions & permissions:** `--resume <id-or-title>`, `-c`/`--continue`, `--permission <preset>`, repeatable `--add-dir <dir>` (merged into `sandbox-policy` writable roots), `--max-tokens <n>`, `--timeout <duration>`, `--allow-truncated`, `--yes` (auto-approve SDK `approval/request`), `--allow-unsafe` (Flare safety bypass), `--allow-denied` (do not fail on denied approvals).
 - **Output:** `--output-format text|json|ndjson` (`--json` aliases `ndjson`), `--include-deltas` (stream `reasoning_delta`/`text_delta` in `ndjson`), `--verbose` / `--show-thinking` / `--print-session-id` (stderr diagnostics in `text` mode). In `ndjson`, non-`final` events are secret-redacted and bounded (8 KiB/field, 32 KiB/line) while terminal `final.text` stays lossless; `json`/`ndjson` emit structured `{ type: "error" }` JSON on stdout even for CLI or pre-connect failures.
 - **Exit codes:** `0` clean completion · `1` runtime/turn error, truncated output, or denied approval · `2` usage/validation error or unsupported profile constraint · `124` timeout · `129` `SIGHUP` · `130` `SIGINT` · `143` `SIGTERM`.
 
@@ -126,7 +129,7 @@ Key `dst exec` flags:
   - Prompt queueing while busy (`Enter` steers at the next step boundary, `Tab` queues for auto-drain on turn completion, `↑` pops to edit)
   - `/btw <question>` read-only side questions (available mid-turn or idle on both `dsh-tui` and `flare`)
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
-  - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, and `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP)
+  - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP), and `/rename <new title>` persistent session titles
 - **Sessions, `/fork`, and `/rewind`:**
   - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, searchable `/resume` picker, and `/fork [name]` branching.
   - Automatic per-turn git working-tree checkpoints (last 50 turns, temporary index so staged changes stay untouched, worktree-isolated, fail-closed git neutralisers) with staged crash-recovery markers (`PendingRewind`) and `/rewind 0` undo/swap.
@@ -139,7 +142,7 @@ Key `dst exec` flags:
 
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
-- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
+- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rename <new title>`, `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
 - **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/help`
 - **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp` (`dsh-tui` profile; `/skills` and `/mcp` appear when the attached bridge advertises the mounted skills/MCP services); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 

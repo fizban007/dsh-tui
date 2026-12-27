@@ -67,21 +67,15 @@ interface LoadedConfig {
 }
 
 /**
- * Read the user config once: the built-in plus user targets, and the top-level `default`
- * target name (`default = "flare"`).
- *
- * A missing file is an empty config (the built-ins alone). A malformed file, an invalid
- * target entry or a non-string / blank `default` throws with the config path, so a typo in
- * the file is reported before `dsh` is spawned instead of being silently ignored.
+ * Parse and validate one config.toml body: the built-in plus user targets, and the
+ * top-level `default` target name (`default = "flare"`).
  */
-function loadConfig(env: NodeJS.ProcessEnv): LoadedConfig {
+function parseConfigText(text: string, file: string): LoadedConfig {
   const targets: Record<string, TargetSpec> = {}
   for (const [name, spec] of Object.entries(BUILTIN_TARGETS)) targets[name] = { ...spec }
-  const file = configPath(env)
-  if (!existsSync(file)) return { targets }
   let doc: unknown
   try {
-    doc = parseToml(readFileSync(file, 'utf8'))
+    doc = parseToml(text)
   } catch (error) {
     throw new Error(`config ${file}: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -104,6 +98,37 @@ function loadConfig(env: NodeJS.ProcessEnv): LoadedConfig {
     }
   }
   return defaultName === undefined ? { targets } : { targets, defaultName }
+}
+
+/**
+ * Read the user config once: the built-in plus user targets, and the top-level `default`
+ * target name (`default = "flare"`).
+ *
+ * A missing file is an empty config (the built-ins alone). A malformed file, an invalid
+ * target entry or a non-string / blank `default` throws with the config path, so a typo in
+ * the file is reported before `dsh` is spawned instead of being silently ignored.
+ */
+function loadConfig(env: NodeJS.ProcessEnv): LoadedConfig {
+  const file = configPath(env)
+  if (!existsSync(file)) {
+    const targets: Record<string, TargetSpec> = {}
+    for (const [name, spec] of Object.entries(BUILTIN_TARGETS)) targets[name] = { ...spec }
+    return { targets }
+  }
+  return parseConfigText(readFileSync(file, 'utf8'), file)
+}
+
+/**
+ * Validate one config.toml body without touching the filesystem: returns the same error
+ * `dst` would report for a malformed file/target table, or `undefined` when it is clean.
+ */
+export function validateConfigText(text: string, file: string): string | undefined {
+  try {
+    parseConfigText(text, file)
+    return undefined
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
 }
 
 export function loadTargets(env: NodeJS.ProcessEnv = process.env): Record<string, TargetSpec> {

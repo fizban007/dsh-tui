@@ -2344,6 +2344,32 @@ export function App({
         controller.addInfo(statusInfoLines(contextRows(report, current)))
         break
       }
+      case '/rename': {
+        const live = controller.getSnapshot()
+        const requested = args.trim()
+        if (requested.length === 0) {
+          const currentTitle = live.title.trim()
+          controller.addInfo([
+            [{ text: `Current session title: ${currentTitle.length > 0 ? currentTitle : '(none)'}`, ...(currentTitle.length === 0 ? { dim: true } : {}) }],
+            [{ text: 'Usage: /rename <new title>', dim: true }],
+          ])
+          break
+        }
+        if (!live.bridgeMethods.includes(BRIDGE_METHODS.sessionRename)) {
+          controller.addNotice('rename needs the session/rename capability in this profile', 'warn')
+          break
+        }
+        try {
+          const result = await controller.renameSession(requested)
+          // A session switch while the request was in flight must not rename the new session.
+          if (controller.getSnapshot().sessionId !== live.sessionId) break
+          controller.addNotice(`Renamed session to "${result.title}"`, 'dim')
+        } catch (error) {
+          if (controller.getSnapshot().sessionId !== live.sessionId) break
+          controller.addNotice(`rename failed: ${typeError(error)}`, 'err')
+        }
+        break
+      }
       case '/export': {
         // Read the live session, not the painted frame: while connecting the provisional
         // session still names the launch directory and a UUID the startup resume replaces

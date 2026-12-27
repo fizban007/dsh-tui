@@ -141,4 +141,16 @@ describe('slash commands', () => {
     // Unknown capabilities (undefined) never hide anything.
     expect(shownCommands().map(command => command.name)).toContain('/preset')
   })
+  it('offers /rename only when session/rename is advertised', () => {
+    const withRename = shownCommands(undefined, undefined, ['session/rename']).map(command => command.name)
+    const withoutRename = shownCommands(undefined, undefined, ['session/cancel']).map(command => command.name)
+    expect(withRename).toContain('/rename')
+    expect(withoutRename).not.toContain('/rename')
+    expect(resolveCommand('/rename')?.group).toBe('Session')
+    expect(resolveCommand('/rename')?.requires).toBe('session/rename')
+    expect(menuMatches('/ren', undefined, undefined, ['session/cancel'])).toEqual([])
+    expect(menuMatches('/ren', undefined, undefined, ['session/rename']).map(command => command.name)).toEqual(['/rename'])
+    // Unknown capabilities (undefined) never hide anything.
+    expect(shownCommands().map(command => command.name)).toContain('/rename')
+  })
 })

@@ -5,6 +5,7 @@ import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
 import type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
@@ -2416,6 +2417,41 @@ export class SessionController {
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     }) as { sessions?: SessionSummary[] }
     return Array.isArray(result?.sessions) ? result.sessions : []
+  }
+
+  /**
+   * Resolve `--resume <id-or-title>` to a concrete session id through `session/list`
+   * (exact id, unique id prefix, exact normalized title, unique title substring). A
+   * server without `session/list` falls back to treating the argument as an exact id.
+   */
+  async resolveResumeId(arg: string): Promise<string> {
+    return await lookupResumeSessionId(arg, async () => await this.connection.client.request(
+      BRIDGE_METHODS.sessionList,
+      { limit: RESUME_SCAN_LIMIT },
+    ))
+  }
+
+  /**
+   * `session/rename`: persist a user-owned title through the bridge, then update the live
+   * title only while the same session is still active.
+   */
+  async renameSession(title: string): Promise<{ title: string }> {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionRename)) {
+      throw new Error('this profile does not support session renaming')
+    }
+    const requested = typeof title === 'string' ? title.trim() : ''
+    if (requested.length === 0) throw new Error('rename needs a non-empty title')
+    const sessionId = this.state.sessionId
+    const result = await this.connection.client.request(BRIDGE_METHODS.sessionRename, {
+      sessionId,
+      title: requested,
+    }) as { title?: unknown }
+    const renamed = typeof result?.title === 'string' && result.title.trim().length > 0
+      ? result.title.trim()
+      : undefined
+    if (renamed === undefined) throw new Error('session/rename returned no title')
+    if (this.state.sessionId === sessionId) this.set({ title: renamed })
+    return { title: renamed }
   }
 
   async resumeSession(sessionId: string): Promise<ResumeInfo> {

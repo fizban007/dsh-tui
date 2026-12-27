@@ -30,6 +30,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/resume', about: 'resume an earlier session in this directory (opens the picker)', group: 'Session', kind: 'local' },
       { name: '/sessions', about: 'search and switch sessions in this directory (type to filter)', group: 'Session', kind: 'local' },
       { name: '/fork', about: 'fork this session into a new one at the current point (/fork [name])', group: 'Session', kind: 'local' },
+      { name: '/rename', about: 'rename this session (/rename <new title>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.sessionRename },
       { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n]; /rewind 0 restores the latest checkpoint)', group: 'Session', kind: 'local' },
       { name: '/diff', about: 'view uncommitted git changes (staged and unstaged) in a scrollable overlay', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },

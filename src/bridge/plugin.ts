@@ -1,7 +1,7 @@
 /**
  * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
  * session/cancel, session/close, session/list, session/set-config, session/history, session/context,
- * session/fork, session/set-permission.
+ * session/rename, session/fork, session/set-permission.
  * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
@@ -28,6 +28,7 @@ import {
 } from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { resolveSetPermissionRequest, setSessionPermission } from './permission.js'
+import { renameSessionTitle } from './rename.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
@@ -201,6 +202,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionSetConfig: return this.setSessionConfig(params)
       case BRIDGE_METHODS.sessionHistory: return this.sessionHistory(params)
       case BRIDGE_METHODS.sessionContext: return await this.sessionContext(params)
+      case BRIDGE_METHODS.sessionRename: return await this.renameSession(params)
       case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
@@ -244,6 +246,23 @@ class BridgeServer extends BaseServer {
       ctx: this.ctxRef,
       agentFor: async (sessionId: unknown) => (await this.ensureRecord(sessionId)).handle.agent,
     }, params)
+  }
+
+  /**
+   * `session/rename`: validate a one-line title, persist it through DSH's session-title
+   * service (`session/title` event, latest-wins fold), flush the live session so
+   * `session/list` and `--resume <title>` see it immediately, and clear the listing cache.
+   */
+  private async renameSession(params: any): Promise<any> {
+    const sessionId = params?.sessionId
+    return await renameSessionTitle({
+      sessionTitle: this.service('sessionTitle'),
+      sessions: this.service('sessions'),
+      sessionId,
+      title: params?.title,
+      sessionFor: async (id: string) => (await this.ensureRecord(id)).handle.agent.session,
+      onRenamed: (id: string) => { sessionDetailCache.delete(id) },
+    })
   }
 
   /** Resolve a Cordis service without tripping its inject guard when the service is absent. */

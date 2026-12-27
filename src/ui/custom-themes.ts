@@ -114,6 +114,19 @@ export interface ThemeConfigResult {
   warnings: string[]
 }
 
+/** What {@link loadThemeConfig} needs from the filesystem (injectable for offline diagnostics). */
+export interface ThemeConfigIo {
+  exists(path: string): boolean
+  size(path: string): number
+  read(path: string): string
+}
+
+const DEFAULT_THEME_CONFIG_IO: ThemeConfigIo = {
+  exists: path => existsSync(path),
+  size: path => statSync(path).size,
+  read: path => readFileSync(path, 'utf8'),
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -384,7 +397,10 @@ function parseUiDefaults(
  *
  * @param env environment for the config path (`XDG_CONFIG_HOME` / `HOME`)
  */
-export function loadThemeConfig(env: NodeJS.ProcessEnv = process.env): ThemeConfigResult {
+export function loadThemeConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  io: ThemeConfigIo = DEFAULT_THEME_CONFIG_IO,
+): ThemeConfigResult {
   const registry: ThemeMeta[] = [...BUILTIN_THEMES]
   const custom = new Map<string, ThemeMeta>()
   const warnings: string[] = []
@@ -396,9 +412,9 @@ export function loadThemeConfig(env: NodeJS.ProcessEnv = process.env): ThemeConf
     warnings,
   })
   const file = configPath(env)
-  if (!existsSync(file)) return result()
+  if (!io.exists(file)) return result()
   try {
-    if (statSync(file).size > MAX_THEME_CONFIG_BYTES) {
+    if (io.size(file) > MAX_THEME_CONFIG_BYTES) {
       warnings.push(`config ${file}: larger than ${MAX_THEME_CONFIG_BYTES / 1024} KiB — custom themes and [ui] defaults ignored`)
       return result()
     }
@@ -408,7 +424,7 @@ export function loadThemeConfig(env: NodeJS.ProcessEnv = process.env): ThemeConf
   }
   let doc: unknown
   try {
-    doc = parseToml(readFileSync(file, 'utf8'))
+    doc = parseToml(io.read(file))
   } catch (error) {
     warnings.push(`config ${file}: could not be parsed (${error instanceof Error ? error.message : String(error)}) — using built-in themes only`)
     return result()

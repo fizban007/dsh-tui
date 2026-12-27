@@ -45,6 +45,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   agents: [],
   skills: ['dst/skills'],
   mcpManager: ['dst/mcp'],
+  sessionTitle: ['session/rename'],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -61,6 +62,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   agents: [],
   skills: [],
   mcpManager: [],
+  sessionTitle: [],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -72,6 +74,7 @@ const ALL_METHODS = [
   'session/set-config',
   'session/history',
   'session/context',
+  'session/rename',
   'session/fork',
   'llm/catalog',
   'llm/model',
@@ -112,6 +115,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: false,
       skills: false,
       mcpManager: false,
+      sessionTitle: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -148,9 +152,10 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
       skills: true,
       mcpManager: true,
+      sessionTitle: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(25)
+    expect(advertisedMethods(all)).toHaveLength(26)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -266,6 +271,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
       subagents: false, agents: false, skills: false, mcpManager: false,
+      sessionTitle: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -283,6 +289,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: false,
       skills: false,
       mcpManager: false,
+      sessionTitle: false,
     })
     expect(flareProfile).toEqual({
       version: PROTOCOL_VERSION,
@@ -307,12 +314,13 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
       skills: true,
       mcpManager: false,
+      sessionTitle: true,
     })
     expect(dstProfile).toEqual({
       version: PROTOCOL_VERSION,
       methods: advertisedMethods({
         sessionData: true, permissionPresets: true, agentPresets: true, subagents: true, agents: true,
-        skills: true, mcpManager: false,
+        skills: true, mcpManager: false, sessionTitle: true,
       }),
       notifications: ['dsh-tui/stream', 'dsh-tui/subagent-progress'],
     })
@@ -320,6 +328,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(dstProfile.methods).toContain('dst/btw-cancel')
     expect(dstProfile.methods).toContain('dst/skills')
     expect(dstProfile.methods).not.toContain('dst/mcp')
+    expect(dstProfile.methods).toContain('session/rename')
     expect(dstProfile.methods).not.toContain('flare/btw')
   })
 
@@ -343,7 +352,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // fail, so neither is offered.
     const providerOnly: BridgeServiceAvailability = {
       sessionData: true, permissionPresets: true, agentPresets: true, flare: true,
-      skills: false, mcpManager: false,
+      skills: false, mcpManager: false, sessionTitle: false,
     }
     const methods = advertisedMethods(providerOnly)
     expect(methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint']))
@@ -435,6 +444,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: { createFromData() {} },
       skills: { list() {} },
       mcpManager: { list() {} },
+      sessionTitle: { rename() {} },
     }))
     expect(everything).toEqual({
       sessionData: true,
@@ -449,6 +459,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: true,
       skills: true,
       mcpManager: true,
+      sessionTitle: true,
     })
     expect(probeServiceAvailability(lookup({
       sessionData: {},
@@ -458,6 +469,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: {},
       skills: {},
       mcpManager: {},
+      sessionTitle: {},
     }))).toEqual({
       sessionData: false,
       permissionPresets: false,
@@ -471,6 +483,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agents: false,
       skills: false,
       mcpManager: false,
+      sessionTitle: false,
     })
   })
 
@@ -576,5 +589,29 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     }))
     expect(advertisedMethods(probed)).toEqual(expect.arrayContaining(['dst/skills', 'dst/mcp']))
     expect(advertisedMethods(probed)).not.toContain('dst/btw')
+  })
+
+  it('gates session/rename on the sessionTitle service rename method', () => {
+    expect(advertisedMethods({})).not.toContain('session/rename')
+    expect(advertisedMethods({ sessionData: true })).not.toContain('session/rename')
+    expect(advertisedMethods({ sessionTitle: true })).toContain('session/rename')
+    const withRename = probeServiceAvailability(name => (name === 'sessionTitle' ? { rename() {} } : undefined))
+    expect(withRename.sessionTitle).toBe(true)
+    expect(advertisedMethods(withRename)).toContain('session/rename')
+    const withoutRename = probeServiceAvailability(name => (name === 'sessionTitle' ? { rename: 'yes' } : undefined))
+    expect(withoutRename.sessionTitle).toBe(false)
+    expect(advertisedMethods(withoutRename)).not.toContain('session/rename')
+    const ordered = advertisedMethods({
+      sessionData: true, agents: true, skills: true, mcpManager: true, sessionTitle: true, flare: true,
+    })
+    expect(ordered.indexOf('session/rename')).toBe(ordered.indexOf('session/context') + 1)
+    expect(ordered.indexOf('session/rename')).toBeLessThan(ordered.indexOf('session/fork'))
+    // The plugin handler uses the real service and flushes through the session store.
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    expect(source).toContain('case BRIDGE_METHODS.sessionRename: return await this.renameSession(params)')
+    expect(source).toContain("sessionTitle: this.service('sessionTitle')")
+    expect(source).toContain("sessions: this.service('sessions')")
+    expect(source).toContain('renameSessionTitle(')
+    expect(source).toContain('sessionDetailCache.delete(id)')
   })
 })

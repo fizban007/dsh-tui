@@ -28,6 +28,7 @@ Usage:
   dst probe [options]                 connect, report route/capabilities/diagnostics, exit
   dst raw [options] <prompt...>       send one prompt and print raw notifications
   dst exec [options] [prompt...]      headless one-shot: final answer on stdout, diagnostics on stderr
+  dst doctor [--json]                 offline environment, profile and terminal diagnostics
   dst setup [options]                 install the dsh-tui and flare profiles into DSH_HOME
   dst update [options]                upgrade dsh-tui to the latest release
 
@@ -48,7 +49,7 @@ Options:
   --overlay             print the generated overlay
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
-  --resume [id]         resume a session by id; with no id, open the resume picker
+  --resume [id|title]   resume a session by id or title; with no argument, open the resume picker
   -V, --version         print the version
   --help                show this help
 
@@ -66,11 +67,15 @@ Update options (dst update):
   --force               reinstall even when already on the latest version
   --json                print the result as JSON
 
+Doctor options (dst doctor):
+  --dsh-home <dir>      DSH_HOME to inspect (default: $DSH_HOME or ~/.dsh)
+  --json                print the structured report as JSON
+
 Exec options (dst exec):
   --prompt-file <path>  read the prompt from a file (not with positional words or "-")
   -                     as the prompt: read stdin verbatim (piped stdin is also read when no words are given)
   --image <path>        attach an image (PNG, JPEG, WebP or GIF; repeatable; max 16 MiB each)
-  --resume <id>         resume a stored session (mutually exclusive with -c/--continue)
+  --resume <id|title>   resume a stored session by id or title (mutually exclusive with -c/--continue)
   -c, --continue        continue the most recent session for this workspace directory
   --permission <preset> permission preset applied before prompt 1 (read-only, workspace-write, danger-full-access)
   --yes                 auto-approve every approval request (allowed-once); distinct from --allow-unsafe
@@ -196,7 +201,7 @@ export function resolveCwdFlag(values: CwdFlagValues, command: string, env: Node
 }
 
 /** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
-const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update'])
+const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update', 'doctor'])
 
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
@@ -499,7 +504,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0
   }
   if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
-    && command !== 'setup' && command !== 'update') {
+    && command !== 'setup' && command !== 'update' && command !== 'doctor') {
     console.error(`unknown command "${redactCliError(command)}"\n\n${USAGE}`)
     return 2
   }
@@ -554,6 +559,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       check: values.check === true,
       force: values.force === true,
       json: values.json === true,
+    })
+  }
+  if (command === 'doctor') {
+    // Offline diagnostics: runs before target resolution and never starts dsh/an overlay.
+    const { runDoctor } = await import('./commands/doctor.js')
+    return await runDoctor({
+      json: values.json === true,
+      ...(values['dsh-home'] === undefined ? {} : { dshHome: values['dsh-home'] }),
     })
   }
   if (values.url !== undefined && values.url.trim().length === 0) {

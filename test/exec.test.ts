@@ -317,6 +317,96 @@ describe('runExec (dst exec) over a scripted connection', () => {
     expect(fake.calls.some(([method]) => method === 'session/set-permission')).toBe(false)
   })
 
+  it('resolves --resume <title> and <id prefix> through session/list before resuming', async () => {
+    let fake!: Fake
+    const listed = [
+      { sessionId: 'abc12345-1111-2222-3333-444455556666', title: 'Fix login bug' },
+      { sessionId: 'abc12345-9999-8888-7777-666655554444', title: 'Fix login tests' },
+    ]
+    fake = fakeFor({
+      'session/list': () => ({ sessions: listed, total: listed.length }),
+      'session/resume': () => ({}),
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+      'session/wait': () => {
+        const e = events(fake, () => 'abc12345-1111-2222-3333-444455556666')
+        e.assistant('continued by title')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const byTitle = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'follow up', resumeId: 'fix-login-bug',
+      connect: async () => fake.connection,
+    }))
+    expect(byTitle.code).toBe(0)
+    expect(byTitle.out).toBe('continued by title\n')
+    expect(fake.calls.find(([method]) => method === 'session/list')).toEqual([
+      'session/list', { limit: 1000 },
+    ])
+    expect(fake.calls.find(([method]) => method === 'session/resume')).toEqual([
+      'session/resume', { sessionId: 'abc12345-1111-2222-3333-444455556666' },
+    ])
+
+    // A unique six-character id prefix resolves to the same session.
+    const second = fakeFor({
+      'session/list': () => ({ sessions: [{ sessionId: 'deadbeef-1111-2222-3333-444455556666', title: 'Other' }] }),
+      'session/resume': () => ({}),
+      'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
+      'session/wait': () => {
+        const e = events(second, () => 'deadbeef-1111-2222-3333-444455556666')
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    const byPrefix = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'follow up', resumeId: 'deadbe',
+      connect: async () => second.connection,
+    }))
+    expect(byPrefix.code).toBe(0)
+    expect(second.calls.find(([method]) => method === 'session/resume')).toEqual([
+      'session/resume', { sessionId: 'deadbeef-1111-2222-3333-444455556666' },
+    ])
+  })
+
+  it('fails --resume <title-or-id> cleanly on no match and ambiguity without resuming', async () => {
+    const sessions = [
+      { sessionId: '11111111-aaaa-bbbb-cccc-dddddddddddd', title: 'Fix login bug' },
+      { sessionId: '22222222-aaaa-bbbb-cccc-dddddddddddd', title: 'Fix login tests' },
+    ]
+    const noMatch = fakeFor({
+      'session/list': () => ({ sessions }),
+      'session/resume': () => ({}),
+      'session/query': () => ({ kind: 'prompt' }),
+    })
+    const missing = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'no-such-session',
+      outputFormat: 'json', connect: async () => noMatch.connection,
+    }))
+    expect(missing.code).toBe(1)
+    expect(missing.err).toContain('No session matching "no-such-session"')
+    expect(noMatch.calls.some(([method]) => method === 'session/resume')).toBe(false)
+    expect(noMatch.calls.some(([method]) => method === 'session/query')).toBe(false)
+    const missingRecord = JSON.parse(missing.out.trim()) as Record<string, any>
+    expect(missingRecord).toMatchObject({ type: 'error', code: 'resume', exitCode: 1 })
+    expect(String(missingRecord.message)).toContain('No session matching "no-such-session"')
+
+    const ambiguous = fakeFor({
+      'session/list': () => ({ sessions }),
+      'session/resume': () => ({}),
+      'session/query': () => ({ kind: 'prompt' }),
+    })
+    const conflict = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'login',
+      connect: async () => ambiguous.connection,
+    }))
+    expect(conflict.code).toBe(1)
+    expect(conflict.err).toContain('Ambiguous session "login"')
+    expect(conflict.err).toContain('11111111  Fix login bug')
+    expect(conflict.err).toContain('22222222  Fix login tests')
+    expect(ambiguous.calls.some(([method]) => method === 'session/resume')).toBe(false)
+    expect(ambiguous.calls.some(([method]) => method === 'session/query')).toBe(false)
+  })
+
   it('continues the latest session for the cwd with -c, and fails cleanly when there is none', async () => {
     let fake!: Fake
     fake = fakeFor({

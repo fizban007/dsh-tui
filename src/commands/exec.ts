@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, resolve as resolvePath } from 'node:path'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
 import { createStreamingSecretRedactor, effectiveSecretValues, redactSecrets, type StreamingSecretRedactor } from '../core/redact.js'
 import { connect, connectAbortedError } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
@@ -27,7 +28,7 @@ import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
  *   the four raster MIME types the SDK server accepts (`image/png`, `image/jpeg`,
  *   `image/webp`, `image/gif`) under a bounded size cap, and sent as inline base64
  *   `SdkEncodedImageBlock`s beside the text block;
- * - session continuity: `--resume <id>` resumes that session, `-c`/`--continue` picks the
+ * - session continuity: `--resume <id-or-title>` resumes that session, `-c`/`--continue` picks the
  *   most recently active session for the canonical workspace cwd via `session/list`;
  *   `--permission <preset>` is applied through `session/resume`'s `permissionMode` on a
  *   resumed session and through the capability-gated `session/set-permission` bridge verb on
@@ -717,7 +718,7 @@ export interface ExecOptions {
   prompt: string
   /** Validated inline image blocks (`loadExecImages`). */
   images?: readonly ExecImageBlock[]
-  /** Resume this session id through `session/resume`. */
+  /** Resume this session id, unique id prefix or title through `session/resume`. */
   resumeId?: string
   /** `-c` / `--continue`: resume the most recent session for the target cwd. */
   continueLatest?: boolean
@@ -1256,8 +1257,22 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     sessionId = id
     resumed = true
   } else if (options.resumeId !== undefined) {
-    sessionId = options.resumeId
-    resumed = true
+    try {
+      const resolved = await lookupResumeSessionId(options.resumeId, async () =>
+        await client.request('session/list', { limit: RESUME_SCAN_LIMIT }, { signal: setupAbort.signal }))
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
+      sessionId = resolved
+      resumed = true
+    } catch (error) {
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
+      const message = error instanceof Error ? error.message : String(error)
+      say(message)
+      detachSignals()
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'resume' })
+    }
   } else {
     sessionId = randomUUID()
   }

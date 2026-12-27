@@ -347,7 +347,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
   controller.registerStartupTask(async () => {
     if (options.resumeSessionId !== undefined) {
       try {
-        await controller.resumeSession(options.resumeSessionId)
+        const resolved = await controller.resolveResumeId(options.resumeSessionId)
+        await controller.resumeSession(resolved)
         return true
       } catch (error) {
         controller.addNotice(`resume failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
