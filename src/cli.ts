@@ -1115,11 +1115,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   try {
     const { connect } = await import('./dsh/connection.js')
+    const { tuiClientContext } = await import('./dsh/client-context.js')
     pendingConnection = connect({
       profile,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
+      uiControl: true,
+      clientContext: tuiClientContext(profile.name),
       signal: connectAbort.signal,
     })
     // `runTui` observes this promise; catching here keeps an aborted boot from surfacing an

@@ -95,7 +95,7 @@ export class JsonRpcClient {
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id')
     const hasMethod = typeof msg.method === 'string'
     if (hasId && hasMethod) {
-      void this.handleServerRequest(msg.id as number, msg.method as string, msg.params)
+      void this.handleServerRequest(msg.id as number | string, msg.method as string, msg.params)
       return
     }
     if (hasId) {
@@ -117,7 +117,7 @@ export class JsonRpcClient {
     }
   }
 
-  private async handleServerRequest(id: number, method: string, params: unknown): Promise<void> {
+  private async handleServerRequest(id: number | string, method: string, params: unknown): Promise<void> {
     try {
       const handler = this.requestHandler
       if (handler === undefined) throw new RpcError(-32601, `no handler for ${method}`)

@@ -2,6 +2,7 @@ import React from 'react'
 import { writeSync } from 'node:fs'
 import { render } from 'ink'
 import { connect } from './dsh/connection.js'
+import { tuiClientContext } from './dsh/client-context.js'
 import type { Connection, ConnectionMode } from './dsh/connection.js'
 import { SessionController } from './ui/controller.js'
 import { App } from './ui/App.js'
@@ -256,6 +257,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
         ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
         ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        uiControl: true,
+        clientContext: tuiClientContext(options.profile.name),
         signal: ownAbort.signal,
       })
     } catch (error) {

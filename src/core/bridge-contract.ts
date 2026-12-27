@@ -33,6 +33,72 @@ export const BRIDGE_STREAM_NOTIFICATION = 'dsh-tui/stream'
 export const BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION = 'dsh-tui/capabilities-changed'
 
 /**
+ * The generic reverse-RPC method a bridge uses to ask the attached interactive TUI for
+ * status or to insert text into its composer. The bridge only offers its `tuiControl`
+ * Cordis service to clients that opt in with `capabilities.uiControl: true` during
+ * `initialize`; headless controllers never see it.
+ */
+export const BRIDGE_UI_CONTROL_REQUEST = 'dsh-tui/ui-control'
+
+/** UTF-8 byte cap for text carried by one `dsh-tui/ui-control` insert request. */
+export const MAX_UI_CONTROL_TEXT_BYTES = 256 * 1024
+
+/** Generic, profile-agnostic facts an interactive client reports about itself. */
+export interface TuiClientContext {
+  pid?: number
+  profile?: string
+  tty?: string
+}
+
+/** Ask the interactive client for its current UI/session status. */
+export interface UiControlStatusRequest {
+  action: 'status'
+}
+
+/** Insert text into the interactive client's composer (optionally submitting it). */
+export interface UiControlInsertRequest {
+  action: 'insert'
+  text: string
+  mode?: 'insert' | 'append' | 'replace'
+  submit?: boolean
+  queue?: boolean
+  force?: boolean
+}
+
+export type UiControlRequest = UiControlStatusRequest | UiControlInsertRequest
+
+export type UiControlModalKind = 'approval' | 'question' | 'picker' | 'diff' | 'help' | 'search'
+
+export interface UiControlStatusResponse {
+  ok: true
+  state: 'idle' | 'busy' | 'modal-open' | 'switching' | 'connecting'
+  modalKind?: UiControlModalKind
+  busy: boolean
+  sessionId?: string
+  cwd?: string
+  profile?: string
+  draftLength: number
+}
+
+export interface UiControlInsertOk {
+  ok: true
+  applied: 'inserted' | 'appended' | 'replaced' | 'submitted' | 'queued'
+  submitted: boolean
+  queued: boolean
+  draftLength: number
+  reason?: 'busy'
+}
+
+export interface UiControlError {
+  ok: false
+  reason: 'ui-not-ready' | 'ui-blocked' | 'switching' | 'connecting' | 'invalid-input' | 'draft-non-empty'
+  modalKind?: UiControlModalKind
+  detail?: string
+}
+
+export type UiControlResponse = UiControlStatusResponse | UiControlInsertOk | UiControlError
+
+/**
  * The core bridge verbs. Names are the wire strings; the keys are what the code reads,
  * so a verb cannot be spelled two ways in two call sites.
  */

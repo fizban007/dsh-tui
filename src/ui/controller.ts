@@ -9,7 +9,9 @@ import {
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_STREAM_NOTIFICATION,
+  BRIDGE_UI_CONTROL_REQUEST,
 } from '../core/bridge-contract.js'
+import type { UiControlRequest, UiControlResponse } from '../core/bridge-contract.js'
 import type { PluginsListResult, PluginMutationResult } from '../bridge/plugins.js'
 import { buildPromptContentBlocks, formatImageBadge, type PromptImage } from '../core/images.js'
 import {
@@ -77,6 +79,9 @@ export interface PoppedQueuedPrompt {
   text: string
   images?: readonly PromptImage[]
 }
+
+/** Handler the mounted interactive App registers for `dsh-tui/ui-control` reverse RPC. */
+export type UiControlHandler = (request: UiControlRequest) => UiControlResponse | Promise<UiControlResponse>
 
 /**
  * Events requested per `session/history` page. A resume walks the pages back to the
@@ -439,6 +444,8 @@ export class SessionController {
   private readonly listeners = new Set<() => void>()
   private nextId = 1
   private closing = false
+  private uiControlHandler: UiControlHandler | undefined
+  private uiControlHandlerToken = 0
   /**
    * Whether the bridge child has exited (Round-5 U18).
    *
@@ -3223,6 +3230,24 @@ export class SessionController {
   }
 
   /**
+   * Register the mounted interactive UI's handler for `dsh-tui/ui-control` reverse RPC.
+   * Returns an idempotent disposer that clears the slot only while this handler still
+   * owns it, so an old unmount can never unbind a newer mount's handler.
+   */
+  setUiControlHandler(handler: UiControlHandler | undefined): () => void {
+    this.uiControlHandler = handler
+    const token = ++this.uiControlHandlerToken
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      if (this.uiControlHandlerToken !== token) return
+      this.uiControlHandler = undefined
+      this.uiControlHandlerToken += 1
+    }
+  }
+
+  /**
    * Reconnect to a freshly spawned `dsh` child through the configured
    * {@link SessionControllerOptions.reconnectFactory}. Runs under the session-switch
    * lock, refuses while busy/connecting/switching, detaches and closes the old
@@ -4167,6 +4192,7 @@ export class SessionController {
   }
 
   private onRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === BRIDGE_UI_CONTROL_REQUEST) return this.handleUiControlRequest(params)
     const p = (params ?? {}) as Record<string, any>
     if (method === 'approval/request') {
       return new Promise(resolve => {
@@ -4269,6 +4295,30 @@ export class SessionController {
       })
     }
     throw new Error(`unhandled server request ${method}`)
+  }
+
+  /** Route one generic `dsh-tui/ui-control` reverse RPC safely into the UI handler. */
+  private async handleUiControlRequest(params: unknown): Promise<UiControlResponse> {
+    if (this.closing || this.uiControlHandler === undefined) {
+      return { ok: false, reason: 'ui-not-ready' }
+    }
+    if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+      return { ok: false, reason: 'invalid-input', detail: 'params must be an object' }
+    }
+    const action = (params as { action?: unknown }).action
+    if (action !== 'status' && action !== 'insert') {
+      return { ok: false, reason: 'invalid-input', detail: 'action must be "status" or "insert"' }
+    }
+    const handler = this.uiControlHandler
+    try {
+      return await handler(params as UiControlRequest)
+    } catch (error) {
+      return {
+        ok: false,
+        reason: 'ui-not-ready',
+        detail: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   private onNotification(method: string, params: unknown): void {

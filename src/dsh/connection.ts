@@ -5,9 +5,12 @@ import { rmSync } from 'node:fs'
 import { JsonRpcClient } from '../protocol/client.js'
 import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummary } from '../launch/overlay.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
+import type { TuiClientContext } from '../core/bridge-contract.js'
 import { defaultRouteFromDump, readProfileDumpAsync } from './profile.js'
 import { dshBin, dshCliVersion, dshProcessEnv } from './spawn.js'
 import type { ConfigOverrides, DshRow, ModelRoute, ResolvedProfile, ServerInfo } from '../types.js'
+
+export { probeTuiTty, tuiClientContext } from './client-context.js'
 
 export type ConnectionMode = 'bridge' | 'stock'
 
@@ -22,6 +25,10 @@ export interface ConnectOptions {
   additionalWritableRoots?: readonly string[]
   /** Generation budget forwarded to `initialize` (`--max-tokens`). */
   maxTokens?: number
+  /** Interactive-client opt-in for the bridge's `tuiControl` reverse-RPC service. */
+  uiControl?: boolean
+  /** Generic interactive-client facts reported only when {@link uiControl} is enabled. */
+  clientContext?: TuiClientContext
   /**
    * Aborts the connection attempt (v0.6.2 startup audit H1/H2): an aborted signal kills any
    * spawned `dsh --dump-config` or `dsh` server child at once, removes the overlay temp dir
@@ -49,7 +56,7 @@ export function connectAbortedError(): Error {
 export function initializeParams(
   profile: ResolvedProfile,
   route: ModelRoute,
-  options: { maxTokens?: number } = {},
+  options: { maxTokens?: number; uiControl?: boolean; clientContext?: TuiClientContext } = {},
 ): Record<string, unknown> {
   return {
     cwd: profile.cwd,
@@ -58,7 +65,8 @@ export function initializeParams(
     ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
     ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
     approvalRequests: true,
-    capabilities: { userQuestions: true },
+    capabilities: { userQuestions: true, ...(options.uiControl === true ? { uiControl: true } : {}) },
+    ...(options.uiControl === true && options.clientContext !== undefined ? { clientContext: options.clientContext } : {}),
   }
 }
 
@@ -348,6 +356,8 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     init = await Promise.race([
       client.request('initialize', initializeParams(profile, route, {
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        ...(options.uiControl === undefined ? {} : { uiControl: options.uiControl }),
+        ...(options.clientContext === undefined ? {} : { clientContext: options.clientContext }),
       }), { signal }),
       abortPromise,
     ]) as typeof init

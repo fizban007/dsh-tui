@@ -3,7 +3,11 @@ import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, mergeProfileCommands, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
 import { doctorCardLines, runDoctor as defaultRunDoctor, type DoctorReport } from '../commands/doctor.js'
-import { BRIDGE_METHODS } from '../core/bridge-contract.js'
+import {
+  BRIDGE_METHODS, type UiControlInsertRequest, type UiControlModalKind,
+  type UiControlResponse, type UiControlStatusResponse,
+} from '../core/bridge-contract.js'
+import { parseUiControlRequest } from '../core/ui-control.js'
 import type { PluginMutationResult, PluginsListResult } from '../bridge/plugins.js'
 import {
   PLUGIN_PICKER_VALUES, PLUGIN_RESTART_REMINDER, parsePluginPickerValue,
@@ -72,7 +76,7 @@ import {
 import { fitText, formatOsc8, hyperlinksSupported, safeHref } from './text.js'
 import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
-import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
+import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode, type UiControlHandler } from './controller.js'
 import {
   lookupResumeSessionId, mergeSessionSearchRows, orderSessionsByLineage, RESUME_SCAN_LIMIT,
   sessionForkOfTag, sessionSearchQueryFromFilter, SESSION_SEARCH_DEFAULT_LIMIT,
@@ -98,6 +102,14 @@ interface PluginsUiState {
   showCore: boolean
   restartPending: boolean
   hint?: PluginHint
+}
+
+/** The `/diff` overlay's open data and view state. */
+interface DiffOverlayState {
+  data: WorkingTreeDiffOk
+  tab: DiffTab
+  scroll: number
+  layout: DiffLayout
 }
 
 /** Whether two draft image maps hold the same image objects under the same ids. */
@@ -898,6 +910,8 @@ export function App({
   })
   const pluginsUiRef = useRef(pluginsUiState)
   pluginsUiRef.current = pluginsUiState
+  /** Serializes `/plugins` toggle mutations so a quick double Enter never overlaps RPCs. */
+  const pluginToggleInFlightRef = useRef(false)
   const updatePluginsUi = (patch: Partial<PluginsUiState>): PluginsUiState => {
     const next = { ...pluginsUiRef.current, ...patch }
     pluginsUiRef.current = next
@@ -1086,7 +1100,13 @@ export function App({
    * opens when there are rows to inspect, and both dispatch paths read the same count.
    */
   const approvalPreviewRowsRef = useRef(0)
-  const [helpOpen, setHelpOpen] = useState(false)
+  const [helpOpen, setHelpOpenState] = useState(false)
+  const helpOpenRef = useRef(false)
+  /** Keep the synchronous help-open mirror in step with the rendered state. */
+  const setHelpOpen = (next: boolean): void => {
+    helpOpenRef.current = next
+    setHelpOpenState(next)
+  }
   const [helpPage, setHelpPage] = useState(0)
   const [flash, setFlash] = useState<{ text: string; until: number } | undefined>(undefined)
   /**
@@ -1103,9 +1123,22 @@ export function App({
   const searchQuery = uiState.search.query
   const searchIndex = uiState.search.index
   /** `/diff`: the working-tree diff overlay, its tab, layout mode and scroll offset. */
-  const [diffOverlay, setDiffOverlay] = useState<{
-    data: WorkingTreeDiffOk; tab: DiffTab; scroll: number; layout: DiffLayout
-  } | undefined>(undefined)
+  const [diffOverlay, setDiffOverlayState] = useState<DiffOverlayState | undefined>(undefined)
+  const diffOverlayRef = useRef<DiffOverlayState | undefined>(undefined)
+  const activePickerRef = useRef(false)
+  /**
+   * Keep the synchronous overlay mirror in step with every transition (including async
+   * `/diff` refreshes) so reverse-RPC handlers fail closed against the live view.
+   */
+  const setDiffOverlay = (
+    next: DiffOverlayState | undefined | ((current: DiffOverlayState | undefined) => DiffOverlayState | undefined),
+  ): void => {
+    const resolved = typeof next === 'function' ? next(diffOverlayRef.current) : next
+    diffOverlayRef.current = resolved
+    setDiffOverlayState(resolved)
+  }
+  helpOpenRef.current = helpOpen
+  diffOverlayRef.current = diffOverlay
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
@@ -2194,72 +2227,81 @@ export function App({
     reopen?: boolean
     filter?: string
   }): Promise<void> => {
+    if (pluginToggleInFlightRef.current) {
+      setPluginsPickerHint({ text: 'Applying plugin change…', tone: 'dim' })
+      return
+    }
     const liveState = controller.getSnapshot()
     if (liveState.inFlight || liveState.status === 'running') {
       setPluginsPickerHint({ text: pluginBusyHint(), tone: 'warn' })
       return
     }
-    let result: PluginMutationResult
+    pluginToggleInFlightRef.current = true
     try {
-      result = options.kind === 'plugin'
-        ? await controller.setPluginEnabled(
-            options.targetId,
-            options.enabled,
-            options.confirm === undefined ? {} : { confirm: options.confirm },
-          )
-        : await controller.setBundleEnabled(options.targetId, options.enabled)
-    } catch (error) {
-      setPluginsPickerHint({
-        text: pluginMutationHint({
+      let result: PluginMutationResult
+      try {
+        result = options.kind === 'plugin'
+          ? await controller.setPluginEnabled(
+              options.targetId,
+              options.enabled,
+              options.confirm === undefined ? {} : { confirm: options.confirm },
+            )
+          : await controller.setBundleEnabled(options.targetId, options.enabled)
+      } catch (error) {
+        setPluginsPickerHint({
+          text: pluginMutationHint({
+            id: options.displayId,
+            enabled: options.enabled,
+            application: 'failed',
+            error: typeError(error),
+          }).text,
+          tone: 'err',
+        })
+        return
+      }
+      const application = result.application
+      if (application === 'applied' || application === 'restart-required' || application === 'overridden') {
+        const restartPending = pluginsUiRef.current.restartPending || application === 'restart-required'
+        const hint = pluginMutationHint({
           id: options.displayId,
           enabled: options.enabled,
-          application: 'failed',
-          error: typeError(error),
-        }).text,
-        tone: 'err',
-      })
-      return
-    }
-    const application = result.application
-    if (application === 'applied' || application === 'restart-required' || application === 'overridden') {
-      const restartPending = pluginsUiRef.current.restartPending || application === 'restart-required'
-      const hint = pluginMutationHint({
+          application,
+          ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+        })
+        let list: PluginsListResult
+        try {
+          list = await controller.listPlugins()
+        } catch (error) {
+          const refreshHint: PluginHint = {
+            text: `Refresh failed: ${pluginFailureHint(error)}`,
+            tone: 'err',
+          }
+          updatePluginsUi({ restartPending, hint: refreshHint })
+          setPluginsPickerHint(refreshHint)
+          return
+        }
+        updatePluginsPickerRows(list, {
+          hint,
+          restartPending,
+          ...(options.preferredValue === undefined ? {} : { preferredValue: options.preferredValue }),
+          ...(options.reopen === true ? { reopen: true } : {}),
+          // A saved change pins the restart action; clear a search filter that would hide it
+          // (keeping the selection on the toggled row) so the action stays visible.
+          ...(application === 'restart-required' ? { filter: '' } : options.filter === undefined ? {} : { filter: options.filter }),
+        })
+        return
+      }
+      setPluginsPickerHint(pluginMutationHint({
         id: options.displayId,
         enabled: options.enabled,
         application,
         ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
         ...(result.error === undefined ? {} : { error: result.error }),
-      })
-      let list: PluginsListResult
-      try {
-        list = await controller.listPlugins()
-      } catch (error) {
-        const refreshHint: PluginHint = {
-          text: `Refresh failed: ${pluginFailureHint(error)}`,
-          tone: 'err',
-        }
-        updatePluginsUi({ restartPending, hint: refreshHint })
-        setPluginsPickerHint(refreshHint)
-        return
-      }
-      updatePluginsPickerRows(list, {
-        hint,
-        restartPending,
-        ...(options.preferredValue === undefined ? {} : { preferredValue: options.preferredValue }),
-        ...(options.reopen === true ? { reopen: true } : {}),
-        // A saved change pins the restart action; clear a search filter that would hide it
-        // (keeping the selection on the toggled row) so the action stays visible.
-        ...(application === 'restart-required' ? { filter: '' } : options.filter === undefined ? {} : { filter: options.filter }),
-      })
-      return
+      }))
+    } finally {
+      pluginToggleInFlightRef.current = false
     }
-    setPluginsPickerHint(pluginMutationHint({
-      id: options.displayId,
-      enabled: options.enabled,
-      application,
-      ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
-      ...(result.error === undefined ? {} : { error: result.error }),
-    }))
   }
 
   /** `/plugins`: fetch the current listing asynchronously and open the interactive picker. */
@@ -3466,6 +3508,127 @@ export function App({
     else void controller.submit(trimmed, true, undefined, hasImages ? attachedImages : undefined)
   }
 
+  /** The currently owning modal, inspected synchronously and fail-closed. */
+  const uiControlModalKind = (): UiControlModalKind | undefined => {
+    const liveState = controller.getSnapshot()
+    if (liveState.pendingApproval !== undefined) return 'approval'
+    if (liveState.pendingQuestion !== undefined) return 'question'
+    if (diffOverlayRef.current !== undefined) return 'diff'
+    const liveUi = ui.get()
+    if (liveUi.picker !== undefined || liveUi.pendingPickerToken !== null || activePickerRef.current) return 'picker'
+    if (helpOpenRef.current) return 'help'
+    if (liveUi.search.open) return 'search'
+    return undefined
+  }
+
+  /**
+   * `dsh-tui/ui-control` reverse-RPC handler (generic external client seam).
+   *
+   * Reads the controller snapshot, synchronous UI store and modal refs per call so a
+   * handler registered once on mount can never act on a stale rendered closure.
+   */
+  const handleUiControlRequest: UiControlHandler = (incoming): UiControlResponse => {
+    const parsed = parseUiControlRequest(incoming)
+    if (!parsed.ok) return parsed.error
+    const request = parsed.request
+    if (request.action === 'status') {
+      const liveState = controller.getSnapshot()
+      const busy = liveState.inFlight === true || liveState.status === 'running'
+      const modalKind = uiControlModalKind()
+      const status: UiControlStatusResponse = {
+        ok: true,
+        state: modalKind !== undefined
+          ? 'modal-open'
+          : liveState.connecting === true
+            ? 'connecting'
+            : liveState.switching === true
+              ? 'switching'
+              : busy ? 'busy' : 'idle',
+        ...(modalKind === undefined ? {} : { modalKind }),
+        busy,
+        sessionId: liveState.sessionId,
+        cwd: liveState.cwd,
+        profile: profileName,
+        draftLength: ui.get().input.length,
+      }
+      return status
+    }
+    const text = request.text
+    const insert: UiControlInsertRequest = request
+    const modalKind = uiControlModalKind()
+    if (modalKind !== undefined) return { ok: false, reason: 'ui-blocked', modalKind }
+    const liveState = controller.getSnapshot()
+    if (liveState.connecting === true) return { ok: false, reason: 'connecting' }
+    if (liveState.switching === true) return { ok: false, reason: 'switching' }
+    const busy = liveState.inFlight === true || liveState.status === 'running'
+    const mode = insert.mode ?? 'insert'
+    if (busy && insert.submit === true && insert.queue === true) {
+      const enqueue = (controller as Partial<SessionController>).enqueuePrompt
+      if (typeof enqueue !== 'function') {
+        return { ok: false, reason: 'ui-not-ready', detail: 'prompt queue unavailable' }
+      }
+      const queued = enqueue.call(controller, text)
+      if (!queued) return { ok: false, reason: 'ui-not-ready', detail: 'prompt queue refused the insert' }
+      showFlash('Queued from external client', 3)
+      return { ok: true, applied: 'queued', submitted: false, queued: true, draftLength: ui.get().input.length }
+    }
+    const draft = ui.get().input
+    const cursor = Math.max(0, Math.min(ui.get().cursor, draft.length))
+    let nextDraft: string
+    let nextCursor: number
+    if (mode === 'replace') {
+      if (draft.length > 0 && insert.force !== true) {
+        return { ok: false, reason: 'draft-non-empty', detail: 'composer already contains draft text' }
+      }
+      nextDraft = text
+      nextCursor = text.length
+    } else if (mode === 'append') {
+      nextDraft = draft.length === 0 ? text : `${draft}\n${text}`
+      nextCursor = nextDraft.length
+    } else {
+      nextDraft = `${draft.slice(0, cursor)}${text}${draft.slice(cursor)}`
+      nextCursor = cursor + text.length
+    }
+    undoStack.current.record(draftSnapshot())
+    draftPills.current = undefined
+    draftImages.current = undefined
+    clearHint()
+    updateHistoryIndex(null)
+    setMenuDismissed(false)
+    setMentionDismissed(false)
+    lastEsc.current = undefined
+    setDraft(nextDraft, nextCursor)
+    prunePasteStore(nextDraft)
+    pruneImageStore(nextDraft)
+    const applied = mode === 'append' ? 'appended' : mode === 'replace' ? 'replaced' : 'inserted'
+    if (insert.submit === true) {
+      if (!busy) {
+        submitText(nextDraft)
+        showFlash('Submitted from external client', 3)
+        return { ok: true, applied: 'submitted', submitted: true, queued: false, draftLength: ui.get().input.length }
+      }
+      showFlash('Inserted into composer (busy)', 3)
+      return {
+        ok: true, applied, submitted: false, queued: false,
+        reason: 'busy', draftLength: nextDraft.length,
+      }
+    }
+    showFlash('Inserted from external client', 2)
+    return { ok: true, applied, submitted: false, queued: false, draftLength: nextDraft.length }
+  }
+
+  const uiControlHandlerRef = useRef<UiControlHandler | undefined>(undefined)
+  uiControlHandlerRef.current = handleUiControlRequest
+  useEffect(() => {
+    const register = (controller as Partial<SessionController>).setUiControlHandler
+    if (typeof register !== 'function') return
+    const dispose = register.call(controller, (request) => {
+      const handler = uiControlHandlerRef.current
+      return handler === undefined ? { ok: false, reason: 'ui-not-ready' } : handler(request)
+    })
+    return () => { if (typeof dispose === 'function') dispose() }
+  }, [controller])
+
   /**
    * Apply one composer edit (typing, paste, delete) and return the draft that results, so a
    * caller that must hand the very same text on — Ctrl+G combined with typeahead in one
@@ -3749,6 +3912,7 @@ export function App({
       // `/config`'s rows hold live values: recompute them each render so a toggle is
       // visible in the panel without closing it.
       : picker.action === 'config' ? { ...picker, rows: configRows() } : picker
+  activePickerRef.current = activePicker !== undefined
   // The picker's rows share the terminal with the transcript, the two rules and the input:
   // a short terminal gets a shorter list rather than a list that pushes its own selection
   // off the screen. A prominent preview (an approval's command or path) takes its rows out

@@ -35,6 +35,11 @@ import {
   BRIDGE_METHODS,
   BRIDGE_STREAM_NOTIFICATION,
 } from '../core/bridge-contract.js'
+import type {
+  TuiClientContext,
+  UiControlInsertRequest,
+  UiControlResponse,
+} from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { collectSessionContext } from './context.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
@@ -53,8 +58,19 @@ import {
 import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
 import { collectPlugins, setBundleEnabled, setPluginEnabled, type PluginMutationResult } from './plugins.js'
+import { TuiControlMount } from './ui-control.js'
 import { availableNativeCommands } from '../dsh/profile.js'
 import type { DshRow } from '../types.js'
+
+/** The generic Cordis service published only to interactive `initialize` clients. */
+export interface TuiControlService {
+  readonly clientInfo: TuiClientContext
+  status(signal?: AbortSignal): Promise<UiControlResponse>
+  insert(
+    req: Omit<UiControlInsertRequest, 'action'>,
+    signal?: AbortSignal,
+  ): Promise<UiControlResponse>
+}
 /**
  * Logs read whole from a persistence backend without an event count (the jsonl
  * store): the newest `session/history` page of a resume reads the log, and every
@@ -173,13 +189,16 @@ function capabilitiesChangedPayload(ctx: any): Record<string, unknown> {
 
 class BridgeServer extends BaseServer {
   private readonly ctxRef: any
+  private readonly transportRef: any
   private readonly dstBtw: DstBtwRunner
+  private readonly tuiControl = new TuiControlMount()
   private capabilitiesNotifier: ((force?: boolean) => void) | undefined
   private pluginMutationDepth = 0
 
   constructor(ctx: any, transport: any, options: any) {
     super(ctx, transport, options)
     this.ctxRef = ctx
+    this.transportRef = transport
     this.dstBtw = createDstBtwRunner({
       ctx,
       agentFor: async (sessionId: unknown) => (await this.ensureRecord(sessionId)).handle.agent,
@@ -193,6 +212,7 @@ class BridgeServer extends BaseServer {
 
   async shutdown(): Promise<void> {
     this.dstBtw.cancelAll()
+    await this.tuiControl.retract()
     await super.shutdown()
   }
 
@@ -238,6 +258,13 @@ class BridgeServer extends BaseServer {
 
   async initialize(params: any): Promise<any> {
     const result = await super.initialize(params)
+    if (params?.capabilities?.uiControl === true) {
+      // Interactive clients opt in during initialize (`capabilities.uiControl: true`).
+      // Publish the generic Cordis service only then; headless/exec clients never see it.
+      this.tuiControl.mount(this.ctxRef, this.transportRef, params?.clientContext)
+    } else {
+      await this.tuiControl.retract()
+    }
     const baseCapabilities = result !== null && typeof result === 'object' ? result.capabilities : undefined
     return {
       ...(result ?? {}),
