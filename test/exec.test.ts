@@ -7,7 +7,7 @@ import {
   MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, MAX_EXEC_LINE_BYTES, MAX_EXEC_DEPTH, MAX_EXEC_TIMEOUT_MS, assertExecAnswerFormatExclusive,
   assertExecOutputSchemaStdinFree, assertExecToolFilter, detectImageMimeType, encodeExecEventLine, encodeExecFinalLine, execErrorRecord,
   loadExecAnswerFormat, loadExecImage, loadExecImages, parseExecIncludeDeltas, parseExecMaxTurns, parseExecOutputFormat,
-  parseExecPermission, parseExecTimeout, parseExecToolList, promptReadsStdin, resolveExecPrompt, runExec,
+  parseExecPermission, parseExecTimeout, parseExecToolList, promptReadsStdin, resolveExecPrompt, runExec, safeJsonStringify,
 } from '../src/commands/exec.js'
 import type { Connection } from '../src/dsh/connection.js'
 import type { ResolvedProfile } from '../src/types.js'
@@ -2270,6 +2270,226 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
       expect(readFileSync(marker, 'utf8')).toBe('keep me\n')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ---- hardening bundle (stdout errors, C1 escaping, TTY sanitization, repeated SIGINT) ------- //
+
+describe('dst exec hardening bundle', () => {
+  function answeringFake(text: string): Fake {
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.assistant(text)
+        e.turnEnd('completed')
+        return {}
+      },
+    })
+    return fake
+  }
+
+  it('fails the run on stdout write errors (callback error, stream error, sync throw)', async () => {
+    const runWithSpy = async (
+      impl: (chunk: string | Uint8Array, cb: (error?: Error | null) => void) => boolean,
+    ): Promise<{ code: number; err: string; written: string }> => {
+      const written: string[] = []
+      const err: string[] = []
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+        err.push(parts.map(String).join(' '))
+      })
+      const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array, encodingOrCallback?: unknown, maybeCallback?: unknown) => {
+        written.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        const callback = typeof encodingOrCallback === 'function' ? encodingOrCallback : maybeCallback
+        return impl(chunk, callback as (error?: Error | null) => void)
+      }) as unknown as typeof process.stdout.write)
+      try {
+        const code = await runExec({
+          profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => answeringFake('hello').connection,
+        })
+        return { code, err: err.join('\n'), written: written.join('') }
+      } finally {
+        writeSpy.mockRestore()
+        errorSpy.mockRestore()
+      }
+    }
+
+    // Asynchronous write callback error (the shape Node delivers for EPIPE/ENOSPC).
+    const callbackError = await runWithSpy((_chunk, callback) => {
+      setTimeout(() => { callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })) }, 10)
+      return false
+    })
+    expect(callbackError.code).toBe(1)
+    expect(callbackError.written).toBe('hello\n')
+    expect(callbackError.err).toContain('exec: failed to write stdout')
+    expect(callbackError.err).toContain('EPIPE')
+
+    // An error event on the stdout stream itself, with no callback invocation.
+    const streamError = await runWithSpy(() => {
+      setTimeout(() => { process.stdout.emit('error', Object.assign(new Error('write ENOSPC'), { code: 'ENOSPC' })) }, 10)
+      return false
+    })
+    expect(streamError.code).toBe(1)
+    expect(streamError.err).toContain('exec: failed to write stdout')
+    expect(streamError.err).toContain('ENOSPC')
+
+    // A synchronous throw from write().
+    const syncThrow = await runWithSpy(() => {
+      throw Object.assign(new Error('write EIO'), { code: 'EIO' })
+    })
+    expect(syncThrow.code).toBe(1)
+    expect(syncThrow.err).toContain('exec: failed to write stdout')
+    expect(syncThrow.err).toContain('EIO')
+
+    // An injected async writeOut rejection is latched the same way.
+    const err: string[] = []
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => { err.push(parts.map(String).join(' ')) })
+    try {
+      const code = await runExec({
+        profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => answeringFake('hello').connection,
+        writeOut: async () => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }) },
+      })
+      expect(code).toBe(1)
+      expect(err.join('\n')).toContain('exec: failed to write stdout')
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('escapes DEL and C1 controls in JSON and NDJSON stdout records', async () => {
+    const controls = 'a\u007fb\u0080c\u009bd\u009fe'
+    const encoded = safeJsonStringify({ text: controls })
+    expect(encoded).not.toMatch(/[\u007f-\u009f]/)
+    expect(encoded).toContain('\\u007f')
+    expect(encoded).toContain('\\u0080')
+    expect(encoded).toContain('\\u009b')
+    expect(encoded).toContain('\\u009f')
+    expect(JSON.parse(encoded)).toEqual({ text: controls })
+
+    const eventLine = encodeExecEventLine({ type: 'text', text: controls }, [])
+    expect(eventLine).not.toMatch(/[\u007f-\u009f]/)
+    expect(eventLine).toContain('\\u007f')
+    expect(eventLine).toContain('\\u009b')
+    expect(JSON.parse(eventLine).text).toBe(controls)
+    const finalLine = encodeExecFinalLine({ type: 'final', text: controls }, [])
+    expect(finalLine).not.toMatch(/[\u007f-\u009f]/)
+    expect(finalLine).toContain('\\u009f')
+    expect(JSON.parse(finalLine).text).toBe(controls)
+
+    for (const format of ['json', 'ndjson'] as const) {
+      const result = await captureRun(() => runExec({
+        profile: profile(), mode: 'bridge', prompt: 'hi', outputFormat: format,
+        connect: async () => answeringFake(controls).connection,
+      }))
+      expect(result.code, format).toBe(0)
+      expect(result.out, format).not.toMatch(/[\u007f-\u009f]/)
+      for (const line of result.out.split('\n').filter(line => line.length > 0)) {
+        const parsed = JSON.parse(line) as Record<string, unknown>
+        if (format === 'json' || parsed.type === 'final') expect(parsed.text).toBe(controls)
+      }
+    }
+  })
+
+  it('sanitizes ANSI/C1 text output on a TTY but keeps piped output verbatim', async () => {
+    const raw = '\x1b[31mred\x1b[0m \x1b]0;title\x07osc \x9b31mcsi\x9c \x7fdel\u0085\nline2'
+    const tty = await captureRun(() => runExec({
+      profile: profile(), mode: 'bridge', prompt: 'hi', stdoutIsTTY: true,
+      connect: async () => answeringFake(raw).connection,
+    }))
+    expect(tty.code).toBe(0)
+    expect(tty.out).toBe('red osc csi del\nline2\n')
+    expect(tty.out).not.toMatch(/[\x1b\x7f-\x9f]/)
+
+    const piped = await captureRun(() => runExec({
+      profile: profile(), mode: 'bridge', prompt: 'hi', stdoutIsTTY: false,
+      connect: async () => answeringFake(raw).connection,
+    }))
+    expect(piped.code).toBe(0)
+    expect(piped.out).toBe(`${raw}\n`)
+    expect(piped.out).toContain('\x1b[31m')
+    expect(piped.out).toContain('\x7f')
+
+    // Without the test seam, `process.stdout.isTTY === true` selects the same sanitization.
+    const descriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+    if (descriptor === undefined || descriptor.configurable === true) {
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true, writable: true })
+      try {
+        const byProcess = await captureRun(() => runExec({
+          profile: profile(), mode: 'bridge', prompt: 'hi',
+          connect: async () => answeringFake(raw).connection,
+        }))
+        expect(byProcess.out).toBe('red osc csi del\nline2\n')
+      } finally {
+        if (descriptor === undefined) delete (process.stdout as { isTTY?: unknown }).isTTY
+        else Object.defineProperty(process.stdout, 'isTTY', descriptor)
+      }
+    }
+  })
+
+  it('force-exits 130 on a second SIGINT while graceful teardown is still in flight', async () => {
+    let releaseCancel!: () => void
+    const cancelGate = new Promise<void>(resolve => { releaseCancel = resolve })
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/cancel': () => cancelGate,
+      'session/wait': () => new Promise<void>(() => {}),
+    })
+    const baseline = new Set(process.listeners('SIGINT'))
+    const exits: number[] = []
+    const run = captureRun(() => runExec({
+      profile: profile(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
+      exit: (code: number) => { exits.push(code) },
+    }))
+    await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
+    const runnerListeners = process.listeners('SIGINT').filter(listener => !baseline.has(listener))
+    expect(runnerListeners.length).toBeGreaterThan(0)
+    // First SIGINT: graceful cancel, no forced exit yet.
+    ;(runnerListeners[0] as () => void)()
+    await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/cancel')).toBe(true) })
+    expect(exits).toEqual([])
+    // Second SIGINT while `session/cancel` is still pending: force-exit 130 promptly.
+    ;(runnerListeners[0] as () => void)()
+    expect(exits).toEqual([130])
+    releaseCancel()
+    const result = await run
+    expect(result.code).toBe(130)
+    expect(result.err).toContain('forced exit (SIGINT)')
+    expect(result.err).toContain('turn cancelled (SIGINT)')
+  })
+
+  it('uses process.exit(130) by default on the second SIGINT', async () => {
+    let releaseCancel!: () => void
+    const cancelGate = new Promise<void>(resolve => { releaseCancel = resolve })
+    let sid = ''
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/cancel': () => cancelGate,
+      'session/wait': () => new Promise<void>(() => {}),
+    })
+    const baseline = new Set(process.listeners('SIGINT'))
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    try {
+      const run = captureRun(() => runExec({
+        profile: profile(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
+      }))
+      await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
+      const runnerListeners = process.listeners('SIGINT').filter(listener => !baseline.has(listener))
+      ;(runnerListeners[0] as () => void)()
+      await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/cancel')).toBe(true) })
+      ;(runnerListeners[0] as () => void)()
+      expect(exitSpy).toHaveBeenCalledWith(130)
+      releaseCancel()
+      const result = await run
+      expect(result.code).toBe(130)
+    } finally {
+      exitSpy.mockRestore()
+      releaseCancel()
     }
   })
 })

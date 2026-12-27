@@ -15,7 +15,7 @@ const open = new Set();
 /**
  * An `OverlayWorkspace` that is disposed after the test even when it fails.
  * @param {string} repoRoot
- * @param {{ readOnly?: boolean }} [options]
+ * @param {{ readOnly?: boolean, pidNamespace?: boolean }} [options]
  * @returns {OverlayWorkspace}
  */
 export function makeWorkspace(repoRoot, options) {

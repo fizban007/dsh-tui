@@ -74,6 +74,61 @@ const GLOB_MAX_PATTERN_CHARS = 4096;
 const MAX_EFFECTIVE_READ_BYTES = 64 * 1024 * 1024;
 
 /**
+ * `unshare` arguments that give a workspace shell its own user, mount and PID namespaces.
+ *
+ * With `--pid --fork --kill-child=SIGKILL`, the command runs as PID 1 of the new namespace
+ * and the kernel SIGKILLs every process in that namespace the instant PID 1 (or the outer
+ * `unshare` process) exits. That reaps descendants even when they call `setsid()` to escape
+ * the process group, on timeout or abort alike. `--mount-proc` is deliberately omitted:
+ * mounting a fresh procfs is not needed for the overlay mount or the kill guarantee, and it
+ * can fail in restricted rootless user-namespace environments where the PID namespace
+ * itself still works.
+ */
+const PID_NAMESPACE_UNSHARE_ARGS = ['--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child=SIGKILL'];
+/** The original user+mount namespace invocation, used when PID namespaces are unavailable. */
+const OVERLAY_UNSHARE_ARGS = ['-Ur', '-m'];
+const PID_NAMESPACE_PROBE_TIMEOUT_MS = 5000;
+let pidNamespaceSupport;
+
+/**
+ * The flags one overlay shell invocation passes to `unshare`: the PID-namespace form when
+ * supported (so the kernel reaps every descendant when `unshare` exits), otherwise the
+ * original user+mount form whose process-group kill is the only cleanup.
+ *
+ * @param {boolean} pidNamespaceSupported
+ * @returns {string[]}
+ */
+export function overlayUnshareFlags(pidNamespaceSupported) {
+  return [...(pidNamespaceSupported ? PID_NAMESPACE_UNSHARE_ARGS : OVERLAY_UNSHARE_ARGS)];
+}
+
+/**
+ * Whether this host supports the user, mount and PID namespace invocation used for overlay
+ * shells. Probed once per process by actually running `true` under the same flags, so a
+ * restricted container policy that refuses user/PID namespaces falls back cleanly instead of
+ * making every worker shell fail. `--mount-proc` is intentionally not required here.
+ */
+export function probePidNamespaceSupport() {
+  if (pidNamespaceSupport !== undefined) return pidNamespaceSupport;
+  if (process.platform !== 'linux') {
+    pidNamespaceSupport = false;
+    return false;
+  }
+  let probe;
+  try {
+    probe = spawnSync('unshare', [...PID_NAMESPACE_UNSHARE_ARGS, 'true'], {
+      stdio: 'ignore',
+      timeout: PID_NAMESPACE_PROBE_TIMEOUT_MS,
+    });
+  } catch {
+    pidNamespaceSupport = false;
+    return false;
+  }
+  pidNamespaceSupport = probe.error === undefined && probe.status === 0;
+  return pidNamespaceSupport;
+}
+
+/**
  * Diagnostics for the `grep` regex worker: how many worker threads have been spawned and how
  * many are still alive. A finished `grep` call leaves zero alive — the matcher terminates its
  * worker in `finally` — which is what tests assert.
@@ -2760,7 +2815,7 @@ export async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes, 
 }
 
 export class OverlayWorkspace {
-  constructor(repoRoot, { readOnly = false } = {}) {
+  constructor(repoRoot, { readOnly = false, pidNamespace = undefined } = {}) {
     // Canonical from the start: every containment check compares against real paths, and a
     // checkout reached through a symlinked parent (`/tmp` -> `/private/tmp`, a linked home)
     // would otherwise make the repository's own files look like they escape it.
@@ -2772,6 +2827,12 @@ export class OverlayWorkspace {
     }
     this.repoRoot = canonical;
     this.readOnly = readOnly;
+    /**
+     * Optional override for the PID-namespace capability probe (`true` force on, `false`
+     * force off for the `-Ur -m` fallback); `undefined` uses the cached host probe.
+     * @type {boolean | undefined}
+     */
+    this.pidNamespace = pidNamespace;
     this.root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-flare-ws-'));
     this.upper = path.join(this.root, 'upper');
     this.merged = path.join(this.root, 'merged');
@@ -4314,9 +4375,17 @@ export class OverlayWorkspace {
     const preCommand = this.readOnly
       ? undefined
       : await snapshotRepositoryTree(this.repoRoot, '', { signal, deadlineAt });
+    const usePidNamespace = typeof this.pidNamespace === 'boolean'
+      ? this.pidNamespace
+      : probePidNamespaceSupport();
+    const unshareArgs = [
+      ...overlayUnshareFlags(usePidNamespace),
+      'sh', '-c', wrapper, 'sh',
+      this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText, ...externalGitDirs,
+    ];
     const result = await runCommand(
       'unshare',
-      ['-Ur', '-m', 'sh', '-c', wrapper, 'sh', this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText, ...externalGitDirs],
+      unshareArgs,
       { cwd: this.repoRoot, env: process.env, signal, timeoutMs: timeout * 1000, onOutput },
     );
     // The mount's `work/work` directory is left at mode `000` by `userxattr`, so a plain

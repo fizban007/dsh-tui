@@ -19,7 +19,10 @@
  * The only imports from `src/ui/` and `src/core/` are type-only — no runtime
  * dependency, and therefore no import cycle.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync,
+  unlinkSync, writeFileSync,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { NotifyMode } from '../core/notify.js'
 import type { ThinkingMode } from '../core/session.js'
@@ -32,6 +35,91 @@ const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 /** Format version written next to the preferences; a later server may read it. */
 const FORMAT_VERSION = 1
+/** Hard cap on the bytes a preferences file may hold; larger files are rejected unread. */
+export const MAX_PREFERENCES_BYTES = 1024 * 1024
+
+/**
+ * Flags for a bounded, non-blocking preferences read: read-only, never follow a symlink at
+ * the final path component, and never block when the path is a FIFO. A platform without a
+ * flag leaves it out.
+ */
+const PREFERENCES_OPEN_FLAGS = fsConstants.O_RDONLY
+  | (fsConstants.O_NONBLOCK ?? 0)
+  | (fsConstants.O_NOFOLLOW ?? 0)
+
+type PreferencesReadResult =
+  | { ok: true; bytes: Buffer }
+  | { ok: false; code: 'missing' | 'not-regular' | 'too-large' | 'symlink' | 'unreadable'; error: string }
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Read a preferences file through one bounded, non-blocking descriptor.
+ *
+ * The path is opened with {@link PREFERENCES_OPEN_FLAGS} and `fstat`-ed on that same
+ * descriptor: symlinks (ELOOP under `O_NOFOLLOW`), FIFOs (opened without a writer thanks to
+ * `O_NONBLOCK`), directories, sockets and devices are rejected without blocking, and the
+ * size check plus chunked read stop at one byte past {@link MAX_PREFERENCES_BYTES} so a
+ * giant file cannot exhaust memory or hang startup. The descriptor is always closed.
+ */
+function readPreferencesFileBounded(file: string): PreferencesReadResult {
+  let fd: number
+  try {
+    fd = openSync(file, PREFERENCES_OPEN_FLAGS)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: false, code: 'missing', error: errorText(error) }
+    if (code === 'ELOOP') return { ok: false, code: 'symlink', error: `preferences file is a symlink: ${errorText(error)}` }
+    return { ok: false, code: 'unreadable', error: errorText(error) }
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) {
+      const kind = stat.isDirectory()
+        ? 'directory'
+        : stat.isFIFO()
+          ? 'FIFO'
+          : stat.isSymbolicLink()
+            ? 'symlink'
+            : stat.isSocket()
+              ? 'socket'
+              : 'special file'
+      return { ok: false, code: stat.isSymbolicLink() ? 'symlink' : 'not-regular', error: `preferences file is a ${kind}, not a regular file` }
+    }
+    if (!Number.isFinite(stat.size) || stat.size > MAX_PREFERENCES_BYTES) {
+      return { ok: false, code: 'too-large', error: `preferences file is too large (${stat.size} bytes; limit ${MAX_PREFERENCES_BYTES})` }
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    const chunkBytes = 64 * 1024
+    while (total <= MAX_PREFERENCES_BYTES) {
+      const limit = Math.min(chunkBytes, MAX_PREFERENCES_BYTES + 1 - total)
+      const buffer = Buffer.allocUnsafe(limit)
+      let bytesRead = 0
+      try {
+        bytesRead = readSync(fd, buffer, 0, limit, null)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EINTR') continue
+        return { ok: false, code: 'unreadable', error: errorText(error) }
+      }
+      if (bytesRead <= 0) break
+      total += bytesRead
+      if (total > MAX_PREFERENCES_BYTES) {
+        return { ok: false, code: 'too-large', error: `preferences file is too large (over ${MAX_PREFERENCES_BYTES} bytes)` }
+      }
+      chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead))
+    }
+    return { ok: true, bytes: Buffer.concat(chunks, total) }
+  } catch (error) {
+    return { ok: false, code: 'unreadable', error: errorText(error) }
+  } finally {
+    try {
+      closeSync(fd)
+    } catch { /* closing an already-closed descriptor is harmless */ }
+  }
+}
 
 /**
  * The shape a stored theme id must have: a letter or digit followed by up to 63 of
@@ -243,11 +331,11 @@ function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
 export function loadPreferences(env: NodeJS.ProcessEnv = process.env): LoadedPreferences {
   try {
     const file = preferencesPath(env)
-    if (!existsSync(file)) return { prefs: {} }
-    const raw = readFileSync(file, 'utf8')
+    const read = readPreferencesFileBounded(file)
+    if (!read.ok) return read.code === 'missing' ? { prefs: {} } : { prefs: {}, corrupt: true }
     let parsed: unknown
     try {
-      parsed = JSON.parse(raw)
+      parsed = JSON.parse(read.bytes.toString('utf8'))
     } catch {
       return { prefs: {}, corrupt: true }
     }
@@ -305,12 +393,9 @@ export function savePreferences(prefs: TuiPreferences, env: NodeJS.ProcessEnv = 
     // Preserve unrecognized keys from a valid existing file; back up anything else.
     let preserved: Record<string, unknown> = {}
     let existing: Buffer | undefined
-    try {
-      existing = existsSync(file) ? readFileSync(file) : undefined
-    } catch (error) {
-      // Unreadable file: we can neither preserve keys nor back it up, so refuse.
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
+    const read = readPreferencesFileBounded(file)
+    if (read.ok) existing = read.bytes
+    else if (read.code !== 'missing') return { ok: false, error: read.error }
     if (existing !== undefined) {
       let parsed: unknown
       let valid = true

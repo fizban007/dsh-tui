@@ -1,8 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { loadPreferences, preferencesPath, savePreferences, updatePreferences } from '../src/state/preferences.js'
+import { MAX_PREFERENCES_BYTES, loadPreferences, preferencesPath, savePreferences, updatePreferences } from '../src/state/preferences.js'
 
 const previousUmask = process.umask(0o022)
 
@@ -360,5 +363,74 @@ describe('preferences file', () => {
     expect(updatePreferences({ servers: [{ url: 'http://u:p@host:1' }], theme: 'light' }, good.env)).toEqual({ ok: true })
     // The credential-bearing entry is dropped before it ever reaches disk.
     expect(loadPreferences(good.env)).toEqual({ prefs: { theme: 'light' } })
+  })
+
+  it('rejects a symlinked preferences file without following or overwriting its target', () => {
+    const { home, env } = fakeEnv()
+    const dir = join(home, 'state', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const target = join(home, 'elsewhere.json')
+    const original = JSON.stringify({ theme: 'dark' })
+    writeFileSync(target, original, 'utf8')
+    const file = preferencesPath(env)
+    symlinkSync(target, file)
+
+    // `O_NOFOLLOW` rejects the link (ELOOP): the target's preferences are never read.
+    expect(loadPreferences(env)).toEqual({ prefs: {}, corrupt: true })
+    const saved = savePreferences({ theme: 'light' }, env)
+    expect(saved.ok).toBe(false)
+    expect(readFileSync(target, 'utf8')).toBe(original)
+    expect(lstatSync(file).isSymbolicLink()).toBe(true)
+    expect(backupFiles(home)).toEqual([])
+  })
+
+  it('rejects a preferences file larger than 1 MiB without reading or clobbering it', () => {
+    const { home, env } = fakeEnv()
+    const dir = join(home, 'state', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const file = preferencesPath(env)
+    const prefix = '{"theme":"dark","pad":"'
+    const suffix = '"}'
+    const oversized = `${prefix}${'x'.repeat(MAX_PREFERENCES_BYTES - prefix.length - suffix.length + 1)}${suffix}`
+    expect(Buffer.byteLength(oversized)).toBe(MAX_PREFERENCES_BYTES + 1)
+    writeFileSync(file, oversized, 'utf8')
+
+    expect(loadPreferences(env)).toEqual({ prefs: {}, corrupt: true })
+    const saved = savePreferences({ theme: 'light' }, env)
+    expect(saved.ok).toBe(false)
+    expect(saved.error).toMatch(/too large/i)
+    expect(readFileSync(file, 'utf8')).toBe(oversized)
+    expect(backupFiles(home)).toEqual([])
+
+    // The cap itself is inclusive: a valid file of exactly 1 MiB still loads.
+    const exact = `${prefix}${'x'.repeat(MAX_PREFERENCES_BYTES - prefix.length - suffix.length)}${suffix}`
+    expect(Buffer.byteLength(exact)).toBe(MAX_PREFERENCES_BYTES)
+    writeFileSync(file, exact, 'utf8')
+    expect(loadPreferences(env)).toEqual({ prefs: { theme: 'dark' } })
+  })
+
+  it('rejects a FIFO preferences path without blocking (POSIX)', () => {
+    const hasMkfifo = process.platform !== 'win32'
+      && spawnSync('sh', ['-c', 'command -v mkfifo'], { stdio: 'ignore' }).status === 0
+    if (!hasMkfifo) return
+    const { home, env } = fakeEnv()
+    const dir = join(home, 'state', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const file = preferencesPath(env)
+    execFileSync('mkfifo', [file])
+
+    // Opening a writer-less FIFO with O_NONBLOCK returns immediately; `fstat` then rejects
+    // it as a non-regular file before any read can block.
+    const loadStarted = Date.now()
+    expect(loadPreferences(env)).toEqual({ prefs: {}, corrupt: true })
+    expect(Date.now() - loadStarted).toBeLessThan(1000)
+
+    const saveStarted = Date.now()
+    const saved = savePreferences({ theme: 'light' }, env)
+    expect(saved.ok).toBe(false)
+    expect(saved.error).toMatch(/not a regular file|FIFO/i)
+    expect(Date.now() - saveStarted).toBeLessThan(1000)
+    expect(statSync(file).isFIFO()).toBe(true)
+    expect(backupFiles(home)).toEqual([])
   })
 })

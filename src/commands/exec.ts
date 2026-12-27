@@ -10,6 +10,7 @@ import type { Connection, ConnectionMode } from '../dsh/connection.js'
 import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
 import type { ExecEventTranslator, ExecProfileEvent } from '../profiles/types.js'
 import type { ConfigOverrides, ResolvedProfile } from '../types.js'
+import { stripTerminalControls } from '../ui/text.js'
 import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
 
 /**
@@ -49,8 +50,9 @@ import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
  *   advertise it (the dst profile, `--stock`, a vanilla server) fails closed with exit 2
  *   instead of running unconstrained;
  * - `SIGINT`/`SIGTERM`/`SIGHUP` cancel the turn with a bounded grace period and exit 130 /
- *   143 / 129; `--timeout <duration>` cancels and exits 124; `--allow-truncated` matches
- *   `dst raw` (exit 0 only for a complete finish reason unless opted in).
+ *   143 / 129; a second `SIGINT` during that teardown force-exits 130; `--timeout <duration>`
+ *   cancels and exits 124; `--allow-truncated` matches `dst raw` (exit 0 only for a complete
+ *   finish reason unless opted in).
  */
 
 /** One validated inline image block, in the shape `session/query` `contentBlocks` accepts. */
@@ -80,6 +82,38 @@ export class ExecUsageError extends Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * `JSON.stringify`, additionally escaping the DEL (`U+007F`) and 8-bit C1 control characters
+ * (`U+0080..U+009F`) as `\u00xx`. `JSON.stringify` already escapes C0 controls but leaves
+ * these raw, so a model-emitted or tool-emitted control byte could otherwise travel through a
+ * structured record as an invisible terminal control character; the escaped form parses back
+ * to the exact same string.
+ */
+export function safeJsonStringify(value: unknown): string {
+  const json = JSON.stringify(value)
+  if (json === undefined) return 'null'
+  return json.replace(/[\u007f-\u009f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+/**
+ * Strip terminal control sequences from model-emitted text before it is written to an
+ * interactive TTY. 8-bit C1 introducers (CSI `U+009B`, OSC `U+009D`, ST `U+009C`, …) are
+ * rewritten to their 7-bit ESC forms first so the complete sequence is consumed by the
+ * shared sanitizer rather than leaving its parameters behind; remaining C0/C1 controls and
+ * DEL are dropped, `\n`/`\t` are kept, and a lone `\r` becomes a line break.
+ */
+function sanitizeTtyText(text: string): string {
+  const normalized = text
+    .replace(/\u009b/g, '\x1b[')
+    .replace(/\u009d/g, '\x1b]')
+    .replace(/\u0090/g, '\x1bP')
+    .replace(/\u0098/g, '\x1bX')
+    .replace(/\u009e/g, '\x1b^')
+    .replace(/\u009f/g, '\x1b_')
+    .replace(/\u009c/g, '\x1b\\')
+  return stripTerminalControls(normalized)
 }
 
 /** One flat line for a stderr notice, clipped to `limit` characters. */
@@ -614,7 +648,12 @@ export function writeExecJsonError(
   code: string = 'error',
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  process.stdout.write(`${JSON.stringify(execErrorRecord(message, exitCode, code, env))}\n`)
+  const line = `${safeJsonStringify(execErrorRecord(message, exitCode, code, env))}\n`
+  try {
+    process.stdout.write(line)
+  } catch (error) {
+    console.error(`exec: failed to write stdout: ${preview(errorMessage(error), 200)}`)
+  }
 }
 
 /**
@@ -704,15 +743,15 @@ export function encodeExecEventLine(record: { type?: unknown; [key: string]: unk
   // `line + '\n'`, and a 32 KiB cap that ignored the newline let a record land at 32769
   // bytes on the wire.
   const fitsLine = (candidate: string): boolean => Buffer.byteLength(candidate, 'utf8') + 1 <= MAX_EXEC_LINE_BYTES
-  let line = JSON.stringify(ordered)
+  let line = safeJsonStringify(ordered)
   if (fitsLine(line)) return line
   // Over the whole-line cap even with every field bounded: shrink hard, mark truncated.
   const reduced: Record<string, unknown> = { type: eventType, version: EXEC_EVENT_VERSION }
   for (const [key, item] of Object.entries(fields)) reduced[key] = shrinkForLine(item, 0)
   reduced.truncated = true
-  line = JSON.stringify(reduced)
+  line = safeJsonStringify(reduced)
   if (fitsLine(line)) return line
-  return JSON.stringify({ type: eventType, version: EXEC_EVENT_VERSION, truncated: true })
+  return safeJsonStringify({ type: eventType, version: EXEC_EVENT_VERSION, truncated: true })
 }
 
 /**
@@ -726,7 +765,7 @@ export function encodeExecFinalLine(record: { type: 'final'; [key: string]: unkn
   const ordered: Record<string, unknown> = { type: 'final', version: EXEC_EVENT_VERSION, ...fields }
   if (sanitized.truncated) ordered.truncated = true
   if (typeof text === 'string') ordered.text = text
-  return JSON.stringify(ordered)
+  return safeJsonStringify(ordered)
 }
 
 function numberField(value: unknown): number | undefined {
@@ -827,8 +866,12 @@ export interface ExecOptions {
   answerFormat?: ExecAnswerFormat
   /** Test seam: replaces `connect()` with a scripted fake connection. */
   connect?: typeof connect
-  /** Test seam: replaces the stdout writer. */
-  writeOut?: (text: string) => void
+  /** Test seam: replaces the stdout writer (may be sync or async; a throw/rejection fails the run). */
+  writeOut?: (text: string) => void | Promise<void>
+  /** Test seam: overrides `process.stdout.isTTY` for text-mode terminal sanitization. */
+  stdoutIsTTY?: boolean
+  /** Test seam: replaces `process.exit()` for the second-SIGINT forced exit. */
+  exit?: (code: number) => void
 }
 
 /** What one finished `exec` turn reported, for the exit-code decision. */
@@ -903,6 +946,103 @@ interface RunExecScope {
   startedAt: number
 }
 
+/** A queued stdout sink: every write is settled in order and its failure is latched. */
+interface ExecWriteSink {
+  write(text: string): void
+  flush(): Promise<void>
+  readonly error: Error | undefined
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+/**
+ * Wrap an injected `writeOut` seam in a serial queue: synchronous throws and rejected
+ * promises are latched as one stdout failure instead of escaping, and `flush()` waits for
+ * every queued write so the run never reports success before its output has settled.
+ */
+function createWriteOutSink(writeOut: (text: string) => void | Promise<void>): ExecWriteSink {
+  let chain: Promise<void> = Promise.resolve()
+  let failure: Error | undefined
+  return {
+    write(text: string): void {
+      if (failure !== undefined) return
+      chain = chain.then(async () => {
+        if (failure !== undefined) return
+        try {
+          await writeOut(text)
+        } catch (error) {
+          if (failure === undefined) failure = asError(error)
+        }
+      })
+    },
+    async flush(): Promise<void> {
+      await chain
+    },
+    get error(): Error | undefined { return failure },
+  }
+}
+
+/**
+ * The real stdout sink: write each chunk and wait for its completion callback (or a stream
+ * `error` event) before the next one, so an `EPIPE`/`ENOSPC`/stream failure is detected and
+ * flushed rather than ignored. A stream mock that returns `true` without invoking the
+ * callback still settles after a couple of event-loop turns instead of hanging forever.
+ */
+function createStdoutSink(stream: NodeJS.WriteStream = process.stdout): ExecWriteSink {
+  let chain: Promise<void> = Promise.resolve()
+  let failure: Error | undefined
+  let abortPending: ((error: Error) => void) | undefined
+  const onError = (error: Error): void => {
+    if (failure === undefined) failure = asError(error)
+    abortPending?.(asError(error))
+  }
+  stream.on('error', onError)
+  const writeChunk = (text: string): Promise<void> => new Promise<void>((resolve) => {
+    if (failure !== undefined) {
+      resolve()
+      return
+    }
+    let settled = false
+    const settle = (error?: Error | null): void => {
+      if (error !== undefined && error !== null && failure === undefined) failure = asError(error)
+      if (settled) return
+      settled = true
+      abortPending = undefined
+      resolve()
+    }
+    abortPending = (error: Error): void => { settle(error) }
+    let accepted = false
+    try {
+      accepted = stream.write(text, (error?: Error | null) => { settle(error) })
+    } catch (error) {
+      settle(asError(error))
+      return
+    }
+    if (accepted === true) {
+      setImmediate(() => {
+        setImmediate(() => {
+          if (!settled) settle(failure ?? null)
+        })
+      })
+    }
+  })
+  return {
+    write(text: string): void {
+      chain = chain.then(async () => {
+        if (failure !== undefined) return
+        await writeChunk(text)
+      })
+    },
+    async flush(): Promise<void> {
+      await chain
+      stream.off('error', onError)
+    },
+    get error(): Error | undefined { return failure },
+  }
+}
+
 /**
  * Run one headless turn and return the process exit code.
  *
@@ -919,7 +1059,16 @@ interface RunExecScope {
 export async function runExec(options: ExecOptions): Promise<number> {
   const format: ExecOutputFormat = options.outputFormat ?? 'text'
   const includeDeltas = options.includeDeltas === true
-  const writeOut = options.writeOut ?? ((text: string): void => { process.stdout.write(text) })
+  const sink = options.writeOut !== undefined
+    ? createWriteOutSink(options.writeOut)
+    : createStdoutSink(process.stdout)
+  // Text mode writes to an interactive terminal are sanitized: model-emitted CSI/OSC/escape
+  // sequences and C0/C1 control bytes (including DEL) are stripped so an answer cannot move
+  // the cursor, recolour the shell or hide text. Piped output keeps its bytes verbatim.
+  const sanitizeText = format === 'text' && (options.stdoutIsTTY ?? process.stdout.isTTY === true)
+  const writeOut = (text: string): void => {
+    sink.write(sanitizeText ? sanitizeTtyText(text) : text)
+  }
   let secrets: readonly string[] = effectiveSecretValues(options.profile.env)
   const say = (line: string): void => { console.error(redactSecrets(line, secrets)) }
   const scope: RunExecScope = {
@@ -940,14 +1089,20 @@ export async function runExec(options: ExecOptions): Promise<number> {
     scope.say(`exec: worktree ${options.worktree.reused ? 'reused' : 'created'} ${options.worktree.path} (branch ${options.worktree.branch})`)
   }
 
-  const outcome = await runExecInner(options, scope)
-
-  if (format === 'text') {
-    if (outcome.text.length > 0) writeOut(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
-    return outcome.exitCode
+  let outcome: ExecOutcome
+  try {
+    outcome = await runExecInner(options, scope)
+  } catch (error) {
+    // Release the stdout error listener even if the inner runner itself throws.
+    await sink.flush()
+    throw error
   }
 
-  if (format === 'json') {
+  let exitCode: number
+  if (format === 'text') {
+    if (outcome.text.length > 0) writeOut(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
+    exitCode = outcome.exitCode
+  } else if (format === 'json') {
     if (outcome.hadTurn) {
       // One summary object: `text` is the lossless answer; `error` (when present) is
       // redacted and bounded like any other structured field.
@@ -972,47 +1127,56 @@ export async function runExec(options: ExecOptions): Promise<number> {
       if (outcome.error !== undefined) {
         record.error = truncateExecString(redactSecrets(outcome.error, secrets), MAX_EXEC_FIELD_BYTES).text
       }
-      writeOut(`${JSON.stringify(record)}\n`)
+      writeOut(`${safeJsonStringify(record)}\n`)
     } else {
       // Merge `process.env` under the profile's env: `execErrorRecord` derives its secret
       // values from the env it is handed, and inherited variables (`DEEPSEEK_API_KEY`,
       // `GITHUB_TOKEN`, …) live in `process.env`, not in the profile env.
-      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...process.env, ...options.profile.env }))}\n`)
+      writeOut(`${safeJsonStringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...process.env, ...options.profile.env }))}\n`)
     }
-    return outcome.exitCode
+    exitCode = outcome.exitCode
+  } else {
+    // ndjson: terminal `final` bookend (lossless text), then `error` whenever the exit is not 0.
+    if (outcome.hadTurn) {
+      const finalRecord: Record<string, unknown> = {
+        type: 'final',
+        sessionId: outcome.sessionId ?? null,
+        profile: outcome.profile,
+        provider: outcome.provider,
+        model: outcome.model,
+        effort: outcome.effort,
+        cwd: outcome.cwd,
+        resumed: outcome.resumed,
+        status: outcome.status,
+        finishReason: outcome.finishReason ?? null,
+        text: outcome.text,
+        usage: outcome.usage,
+        toolCalls: outcome.toolCalls,
+        deniedApprovals: outcome.deniedApprovals,
+        durationMs: outcome.durationMs,
+      }
+      if (outcome.error !== undefined) finalRecord.error = outcome.error
+      writeOut(`${encodeExecFinalLine(finalRecord as { type: 'final'; [key: string]: unknown }, secrets)}\n`)
+    }
+    if (outcome.exitCode !== 0) {
+      writeOut(`${encodeExecEventLine({
+        type: 'error',
+        message: outcome.error ?? 'exec failed',
+        code: outcome.errorCode,
+        exitCode: outcome.exitCode,
+      }, secrets)}\n`)
+    }
+    exitCode = outcome.exitCode
   }
 
-  // ndjson: terminal `final` bookend (lossless text), then `error` whenever the exit is not 0.
-  if (outcome.hadTurn) {
-    const finalRecord: Record<string, unknown> = {
-      type: 'final',
-      sessionId: outcome.sessionId ?? null,
-      profile: outcome.profile,
-      provider: outcome.provider,
-      model: outcome.model,
-      effort: outcome.effort,
-      cwd: outcome.cwd,
-      resumed: outcome.resumed,
-      status: outcome.status,
-      finishReason: outcome.finishReason ?? null,
-      text: outcome.text,
-      usage: outcome.usage,
-      toolCalls: outcome.toolCalls,
-      deniedApprovals: outcome.deniedApprovals,
-      durationMs: outcome.durationMs,
-    }
-    if (outcome.error !== undefined) finalRecord.error = outcome.error
-    writeOut(`${encodeExecFinalLine(finalRecord as { type: 'final'; [key: string]: unknown }, secrets)}\n`)
+  // Flush and settle stdout before reporting: a failed final write (EPIPE, ENOSPC, a stream
+  // error) makes an otherwise successful run fail with a clean stderr diagnostic.
+  await sink.flush()
+  if (sink.error !== undefined) {
+    say(`exec: failed to write stdout: ${preview(errorMessage(sink.error), 200)}`)
+    return exitCode === 0 ? 1 : exitCode
   }
-  if (outcome.exitCode !== 0) {
-    writeOut(`${encodeExecEventLine({
-      type: 'error',
-      message: outcome.error ?? 'exec failed',
-      code: outcome.errorCode,
-      exitCode: outcome.exitCode,
-    }, secrets)}\n`)
-  }
-  return outcome.exitCode
+  return exitCode
 }
 
 async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<ExecOutcome> {
@@ -1108,7 +1272,18 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     cancelTurn()
     finishTurn()
   }
-  const onSigint = (): void => { onSignal('SIGINT') }
+  const forceExit = options.exit ?? ((code: number): void => { process.exit(code) })
+  const onSigint = (): void => {
+    // A second Ctrl-C while the first graceful cancel/teardown is still in flight must not be
+    // swallowed: force-exit promptly with the SIGINT code (130). Injectable via `options.exit`
+    // so tests can assert it without terminating the runner.
+    if (interruptedSignal !== undefined || timedOut) {
+      say('exec: forced exit (SIGINT)')
+      forceExit(130)
+      return
+    }
+    onSignal('SIGINT')
+  }
   const onSigterm = (): void => { onSignal('SIGTERM') }
   const onSighup = (): void => { onSignal('SIGHUP') }
   process.on('SIGINT', onSigint)
@@ -1143,8 +1318,8 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
    */
   const abortedSetupOutcome = async (): Promise<ExecOutcome | undefined> => {
     if (interruptedSignal === undefined && !timedOut) return undefined
-    detachSignals()
     if (connected) await finishCancel(cancelRequest, connection)
+    detachSignals()
     if (interruptedSignal !== undefined) {
       const signal = interruptedSignal
       const message = `exec: turn cancelled (${signal})`
