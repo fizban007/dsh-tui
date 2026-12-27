@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { bridgeCapabilities } from '../src/bridge/capabilities.js'
-import { menuMatches, shownCommands } from '../src/core/commands.js'
+import { menuMatches, resolveCommand, shownCommands } from '../src/core/commands.js'
 import { helpCommandLines, menuLines, profileShortcuts, SHORTCUTS } from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
 import type { SessionController, SessionState } from '../src/ui/controller.js'
@@ -433,6 +433,22 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     expect(withoutPresets).not.toContain('/preset')
     // Unknown capabilities hide nothing.
     expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toContain('/preset')
+  })
+
+  it('offers profile-agnostic /plugins in Setup gated on plugins/list for both profiles', () => {
+    expect(resolveCommand('/plugins')).toMatchObject({
+      name: '/plugins', group: 'Setup', kind: 'local', requires: 'plugins/list',
+    })
+    expect(shownCommands(undefined, undefined, ['session/cancel']).map(c => c.name)).not.toContain('/plugins')
+    expect(shownCommands(undefined, undefined, ['plugins/list']).map(c => c.name)).toContain('/plugins')
+    for (const profile of [dstProfile, flareProfile]) {
+      expect(shownCommands(undefined, profile.commands, ['plugins/list']).map(c => c.name), profile.id)
+        .toContain('/plugins')
+      expect(shownCommands(undefined, profile.commands, ['session/cancel']).map(c => c.name), profile.id)
+        .not.toContain('/plugins')
+      expect(menuMatches('/plu', undefined, profile.commands, ['plugins/list']).map(c => c.name), profile.id)
+        .toContain('/plugins')
+    }
   })
 })
 

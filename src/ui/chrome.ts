@@ -775,7 +775,7 @@ export interface PickerRow {
 }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'delete-confirm' | 'theme' | 'config' | 'profile'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'delete-confirm' | 'theme' | 'config' | 'profile' | 'plugins' | 'plugin-confirm'
   /**
    * Identity of the approval request this picker belongs to (`PendingApproval.id`). Part of
    * the memo key for the wrapped preview rows (see {@link approvalPreviewMemoStats}), so two
@@ -795,6 +795,12 @@ export interface Picker {
   sessionAction?: 'resume' | 'delete'
   /** The session a `delete-confirm` picker will delete (title and id named in its subtitle). */
   deleteTarget?: { sessionId: string; title: string }
+  /** The plugin a `plugin-confirm` picker is about to disable. */
+  pluginTarget?: { entryId: string; displayId?: string; confirmReason?: string }
+  /** Contextual status/hint line painted under the picker rows (e.g. "Enabled x (live)"). */
+  hint?: string
+  /** Tone of {@link hint}; defaults to the accent colour. */
+  hintTone?: 'accent' | 'dim' | 'warn' | 'err'
   /**
    * Prominent content drawn between the subtitle and the rows — an approval's command
    * or file path. Each entry is one logical line; it is wrapped to the picker body and
@@ -1378,6 +1384,7 @@ export function pickerFixedRows(picker: Picker, width: number): number {
   }
   rows += 1 // blank spacer between the header and the list
   rows += effectiveRows(picker).length // every option row, none hidden behind the preview
+  if (picker.hint !== undefined && picker.hint.trim().length > 0) rows += 1
   rows += 2 // blank line and key hint
   return rows
 }
@@ -1817,6 +1824,10 @@ export function pickerLines(
   const push = (line: RenderedLine, row = -1): void => { out.push(line); lineRows.push(row) }
   const labelWidth = Math.max(width - 2, 8)
   const isApproval = picker.action === 'approval'
+  const statusHint = picker.hint !== undefined && picker.hint.trim().length > 0
+    ? picker.hint.trim()
+    : undefined
+  const statusHintRows = statusHint === undefined ? 0 : 1
   // An approval's title and reason/subtitle are attacker-influenced text too (`safe
   // \x1b]0;HIDDEN\x07 ok` would otherwise paint as `safe  ok`, hiding the payload from the
   // user who is asked to approve): they are escaped to visible glyphs and raise the same
@@ -1870,7 +1881,7 @@ export function pickerLines(
     const optionsFloor = allOptions ? optionRows : Math.min(optionRows, 1)
     // The rows the modal wants when nothing is stacked beyond the budget: title + hint +
     // every choice (or the non-all list floor) + the preview notice + the counter row.
-    const essential = 2 + optionsFloor + (inspect ? 1 : noticeReserve) + (allOptions ? 0 : 1)
+    const essential = 2 + statusHintRows + optionsFloor + (inspect ? 1 : noticeReserve) + (allOptions ? 0 : 1)
     const fallbackMax = essential
     const maxLines = Math.max(2, Math.floor(view.maxLines ?? fallbackMax))
     const reserve = inspect ? 0 : Math.max(0, Math.floor(view.reserveLines ?? 0))
@@ -1878,7 +1889,7 @@ export function pickerLines(
     // The transcript floor gives way before the modal shrinks below `essential`; past that
     // the option list windows (below) — the budget itself stays at `maxLines`.
     if (budget < essential) budget = maxLines
-    let left = Math.max(0, budget - 2) // title + hint
+    let left = Math.max(0, budget - 2 - statusHintRows) // title + status hint + key hint
     spacer = false
     blankBeforeHint = false
     if (inspect) {
@@ -2026,6 +2037,13 @@ export function pickerLines(
   // A windowed list with no row left for the counter (a 5-row terminal) still marks the hidden
   // choices: the count LEADS the hint, so the width clamp can never cut it off.
   if (windowed && counterRow === 0) hint = `${pos + 1}/${shown.length} · ${hint}`
+  if (statusHint !== undefined) {
+    const color = picker.hintTone === 'err' ? 'err' : picker.hintTone === 'warn' ? 'warn' : picker.hintTone === 'dim' ? undefined : 'accent'
+    push({
+      spans: [{ text: ` ${fitText(statusHint, Math.max(width - 2, 8))}`, ...(color === undefined ? { dim: true } : { color }) }],
+      decor: 1,
+    })
+  }
   if (blankBeforeHint) push({ spans: [] })
   push({ spans: [{ text: ` ${fitText(hint, Math.max(width - 2, 8))}`, dim: true }], decor: 1 })
   return { lines: out, index, lineRows }

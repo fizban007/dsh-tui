@@ -56,6 +56,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/timestamps', about: 'show or hide local HH:MM timestamps on user turns (/timestamps [on|off])', group: 'Setup', kind: 'local' },
       { name: '/theme', about: 'theme picker: auto, the curated palettes and custom config.toml themes; previews live (/theme [name])', group: 'Setup', kind: 'local' },
       { name: '/config', about: 'preferences: theme, layout (turn rail, timeline rail, banner, density, footer), reasoning summaries, tool output, mouse capture, notifications and timestamps', group: 'Setup', kind: 'local' },
+      { name: '/plugins', about: 'view and toggle plugins and bundles (live on dsh-tui; restart to apply on flare)', group: 'Setup', kind: 'local', requires: BRIDGE_METHODS.pluginsList },
       { name: '/diag', about: 'version, profile, overlay and child stderr diagnostics', group: 'Setup', kind: 'local' },
       { name: '/doctor', about: 'check local runtime, dsh, git, clipboard and TTY', group: 'Setup', kind: 'local' },
       { name: '/help', about: 'commands and keys', group: 'Setup', kind: 'local' },

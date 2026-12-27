@@ -4,6 +4,14 @@ import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } fr
 import { menuMatches, mergeProfileCommands, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
 import { doctorCardLines, runDoctor as defaultRunDoctor, type DoctorReport } from '../commands/doctor.js'
 import { BRIDGE_METHODS } from '../core/bridge-contract.js'
+import type { PluginMutationResult, PluginsListResult } from '../bridge/plugins.js'
+import {
+  PLUGIN_PICKER_VALUES, PLUGIN_RESTART_REMINDER, parsePluginPickerValue,
+  pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginFailureHint, pluginLockedHint,
+  pluginMutationHint, pluginNotInstalledHint, pluginPickerRows, pluginPickerValueForPlugin,
+  pluginReconnectNotice, pluginReadOnlyHint, pluginsPickerSubtitle, sanitizePluginText,
+  type PluginHint,
+} from '../core/plugins-ui.js'
 import { contextRows, type SessionContextReport } from '../core/context.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate, type MentionToken } from '../core/files.js'
@@ -83,6 +91,13 @@ const SESSION_SEARCH_RETRY_MS = 400
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Local display state owned by the `/plugins` picker (collapsed core, restart banner, hint). */
+interface PluginsUiState {
+  showCore: boolean
+  restartPending: boolean
+  hint?: PluginHint
 }
 
 /** Whether two draft image maps hold the same image objects under the same ids. */
@@ -871,6 +886,23 @@ export function App({
   const resetSessionSearchState = (): void => {
     invalidateSessionSearch()
     sessionPickerBaseRef.current = undefined
+  }
+  /**
+   * `/plugins` state: the last `plugins/list` payload and the picker's local collapse,
+   * restart-pending and hint state. Kept in refs for synchronous key handling and
+   * mirrored in React state so hint/banner updates repaint.
+   */
+  const pluginsListRef = useRef<PluginsListResult | undefined>(undefined)
+  const [pluginsUiState, setPluginsUiState] = useState<PluginsUiState>({
+    showCore: false, restartPending: false,
+  })
+  const pluginsUiRef = useRef(pluginsUiState)
+  pluginsUiRef.current = pluginsUiState
+  const updatePluginsUi = (patch: Partial<PluginsUiState>): PluginsUiState => {
+    const next = { ...pluginsUiRef.current, ...patch }
+    pluginsUiRef.current = next
+    setPluginsUiState(next)
+    return next
   }
   /**
    * Open, replace, move, edit or close the active picker.
@@ -2083,6 +2115,180 @@ export function App({
     }
   }
 
+  /** The row value currently banded in a picker (used to keep the selection stable on refresh). */
+  const pluginPickerSelectedValue = (pickerNow: Picker): string | undefined => {
+    const rows = effectiveRows(pickerNow)
+    return rows[pickerNow.index]?.value
+  }
+
+  /** Show a contextual hint on the open plugins picker (or its confirm step) without closing it. */
+  const setPluginsPickerHint = (hint: PluginHint): void => {
+    updatePluginsUi({ hint })
+    const live = ui.get().picker
+    if (live === undefined || (live.action !== 'plugins' && live.action !== 'plugin-confirm')) return
+    setPicker({ ...live, hint: hint.text, hintTone: hint.tone })
+  }
+
+  /**
+   * Replace the open `/plugins` picker's rows from a fresh listing, preserving the
+   * selected row value (so a pinned restart banner or a reorder keeps the selection
+   * stable) and any filter. A confirmed disable reopens the picker from its confirm step.
+   */
+  const updatePluginsPickerRows = (
+    list: PluginsListResult,
+    options: {
+      hint?: PluginHint
+      restartPending?: boolean
+      preferredValue?: string
+      reopen?: boolean
+      filter?: string
+    } = {},
+  ): void => {
+    pluginsListRef.current = list
+    const nextUi = updatePluginsUi({
+      ...(options.restartPending === undefined ? {} : { restartPending: options.restartPending }),
+      hint: options.hint,
+    })
+    const rows = pluginPickerRows(list, { showCore: nextUi.showCore, restartPending: nextUi.restartPending })
+    const subtitle = pluginsPickerSubtitle(list, { restartPending: nextUi.restartPending })
+    const hintFields = options.hint === undefined
+      ? { hint: undefined, hintTone: undefined }
+      : { hint: options.hint.text, hintTone: options.hint.tone }
+    const live = ui.get().picker
+    if (live !== undefined && live.action === 'plugins') {
+      const preferred = options.preferredValue ?? pluginPickerSelectedValue(live)
+      const filter = options.filter ?? live.filter
+      const nextPicker: Picker = { ...live, rows, subtitle, ...hintFields, filter }
+      const found = preferred === undefined
+        ? -1
+        : pickerShown(nextPicker).find(index => rows[index]?.value === preferred) ?? -1
+      const index = found >= 0 ? found : pickerShown(nextPicker)[0] ?? Math.max(0, Math.min(live.index, Math.max(0, rows.length - 1)))
+      setPicker({ ...nextPicker, index })
+      return
+    }
+    if (options.reopen === true && live?.action === 'plugin-confirm') {
+      const found = options.preferredValue === undefined
+        ? -1
+        : rows.findIndex(row => row.value === options.preferredValue)
+      setPicker({
+        action: 'plugins', title: 'Plugins', subtitle, rows,
+        index: found >= 0 ? found : 0,
+        filter: options.filter ?? '',
+        filterable: true,
+        ...hintFields,
+      })
+    }
+  }
+
+  /**
+   * Apply one plugin/bundle toggle: busy guard, RPC, and the result-driven picker
+   * refresh/hint (live apply, restart-required banner, overridden warning, or error hint).
+   */
+  const runPluginToggle = async (options: {
+    kind: 'plugin' | 'bundle'
+    targetId: string
+    displayId: string
+    enabled: boolean
+    confirm?: boolean
+    preferredValue?: string
+    reopen?: boolean
+    filter?: string
+  }): Promise<void> => {
+    const liveState = controller.getSnapshot()
+    if (liveState.inFlight || liveState.status === 'running') {
+      setPluginsPickerHint({ text: pluginBusyHint(), tone: 'warn' })
+      return
+    }
+    let result: PluginMutationResult
+    try {
+      result = options.kind === 'plugin'
+        ? await controller.setPluginEnabled(
+            options.targetId,
+            options.enabled,
+            options.confirm === undefined ? {} : { confirm: options.confirm },
+          )
+        : await controller.setBundleEnabled(options.targetId, options.enabled)
+    } catch (error) {
+      setPluginsPickerHint({
+        text: pluginMutationHint({
+          id: options.displayId,
+          enabled: options.enabled,
+          application: 'failed',
+          error: typeError(error),
+        }).text,
+        tone: 'err',
+      })
+      return
+    }
+    const application = result.application
+    if (application === 'applied' || application === 'restart-required' || application === 'overridden') {
+      const restartPending = pluginsUiRef.current.restartPending || application === 'restart-required'
+      const hint = pluginMutationHint({
+        id: options.displayId,
+        enabled: options.enabled,
+        application,
+        ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
+        ...(result.error === undefined ? {} : { error: result.error }),
+      })
+      let list: PluginsListResult
+      try {
+        list = await controller.listPlugins()
+      } catch (error) {
+        const refreshHint: PluginHint = {
+          text: `Refresh failed: ${pluginFailureHint(error)}`,
+          tone: 'err',
+        }
+        updatePluginsUi({ restartPending, hint: refreshHint })
+        setPluginsPickerHint(refreshHint)
+        return
+      }
+      updatePluginsPickerRows(list, {
+        hint,
+        restartPending,
+        ...(options.preferredValue === undefined ? {} : { preferredValue: options.preferredValue }),
+        ...(options.reopen === true ? { reopen: true } : {}),
+        // A saved change pins the restart action; clear a search filter that would hide it
+        // (keeping the selection on the toggled row) so the action stays visible.
+        ...(application === 'restart-required' ? { filter: '' } : options.filter === undefined ? {} : { filter: options.filter }),
+      })
+      return
+    }
+    setPluginsPickerHint(pluginMutationHint({
+      id: options.displayId,
+      enabled: options.enabled,
+      application,
+      ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
+      ...(result.error === undefined ? {} : { error: result.error }),
+    }))
+  }
+
+  /** `/plugins`: fetch the current listing asynchronously and open the interactive picker. */
+  const openPluginsPicker = async (): Promise<void> => {
+    const liveState = controller.getSnapshot()
+    if (!liveState.bridgeMethods.includes(BRIDGE_METHODS.pluginsList)) {
+      controller.addNotice('plugins needs the plugins/list capability in this profile', 'warn')
+      return
+    }
+    const token = beginAsyncPicker()
+    try {
+      const list = await controller.listPlugins()
+      if (ui.get().pendingPickerToken !== token) return
+      if (!clearPendingPicker(token)) return
+      pluginsListRef.current = list
+      const restartPending = pluginsUiRef.current.restartPending
+      updatePluginsUi({ showCore: false, restartPending, hint: undefined })
+      const rows = pluginPickerRows(list, { showCore: false, restartPending })
+      setPicker({
+        action: 'plugins', title: 'Plugins',
+        subtitle: pluginsPickerSubtitle(list, { restartPending }),
+        rows, index: 0, filter: '', filterable: true,
+      })
+    } catch (error) {
+      if (!clearPendingPicker(token)) return
+      controller.addNotice(`plugin list failed: ${typeError(error)}`, 'err')
+    }
+  }
+
   /**
    * The searchable session picker behind `/resume`, `/sessions`, `/delete` and bare
    * `--resume`. Rows follow fork lineage (children indented under on-page parents, an
@@ -2394,6 +2600,151 @@ export function App({
         showFlash(`Deleted ${shortId}`, 3)
       } catch (error) {
         controller.addNotice(`delete failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
+    if (current.action === 'plugin-confirm') {
+      const target = current.pluginTarget
+      if (target === undefined || row.value !== 'disable') {
+        setPicker(undefined)
+        return
+      }
+      const displayId = target.displayId ?? target.entryId
+      await runPluginToggle({
+        kind: 'plugin',
+        targetId: target.entryId,
+        displayId,
+        enabled: false,
+        confirm: true,
+        preferredValue: pluginPickerValueForPlugin(target.entryId),
+        reopen: true,
+        filter: '',
+      })
+      return
+    }
+    if (current.action === 'plugins') {
+      const parsed = parsePluginPickerValue(row.value)
+      if (parsed.kind === 'restart') {
+        setPicker(undefined)
+        try {
+          const result = await controller.reconnect()
+          if (result.ok) {
+            const notice = pluginReconnectNotice(result.resumedSessionId)
+            updatePluginsUi({ restartPending: false, showCore: false, hint: undefined })
+            controller.addNotice(notice, 'dim')
+            showFlash(notice, 3)
+          } else {
+            const errorText = sanitizePluginText(result.error ?? 'reconnect failed', 200)
+            const alreadyNoticed = controller.getSnapshot().items.some(item =>
+              item.kind === 'notice' && item.text.includes(errorText))
+            if (!alreadyNoticed) controller.addNotice(`reconnect failed: ${errorText}`, 'err')
+            showFlash(`Reconnect failed: ${errorText}`, 4)
+          }
+        } catch (error) {
+          const errorText = sanitizePluginText(typeError(error), 200)
+          controller.addNotice(`reconnect failed: ${errorText}`, 'err')
+          showFlash(`Reconnect failed: ${errorText}`, 4)
+        }
+        return
+      }
+      if (parsed.kind === 'core-toggle') {
+        const live = ui.get().picker
+        const list = pluginsListRef.current
+        if (live === undefined || live.action !== 'plugins' || list === undefined) return
+        const showCore = !pluginsUiRef.current.showCore
+        updatePluginsUi({ showCore, hint: undefined })
+        const rows = pluginPickerRows(list, { showCore, restartPending: pluginsUiRef.current.restartPending })
+        const selected = rows.findIndex(candidate => candidate.value === PLUGIN_PICKER_VALUES.coreToggle)
+        setPicker({
+          ...live,
+          rows,
+          // Expanding/collapsing the Core group clears a search filter that would keep the
+          // group's rows hidden; selection stays on the Core toggle row.
+          filter: '',
+          index: selected >= 0 ? selected : Math.min(live.index, Math.max(0, rows.length - 1)),
+          hint: undefined,
+          hintTone: undefined,
+        })
+        return
+      }
+      const list = pluginsListRef.current
+      if (list === undefined) return
+      const plugins = Array.isArray(list.plugins) ? list.plugins : []
+      const bundles = Array.isArray(list.bundles) ? list.bundles : []
+      if (parsed.kind === 'plugin') {
+        const plugin = plugins.find(candidate => candidate.id === parsed.id)
+          ?? plugins.find(candidate => candidate.patchId === parsed.id)
+        if (plugin === undefined) {
+          setPluginsPickerHint({ text: 'Plugin is no longer listed', tone: 'warn' })
+          return
+        }
+        const displayId = pluginDisplayId(plugin)
+        if (plugin.tier === 'locked') {
+          setPluginsPickerHint({ text: pluginLockedHint(displayId, plugin.readOnlyReason), tone: 'dim' })
+          return
+        }
+        if (list.writable !== true) {
+          setPluginsPickerHint({ text: pluginReadOnlyHint(), tone: 'dim' })
+          return
+        }
+        if (plugin.tier === 'confirm' && plugin.enabled) {
+          const liveState = controller.getSnapshot()
+          if (liveState.inFlight || liveState.status === 'running') {
+            setPluginsPickerHint({ text: pluginBusyHint(), tone: 'warn' })
+            return
+          }
+          const confirm = pluginDisableConfirm(plugin)
+          setPicker({
+            action: 'plugin-confirm',
+            title: confirm.title,
+            subtitle: confirm.subtitle,
+            rows: confirm.rows,
+            index: 0,
+            filter: '',
+            filterable: false,
+            pluginTarget: {
+              entryId: confirm.target.entryId,
+              displayId: confirm.target.displayId,
+              confirmReason: confirm.target.confirmReason,
+            },
+          })
+          return
+        }
+        await runPluginToggle({
+          kind: 'plugin',
+          targetId: plugin.id,
+          displayId,
+          enabled: !plugin.enabled,
+          preferredValue: row.value,
+        })
+        return
+      }
+      if (parsed.kind === 'bundle') {
+        const bundle = bundles.find(candidate => candidate.name === parsed.name)
+        if (bundle === undefined) {
+          setPluginsPickerHint({ text: 'Bundle is no longer listed', tone: 'warn' })
+          return
+        }
+        if (bundle.installed !== true) {
+          setPluginsPickerHint({ text: pluginNotInstalledHint(bundle.name), tone: 'dim' })
+          return
+        }
+        if (bundle.tier === 'locked') {
+          setPluginsPickerHint({ text: pluginLockedHint(bundle.name, bundle.readOnlyReason), tone: 'dim' })
+          return
+        }
+        if (list.writable !== true) {
+          setPluginsPickerHint({ text: pluginReadOnlyHint(), tone: 'dim' })
+          return
+        }
+        await runPluginToggle({
+          kind: 'bundle',
+          targetId: bundle.name,
+          displayId: bundle.name,
+          enabled: !bundle.enabled,
+          preferredValue: row.value,
+        })
+        return
       }
       return
     }
@@ -2788,6 +3139,7 @@ export function App({
         break
       }
       case '/config': openConfigPicker(); break
+      case '/plugins': await openPluginsPicker(); break
       case '/timestamps': {
         const arg = args.trim().toLowerCase()
         if (arg.length > 0 && arg !== 'on' && arg !== 'off') {
@@ -4617,6 +4969,10 @@ export function App({
       if (key.escape) {
         // Esc cancels exactly the request the modal painted — never whatever request
         // happens to be live at this instant (Round-4 T01).
+        if ((pickerNow.action === 'plugins' || pickerNow.action === 'plugin-confirm')
+          && pluginsUiRef.current.restartPending) {
+          controller.addNotice(PLUGIN_RESTART_REMINDER, 'dim')
+        }
         if (pickerNow.action === 'approval') {
           if (pickerNow.approvalId !== undefined) controller.answerApproval('cancelled', pickerNow.approvalId)
         } else if (pickerNow.action === 'question') {
