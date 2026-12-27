@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { basename, resolve as resolvePath } from 'node:path'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import { loadImageFile, type ImageMediaType } from '../core/images.js'
 import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
 import { createStreamingSecretRedactor, effectiveSecretValues, redactSecrets, type StreamingSecretRedactor } from '../core/redact.js'
 import type { WorktreeInfo } from '../core/worktree.js'
@@ -63,14 +64,10 @@ export interface ExecImageBlock {
   name: string
 }
 
-export type ExecImageMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+export type ExecImageMime = ImageMediaType
 
-/**
- * Size cap for one `--image` file (16 MiB): the same ceiling the Flare worker applies to
- * image pins by default (`capabilities.max_image_bytes`). An oversized file is a usage error
- * (exit 2) raised before `dsh` spawns, never a silent downgrade.
- */
-export const MAX_EXEC_IMAGE_BYTES = 16 * 1024 * 1024
+/** Size cap for one `--image` file (16 MiB), shared with the TUI image loader. */
+export { MAX_IMAGE_BYTES as MAX_EXEC_IMAGE_BYTES } from '../core/images.js'
 
 /** A CLI usage / input problem: `main` reports it on stderr and exits 2 without spawning `dsh`. */
 export class ExecUsageError extends Error {
@@ -124,16 +121,6 @@ function preview(value: string, limit = 140): string {
 
 // ---- images ------------------------------------------------------------------------------------ //
 
-const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
-
-function startsWithBytes(bytes: Uint8Array, expected: readonly number[], offset = 0): boolean {
-  if (bytes.length < offset + expected.length) return false
-  for (let index = 0; index < expected.length; index += 1) {
-    if (bytes[offset + index] !== expected[index]) return false
-  }
-  return true
-}
-
 /**
  * The raster MIME type the file's own magic bytes prove, or `undefined` when they name none
  * of the four types the SDK content-block admission accepts.
@@ -141,43 +128,19 @@ function startsWithBytes(bytes: Uint8Array, expected: readonly number[], offset 
  * The extension is never trusted: a `.png` full of HTML is rejected (fail closed, exit 2)
  * rather than sent to the server to fail admission mid-turn.
  */
-export function detectImageMimeType(bytes: Uint8Array): ExecImageMime | undefined {
-  if (startsWithBytes(bytes, PNG_MAGIC)) return 'image/png'
-  if (startsWithBytes(bytes, [0xff, 0xd8, 0xff])) return 'image/jpeg'
-  // GIF87a / GIF89a
-  if (startsWithBytes(bytes, [0x47, 0x49, 0x46, 0x38])
-    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return 'image/gif'
-  // RIFF....WEBP
-  if (startsWithBytes(bytes, [0x52, 0x49, 0x46, 0x46])
-    && startsWithBytes(bytes, [0x57, 0x45, 0x42, 0x50], 8)) return 'image/webp'
-  return undefined
-}
+export { detectImageMediaType as detectImageMimeType } from '../core/images.js'
 
 /** Read and validate one `--image` file into an inline base64 content block. */
 export function loadExecImage(filePath: string): ExecImageBlock {
-  const shown = JSON.stringify(filePath)
-  let stats
-  try {
-    stats = statSync(filePath)
-  } catch (error) {
-    throw new ExecUsageError(`--image ${shown}: ${errorMessage(error)}`)
+  const result = loadImageFile(filePath)
+  if (!result.ok) throw new ExecUsageError(`--image ${result.message}`)
+  const image = result.image
+  return {
+    type: 'image',
+    data: image.data,
+    mimeType: image.mediaType,
+    name: image.label ?? basename(filePath),
   }
-  if (!stats.isFile()) throw new ExecUsageError(`--image ${shown} is not a regular file`)
-  if (stats.size === 0) throw new ExecUsageError(`--image ${shown} is empty`)
-  if (stats.size > MAX_EXEC_IMAGE_BYTES) {
-    throw new ExecUsageError(`--image ${shown} is ${stats.size} bytes (limit ${MAX_EXEC_IMAGE_BYTES})`)
-  }
-  let bytes: Buffer
-  try {
-    bytes = readFileSync(filePath)
-  } catch (error) {
-    throw new ExecUsageError(`--image ${shown}: ${errorMessage(error)}`)
-  }
-  const mimeType = detectImageMimeType(bytes)
-  if (mimeType === undefined) {
-    throw new ExecUsageError(`--image ${shown} is not a PNG, JPEG, WebP or GIF image (magic bytes did not match)`)
-  }
-  return { type: 'image', data: bytes.toString('base64'), mimeType, name: basename(filePath) }
 }
 
 /** Validate every `--image` path, in the order given. */
