@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/ui/App.js'
 import { SessionController } from '../src/ui/controller.js'
 import { COMMAND_GROUPS, menuMatches, resolveCommand, shownCommands } from '../src/core/commands.js'
-import { effectiveRows, pickerLines, pickerShown } from '../src/ui/chrome.js'
+import {
+  effectiveRows, pickerLineBudget, pickerLines, pickerShown, PREVIEW_MAX_ROWS,
+  type Picker, type PickerView,
+} from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
 import {
   PLUGIN_PICKER_VALUES, PLUGIN_RECONNECT_NEW_NOTICE, PLUGIN_RECONNECT_RESUMED_NOTICE,
@@ -228,6 +231,53 @@ function sortFixture(): PluginsListResult {
       }),
     ],
   })
+}
+
+function pagedPluginList(): PluginsListResult {
+  return sampleList({
+    bundles: [],
+    plugins: Array.from({ length: 24 }, (_, index) => {
+      const id = String(index).padStart(2, '0')
+      return plugin({
+        id: `include:item-${id}`,
+        patchId: `item-${id}`,
+        name: `item-${id}`,
+        title: `Item ${id}`,
+        description: `Row ${id}`,
+        enabled: true,
+        phase: 'active',
+        tier: 'optional',
+        source: 'profile',
+      })
+    }),
+  })
+}
+
+/** The page step the mounted picker paints for this list/filter at terminal size. */
+function paintedPluginPageStep(
+  list: PluginsListResult,
+  rows: number,
+  columns: number,
+  filter: string,
+): number {
+  const picker: Picker = {
+    action: 'plugins',
+    title: 'Plugins',
+    subtitle: pluginsPickerSubtitle(list, { restartPending: false, sort: 'status' }),
+    rows: pluginPickerRows(list, { restartPending: false, sort: 'status' }),
+    index: 0,
+    filter,
+    filterable: true,
+  }
+  const view: PickerView = {
+    maxLines: pickerLineBudget(picker, columns, rows),
+    reserveLines: 3,
+    inspect: false,
+    inspectScroll: 0,
+  }
+  const budget = Math.max(2, Math.min(12, rows - 8))
+  const painted = pickerLines(picker, PALETTES.dark, columns, budget, PREVIEW_MAX_ROWS, view)
+  return new Set(painted.lineRows.filter(index => index >= 0)).size
 }
 
 describe('plugins-ui row formatting and grouping', () => {
@@ -791,17 +841,23 @@ describe('mounted App /plugins interaction', () => {
     rmSync(home, { recursive: true, force: true })
   })
 
-  function mount(controller: SessionController): {
+  function mount(controller: SessionController, options: {
+    fullscreen?: boolean
+    rows?: number
+    columns?: number
+  } = {}): {
     app: ReturnType<typeof render>
     stdin: PassThrough
     stdout: Capture
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
+    stdout.rows = options.rows ?? 32
+    stdout.columns = options.columns ?? 110
     // Unthrottled frames (`debug`): Ink writes every picker transition immediately instead
     // of holding the live region until unmount, so steps can be asserted in sequence.
     const app = render(React.createElement(App, {
-      controller, profileName: 'dsh-tui', fullscreen: false,
+      controller, profileName: 'dsh-tui', fullscreen: options.fullscreen === true,
       persistPreferences: () => ({ ok: true }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -943,7 +999,7 @@ describe('mounted App /plugins interaction', () => {
       let frame = frameWith(stdout, 'Plugins')
       expect(frame).toContain('dsh-tui · 6 plugins · 3 bundles · live HMR · sort: Status')
       expect(frame).toContain(PLUGIN_SYMBOL_LEGEND)
-      expect(frame).toContain('↑↓ move · Enter toggle · Tab sort · Esc close · type to filter')
+      expect(frame).toContain('↑↓ PgUp/Dn move · Enter toggle · Tab sort · Esc close · type to filter')
       expect(selectedPickerLine(frame)).toContain('@deepseek-ai/dsh-base')
 
       await typeFilter(stdin, 'tool')
@@ -989,6 +1045,73 @@ describe('mounted App /plugins interaction', () => {
       app.unmount()
       await tick()
     }
+  })
+
+  async function runPluginPaging(fullscreen: boolean): Promise<void> {
+    const list = pagedPluginList()
+    const backend = makeBackend({ initial: list })
+    const controller = new SessionController(backend.fake.connection)
+    const { app, stdin, stdout } = mount(controller, { fullscreen, rows: 16, columns: 110 })
+    try {
+      await tick()
+      await runCommand(stdin, '/plugins')
+      await typeFilter(stdin, 'item-')
+      let frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('↑↓ PgUp/Dn move · Enter toggle · Tab sort · Esc close · filter: item-')
+      expect(selectedPickerLine(frame)).toContain('item-00')
+
+      const pageStep = paintedPluginPageStep(list, 16, 110, 'item-')
+      expect(pageStep).toBeGreaterThan(1)
+      expect(pageStep).toBeLessThan(24)
+      const itemId = (index: number): string => `item-${String(index).padStart(2, '0')}`
+      const modeLabel = fullscreen ? 'fullscreen' : 'inline'
+
+      let selected = 0
+      while (selected < 23) {
+        const expected = Math.min(23, selected + pageStep)
+        stdin.write('\x1b[6~')
+        await tick()
+        frame = frameWith(stdout, 'Plugins')
+        expect(
+          selectedPickerLine(frame),
+          `PgDn from ${selected} in ${modeLabel} should land on ${itemId(expected)}`,
+        ).toContain(itemId(expected))
+        selected = expected
+      }
+      // At the bottom, another PgDn clamps instead of wrapping to the top.
+      stdin.write('\x1b[6~')
+      await tick()
+      frame = frameWith(stdout, 'Plugins')
+      expect(selectedPickerLine(frame), `PgDn clamp at bottom in ${modeLabel}`).toContain(itemId(23))
+
+      while (selected > 0) {
+        const expected = Math.max(0, selected - pageStep)
+        stdin.write('\x1b[5~')
+        await tick()
+        frame = frameWith(stdout, 'Plugins')
+        expect(
+          selectedPickerLine(frame),
+          `PgUp from ${selected} in ${modeLabel} should land on ${itemId(expected)}`,
+        ).toContain(itemId(expected))
+        selected = expected
+      }
+      // At the top, another PgUp clamps instead of wrapping to the last row.
+      stdin.write('\x1b[5~')
+      await tick()
+      frame = frameWith(stdout, 'Plugins')
+      expect(selectedPickerLine(frame), `PgUp clamp at top in ${modeLabel}`).toContain(itemId(0))
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }
+
+  it('pages through /plugins with PgUp/PgDown inline, clamping at both ends', async () => {
+    await runPluginPaging(false)
+  })
+
+  it('pages through /plugins with PgUp/PgDown fullscreen, clamping at both ends', async () => {
+    await runPluginPaging(true)
   })
 
   it('keeps the active sort mode and selection across a picker refresh', async () => {

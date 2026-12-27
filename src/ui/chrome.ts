@@ -1993,7 +1993,7 @@ export function pickerLines(
     previewOut = previewRowsFrom(previewAll, width, previewMax)
     if (previewHasBody) hint = '↑↓ move · v full command · enter · esc'
   }
-  if (picker.action === 'plugins') hint = '↑↓ move · Enter toggle · Tab sort · Esc close'
+  if (picker.action === 'plugins') hint = '↑↓ PgUp/Dn move · Enter toggle · Tab sort · Esc close'
   if (picker.filterable) hint += picker.filter.length > 0 ? ` · filter: ${picker.filter}` : ' · type to filter'
 
   push(titleRow)

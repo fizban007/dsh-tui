@@ -2512,6 +2512,55 @@ describe('Wave 1C: approval modal previews', () => {
     await tick()
   })
 
+  it('keeps fullscreen PgUp/PgDown on transcript scrolling without breaking approval navigation', async () => {
+    const transcript = Array.from({ length: 40 }, (_, index) => ({
+      id: index + 1,
+      kind: 'user' as const,
+      text: `history line ${String(index).padStart(2, '0')}`,
+    }))
+    const state = baseState(transcript, {
+      status: 'idle', inFlight: false,
+      pendingApproval: approval('bash', 'c1', 'needs your approval'),
+    })
+    const { app, stdout, stdin, answers } = mountApproval(state, {
+      fullscreen: true, columns: 80, rows: 12, interactiveFrames: true,
+    })
+    await tick()
+    let frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('Allow bash?'))).toBe(true)
+    expect(frame.some(row => row.includes('❯ Allow once'))).toBe(true)
+
+    // PgUp/PgDown stay on the background transcript and leave the approval choice alone.
+    stdin.write('\x1b[5~')
+    await tick()
+    frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('❯ Allow once'))).toBe(true)
+    stdin.write('\x1b[6~')
+    await tick()
+    frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('❯ Allow once'))).toBe(true)
+
+    // Arrow navigation still reaches Reject, PgUp leaves it there, and arrow-up + Enter
+    // answers Allow once.
+    stdin.write('\x1b[B')
+    await tick()
+    frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('❯ Reject'))).toBe(true)
+    stdin.write('\x1b[5~')
+    await tick()
+    frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('❯ Reject'))).toBe(true)
+    stdin.write('\x1b[A')
+    await tick()
+    frame = visibleRows(stdout.frames().at(-1) ?? '')
+    expect(frame.some(row => row.includes('❯ Allow once'))).toBe(true)
+    stdin.write('\r')
+    await tick()
+    expect(answers).toEqual(['allowed-once'])
+    app.unmount()
+    await tick()
+  })
+
   it('flags a clipped or hidden command preview on every short terminal', async () => {
     for (const [columns, rows] of [[24, 15], [40, 15], [80, 10], [20, 12], [20, 9], [20, 8]] as Array<[number, number]>) {
       const { app, stdout } = mountApproval(longApprovalState(), { fullscreen: true, columns, rows })

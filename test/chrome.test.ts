@@ -427,9 +427,9 @@ describe('picker (freehand picker_body)', () => {
     const out = text(pickerLines(pluginPicker, p, 120).lines)
     expect(out.some(line => line.includes('sort: Status'))).toBe(true)
     expect(out.some(line => line.includes(PLUGIN_SYMBOL_LEGEND))).toBe(true)
-    expect(out.at(-1)).toBe(' ↑↓ move · Enter toggle · Tab sort · Esc close · type to filter')
+    expect(out.at(-1)).toBe(' ↑↓ PgUp/Dn move · Enter toggle · Tab sort · Esc close · type to filter')
     const filtered = text(pickerLines({ ...pluginPicker, filter: 'custom' }, p, 120).lines)
-    expect(filtered.at(-1)).toBe(' ↑↓ move · Enter toggle · Tab sort · Esc close · filter: custom')
+    expect(filtered.at(-1)).toBe(' ↑↓ PgUp/Dn move · Enter toggle · Tab sort · Esc close · filter: custom')
   })
   it('reports which picker line belongs to which row for click handling', () => {
     const { lines, lineRows } = pickerLines(picker, p, 100)

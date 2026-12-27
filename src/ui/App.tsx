@@ -5110,7 +5110,9 @@ export function App({
           return
         }
       }
-      if (fullscreen) {
+      // Short approval/question modals keep background-transcript paging in fullscreen;
+      // every other picker uses PgUp/PgDown to move by one painted page of its own list.
+      if (fullscreen && (pickerNow.action === 'approval' || pickerNow.action === 'question')) {
         const page = Math.max(1, viewportHeight - 2)
         if (key.pageUp) { setAnchor(current => { const top = current ?? slice.maxTop; return Math.max(0, top - page) }); return }
         if (key.pageDown) {
@@ -5195,6 +5197,23 @@ export function App({
       }
       if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
       if (key.downArrow || (key.ctrl && chunk === 'n')) { move(1); return }
+      if ((key.pageUp || key.pageDown) && pickerNow.action !== 'approval' && pickerNow.action !== 'question') {
+        if (shown.length === 0) return
+        const paintedOptionRows = pickerView === undefined
+          ? 0
+          : new Set(pickerView.lineRows.filter(index => index >= 0 && shown.includes(index))).size
+        const pageStep = paintedOptionRows > 0
+          ? paintedOptionRows
+          : Math.max(1, Math.min(10, shown.length - 1))
+        const current = resolvedPickerIndex()
+        const currentPos = current === undefined ? 0 : Math.max(0, shown.indexOf(current))
+        const nextPos = key.pageUp
+          ? Math.max(0, currentPos - pageStep)
+          : Math.min(shown.length - 1, currentPos + pageStep)
+        const next = shown[nextPos] ?? current ?? 0
+        setPicker({ ...pickerNow, index: next })
+        return
+      }
       // Only the row the picker actually shows can be chosen. `pickerRows` is the
       // unfiltered list, so indexing it straight off the carried selection chose a hidden
       // row — a session, permission or answer the filter had filtered out — and chose row 0
