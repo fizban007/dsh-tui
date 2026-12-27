@@ -435,15 +435,6 @@ export function loadThemeConfig(env: NodeJS.ProcessEnv = process.env): ThemeConf
     ui = parsed.ui
     warnings.push(...parsed.warnings)
   }
-  // Accept a top-level `notify = "..."` as a fallback when [ui] did not set one.
-  if (ui.notify === undefined && doc.notify !== undefined) {
-    if (isNotifyMode(doc.notify)) {
-      ui.notify = doc.notify
-    } else {
-      warnings.push(`config ${file}: notify: must be one of ${NOTIFY_MODES.join(', ')} (got ${JSON.stringify(doc.notify)}) — falling back to auto`)
-      ui.notify = 'auto'
-    }
-  }
   const autoPair: AutoThemePair = {
     ...(ui.darkTheme === undefined ? {} : { darkTheme: ui.darkTheme }),
     ...(ui.lightTheme === undefined ? {} : { lightTheme: ui.lightTheme }),

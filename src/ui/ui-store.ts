@@ -80,8 +80,8 @@ export interface UiPrefsState {
   banner: BannerStyle
   density: DensityStyle
   footer: FooterStyle
-  /** Set once a notification mode was loaded or chosen; omitted when untouched. */
-  notify?: NotifyMode
+  /** Terminal notification mode (`auto` by default; `/config` persists it to preferences.json). */
+  notify: NotifyMode
 }
 
 /**

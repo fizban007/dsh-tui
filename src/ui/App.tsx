@@ -8,7 +8,7 @@ import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandida
 import { editInExternalEditor } from '../core/editor.js'
 import { defaultExportFilename, exportSessionMarkdown, writeSessionExport } from '../core/export.js'
 import {
-  DEFAULT_NOTIFY_MODE, NOTIFY_MODES, NotificationTracker, emitTerminalNotification, isNotifyMode,
+  DEFAULT_NOTIFY_MODE, NOTIFY_MODES, NotificationTracker, emitTerminalNotification,
   resolveNotifyProtocol, type NotifyEmitOptions, type NotifyMode, type TerminalNotification,
 } from '../core/notify.js'
 import {
@@ -20,7 +20,6 @@ import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
 import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffTab } from './diff.js'
 import { appendHistory, loadHistory } from '../state/history.js'
-import { saveNotifyMode } from '../state/config.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
   deleteBackward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
@@ -469,10 +468,9 @@ function pickerWithFilter<T extends Picker>(picker: T, filter: string): T {
 export function App({
   controller, targetName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange, onLayoutChange,
-  initialNotify,
   themeRegistry, themeAutoPair,
   persistPreferences = updatePreferences, enableHyperlinks,
-  persistNotify, notificationOptions,
+  notificationOptions,
   runShell = runLocalShell,
   editExternal = editInExternalEditor,
   loadGitDiff = readWorkingTreeDiff,
@@ -504,14 +502,6 @@ export function App({
    * endpoints; injectable so tests never touch the state dir.
    */
   persistPreferences?: (prefs: TuiPreferences) => { ok: boolean; error?: string }
-  /** Initial terminal-notification mode; overrides `initialPreferences.notify`. */
-  initialNotify?: NotifyMode
-  /**
-   * Where `/config`'s Notifications row persists its choice (`[ui] notify` in config.toml).
-   * Defaults to `saveNotifyMode` in the real app; a test that injects `persistPreferences`
-   * stays off disk unless it injects this too.
-   */
-  persistNotify?: (mode: NotifyMode) => { ok: boolean; error?: string }
   /**
    * Test/override seam for terminal notifications: `env` resolves `auto`, `isTTY` overrides
    * the Ink stdout TTY check, and `write` receives the formatted escape sequence.
@@ -545,15 +535,10 @@ export function App({
 }): React.ReactElement {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   /**
-   * Terminal notification mode (config.toml `[ui] notify` / preferences.json `notify`):
-   * live-switchable from `/config`, read synchronously by the notification emitter.
+   * Terminal notification mode: the preference resolved from `preferences.json` / `[ui]`
+   * defaults at startup, stored live in `UiStore` and persisted through `persistPrefs`.
    */
-  const initialNotifyPref: NotifyMode | undefined = isNotifyMode(initialNotify)
-    ? initialNotify
-    : isNotifyMode(initialPreferences?.notify) ? initialPreferences.notify : undefined
-  const initialNotifyMode: NotifyMode = initialNotifyPref ?? DEFAULT_NOTIFY_MODE
-  const [notifyMode, setNotifyModeState] = useState<NotifyMode>(initialNotifyMode)
-  const notifyModeRef = useRef<NotifyMode>(initialNotifyMode)
+  const initialNotifyMode: NotifyMode = initialPreferences?.notify ?? DEFAULT_NOTIFY_MODE
   /** Native commands this profile can serve; undefined means unknown, so nothing is hidden. */
   const nativeCommands = controller.nativeCommandNames()
   /**
@@ -574,8 +559,6 @@ export function App({
   notificationOptionsRef.current = notificationOptions
   /** The per-mount tracker turning controller snapshots into deduplicated drafts. */
   const notifyTrackerRef = useRef<NotificationTracker | undefined>(undefined)
-  /** Warned once per mount when config.toml could not record the notification mode. */
-  const notifyWarned = useRef(false)
   /**
    * Emit one sanitized notification to Ink's stdout when the mode is enabled and the
    * stream is a TTY. Writing to `stdout` (not `process.stdout`) keeps the TTY gate and the
@@ -586,12 +569,13 @@ export function App({
     const options = notificationOptionsRef.current
     const stream = stdout as unknown as { isTTY?: boolean; write?: (chunk: string) => unknown }
     const isTTY = options?.isTTY ?? stream.isTTY === true
-    if (!isTTY || notifyModeRef.current === 'off') return
+    const mode = ui.get().prefs.notify
+    if (!isTTY || mode === 'off') return
     const write = options?.write ?? ((sequence: string): void => {
       if (typeof stream.write === 'function') stream.write(sequence)
       else process.stdout.write(sequence)
     })
-    emitTerminalNotification(notifyModeRef.current, payload, {
+    emitTerminalNotification(mode, payload, {
       env: options?.env ?? process.env,
       isTTY,
       write,
@@ -649,7 +633,7 @@ export function App({
       banner: initialPreferences?.banner ?? 'full',
       density: initialPreferences?.density ?? 'comfortable',
       footer: initialPreferences?.footer ?? 'full',
-      ...(initialNotifyPref === undefined ? {} : { notify: initialNotifyPref }),
+      notify: initialNotifyMode,
     },
   })
   const ui = uiRef.current
@@ -1606,7 +1590,6 @@ export function App({
     // key just made, or the second write reverted the first to the value it had before the
     // chunk (v0.6.4 L01).
     const current = ui.get().prefs
-    const notify = overrides.notify ?? current.notify
     const next: UiPrefsState = {
       theme: overrides.theme ?? current.theme,
       thinking: overrides.thinking ?? current.thinking,
@@ -1617,7 +1600,7 @@ export function App({
       banner: overrides.banner ?? current.banner,
       density: overrides.density ?? current.density,
       footer: overrides.footer ?? current.footer,
-      ...(notify === undefined ? {} : { notify }),
+      notify: overrides.notify ?? current.notify,
     }
     setPrefs(next)
     const result = persistPreferences({
@@ -1632,7 +1615,7 @@ export function App({
       banner: next.banner,
       density: next.density,
       footer: next.footer,
-      ...(next.notify === undefined ? {} : { notify: next.notify }),
+      notify: next.notify,
       ...overrides,
     })
     if (result?.ok !== true && !prefsWarned.current) {
@@ -1716,7 +1699,7 @@ export function App({
     },
     {
       label: 'Notifications',
-      detail: notifyModeDetail(notifyMode, notificationOptions?.env ?? process.env),
+      detail: notifyModeDetail(uiState.prefs.notify, notificationOptions?.env ?? process.env),
       value: 'notify',
     },
   ]
@@ -2181,18 +2164,9 @@ export function App({
           showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
         }
       } else if (row.value === 'notify') {
-        // Cycle from the live ref so coalesced Enters step through the modes in order.
-        const next = cycleValue(NOTIFY_MODES, notifyModeRef.current)
-        notifyModeRef.current = next
-        setNotifyModeState(next)
+        // Cycle from the live snapshot so coalesced Enters step through the modes in order.
+        const next = cycleValue(NOTIFY_MODES, ui.get().prefs.notify)
         persistPrefs({ notify: next })
-        const saved = persistNotify !== undefined
-          ? persistNotify(next)
-          : persistPreferences !== updatePreferences ? { ok: true } : saveNotifyMode(next)
-        if (saved?.ok === false && !notifyWarned.current) {
-          notifyWarned.current = true
-          controller.addNotice(`notification config not saved: ${saved.error ?? 'unknown error'}`, 'warn')
-        }
         showFlash(`Notifications: ${next}`, 2)
       }
       return

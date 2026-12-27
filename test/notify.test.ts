@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -10,12 +10,7 @@ import {
   formatTerminalNotification, isNotifyMode, notificationTitleForCwd, parseNotifyMode, resolveNotifyProtocol,
   type NotificationSnapshot, type NotifyMode,
 } from '../src/core/notify.js'
-import {
-  loadNotifyConfig, loadNotifyMode, saveNotifyMode, updateConfigTomlNotify,
-} from '../src/state/config.js'
 import { loadPreferences, savePreferences, updatePreferences } from '../src/state/preferences.js'
-import { loadThemeConfig } from '../src/ui/custom-themes.js'
-import { configPath, loadConfigDefault } from '../src/config.js'
 import { resolveStartupPreferences } from '../src/tui.js'
 import { App } from '../src/ui/App.js'
 import { SessionController } from '../src/ui/controller.js'
@@ -376,140 +371,19 @@ describe('NotificationTracker state machine', () => {
   })
 })
 
-function scratchConfig(): { home: string; env: NodeJS.ProcessEnv; dir: string; file: string } {
+function scratchState(): { home: string; env: NodeJS.ProcessEnv } {
   const home = mkdtempSync(join(tmpdir(), 'dsh-tui-notify-config-'))
   const env: NodeJS.ProcessEnv = {
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_STATE_HOME: join(home, 'state'),
   }
-  const dir = join(home, '.config', 'dsh-tui')
-  return { home, env, dir, file: join(dir, 'config.toml') }
+  return { home, env }
 }
 
-describe('config.toml notify persistence', () => {
-  it('loads a missing config as auto and saves/loads a round-trip', () => {
-    const { env, file, dir } = scratchConfig()
-    expect(loadNotifyConfig(env)).toEqual({ notify: 'auto', configured: false, warnings: [] })
-    expect(loadNotifyMode(env)).toBe('auto')
-    expect(saveNotifyMode('osc777', env)).toEqual({ ok: true })
-    expect(statSync(dir).mode & 0o777).toBe(0o700)
-    expect(statSync(file).mode & 0o777).toBe(0o600)
-    expect(readdirSync(dir)).toEqual(['config.toml'])
-    expect(loadNotifyConfig(env)).toEqual({ notify: 'osc777', configured: true, warnings: [] })
-    expect(readFileSync(file, 'utf8')).toContain('notify = "osc777"')
-    // Updating rewrites the same key rather than appending a duplicate.
-    expect(saveNotifyMode('osc9', env)).toEqual({ ok: true })
-    expect(readFileSync(file, 'utf8').match(/notify\s*=/g)).toHaveLength(1)
-    expect(loadNotifyMode(env)).toBe('osc9')
-  })
-
-  it('preserves comments, targets, themes and layout keys across serialization', () => {
-    const { env, dir, file } = scratchConfig()
-    mkdirSync(dir, { recursive: true })
-    const original = [
-      'default = "flare"',
-      '# keep this comment',
-      '',
-      '[ui]',
-      'theme = "dark"',
-      'rail = "spineless"',
-      '',
-      '[themes.mine]',
-      'extends = "nord"',
-      'accent = "#FF9E64"',
-      '',
-      '[targets.flare]',
-      'profile = "flare"',
-      'model = "local-model"',
-      '',
-    ].join('\n')
-    writeFileSync(file, original, 'utf8')
-    expect(saveNotifyMode('bel', env)).toEqual({ ok: true })
-    const stored = readFileSync(file, 'utf8')
-    expect(stored).toContain('# keep this comment')
-    expect(stored).toContain('default = "flare"')
-    expect(stored).toContain('[themes.mine]')
-    expect(stored).toContain('[targets.flare]')
-    expect(stored).toContain('theme = "dark"')
-    expect(stored).toContain('notify = "bel"')
-    expect(loadConfigDefault(env)).toBe('flare')
-    expect(loadNotifyMode(env)).toBe('bel')
-    const themeConfig = loadThemeConfig(env)
-    expect(themeConfig.ui.notify).toBe('bel')
-    expect(themeConfig.ui.rail).toBe('spineless')
-    expect(themeConfig.warnings).toEqual([])
-    expect(saveNotifyMode('osc777', env)).toEqual({ ok: true })
-    const updated = readFileSync(file, 'utf8')
-    expect(updated).toContain('notify = "osc777"')
-    expect(updated.match(/notify\s*=/g)).toHaveLength(1)
-    expect(updated).toContain('# keep this comment')
-  })
-
-  it('falls back to auto for invalid or wrongly-typed values, in config.toml and the theme loader', () => {
-    const { env, dir, file } = scratchConfig()
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(file, '[ui]\nnotify = "loud"\n', 'utf8')
-    const invalid = loadNotifyConfig(env)
-    expect(invalid.notify).toBe('auto')
-    expect(invalid.configured).toBe(true)
-    expect(invalid.warnings.some(line => line.includes('ui.notify') && /falling back to auto/.test(line))).toBe(true)
-    expect(loadNotifyMode(env)).toBe('auto')
-    const loaded = loadThemeConfig(env)
-    expect(loaded.ui.notify).toBe('auto')
-    expect(loaded.warnings.some(line => line.includes('ui.notify'))).toBe(true)
-
-    writeFileSync(file, '[ui]\nnotify = 42\n', 'utf8')
-    expect(loadNotifyMode(env)).toBe('auto')
-    expect(loadThemeConfig(env).ui.notify).toBe('auto')
-
-    // Saving normalizes an invalid mode to auto too.
-    expect(updateConfigTomlNotify('[ui]\nnotify = "bel"\n', 'bogus' as NotifyMode)).toContain('notify = "auto"')
-  })
-
-  it('accepts a top-level notify key and preserves it on save', () => {
-    const { env, dir, file } = scratchConfig()
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(file, 'default = "dsh-tui"\nnotify = "osc9"\n', 'utf8')
-    expect(loadNotifyMode(env)).toBe('osc9')
-    expect(saveNotifyMode('bel', env)).toEqual({ ok: true })
-    const stored = readFileSync(file, 'utf8')
-    expect(stored).toContain('notify = "bel"')
-    expect(stored).toContain('default = "dsh-tui"')
-    expect(loadNotifyMode(env)).toBe('bel')
-  })
-
-  it('handles an inline ui table and non-default line endings', () => {
-    const { env, dir, file } = scratchConfig()
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(file, 'ui = { theme = "dark" }\r\n[targets.flare]\r\nprofile = "flare"\r\n', 'utf8')
-    const updated = updateConfigTomlNotify(readFileSync(file, 'utf8'), 'osc777')
-    expect(updated).toContain('\r\n')
-    const parsed = loadThemeConfig(env)
-    expect(parsed.ui.theme).toBe('dark')
-    // Save the updated text and verify the loader sees the new mode.
-    writeFileSync(file, updated, 'utf8')
-    expect(loadNotifyMode(env)).toBe('osc777')
-    expect(saveNotifyMode('bel', env)).toEqual({ ok: true })
-    expect(loadNotifyMode(env)).toBe('bel')
-  })
-
-  it('reports malformed config on load and refuses to overwrite it on save', () => {
-    const { env, dir, file } = scratchConfig()
-    mkdirSync(dir, { recursive: true })
-    const broken = 'not = [valid\n'
-    writeFileSync(file, broken, 'utf8')
-    const loaded = loadNotifyConfig(env)
-    expect(loaded.notify).toBe('auto')
-    expect(loaded.warnings.some(line => /could not be parsed/.test(line))).toBe(true)
-    const saved = saveNotifyMode('bel', env)
-    expect(saved.ok).toBe(false)
-    expect(readFileSync(file, 'utf8')).toBe(broken)
-    expect(() => updateConfigTomlNotify(broken, 'bel')).toThrow(/could not be parsed/)
-  })
-
+describe('preferences notify and startup precedence', () => {
   it('round-trips preferences.notify, drops invalid values and resolves startup precedence', () => {
-    const { env } = scratchConfig()
+    const { env } = scratchState()
     expect(savePreferences({ theme: 'dark', notify: 'osc9' }, env)).toEqual({ ok: true })
     expect(loadPreferences(env)).toEqual({ prefs: { theme: 'dark', notify: 'osc9' } })
     expect(updatePreferences({ notify: 'off' }, env)).toEqual({ ok: true })
@@ -544,9 +418,7 @@ describe('App/controller notification integration', () => {
       expanded?: boolean
       notify?: NotifyMode
     }
-    initialNotify?: NotifyMode
     persistPreferences?: (prefs: Record<string, unknown>) => { ok: boolean; error?: string }
-    persistNotify?: (mode: NotifyMode) => { ok: boolean; error?: string }
     notificationOptions?: { env?: NodeJS.ProcessEnv; isTTY?: boolean; write?: (sequence: string) => void }
   }
 
@@ -567,9 +439,7 @@ describe('App/controller notification integration', () => {
     const app = render(React.createElement(App, {
       controller, targetName: 'test', fullscreen: options.fullscreen === true,
       initialPreferences: options.initialPreferences ?? {},
-      ...(options.initialNotify === undefined ? {} : { initialNotify: options.initialNotify }),
       persistPreferences: options.persistPreferences ?? (() => ({ ok: true })),
-      persistNotify: options.persistNotify ?? (() => ({ ok: true })),
       notificationOptions,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -832,10 +702,8 @@ describe('App/controller notification integration', () => {
     const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const saved: Array<Record<string, unknown>> = []
-    const notifySaved: NotifyMode[] = []
     const { app, stdin, stdout } = mountApp(controller, {
       persistPreferences: prefs => { saved.push(prefs); return { ok: true } },
-      persistNotify: mode => { notifySaved.push(mode); return { ok: true } },
       initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
     })
     await tick()
@@ -852,7 +720,6 @@ describe('App/controller notification integration', () => {
       stdin.write('\r')
       await tick()
     }
-    expect(notifySaved).toEqual(['off', 'bel', 'osc9', 'osc777', 'auto'])
     expect(saved.at(-1)?.notify).toBe('auto')
     expect(saved.map(entry => entry.notify)).toEqual(['off', 'bel', 'osc9', 'osc777', 'auto'])
     // Every save still carries the untouched preferences beside the new notify value.

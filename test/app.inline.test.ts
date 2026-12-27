@@ -2818,7 +2818,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await runCommand(stdin, '/theme dark')
     expect(saved).toEqual([{
       theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     }])
     // The exit-time transcript palette follows the theme that was live, not the probe.
     expect(themes).toEqual(['light', 'dark'])
@@ -2965,7 +2965,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     expect(saved.at(-1)).toEqual({
       theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
     app.unmount()
     await tick()
@@ -2997,7 +2997,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     expect(thinking).toEqual(['full'])
     expect(saved.at(-1)).toEqual({
       theme: 'dark', thinking: 'full', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
 
     // Row 8 — Tool output toggles compact -> expanded in the same panel.
@@ -3007,7 +3007,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     expect(saved.at(-1)).toEqual({
       theme: 'dark', thinking: 'full', mouse: true, expanded: true,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
 
     app.unmount()
@@ -3136,7 +3136,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     expect(saved.length).toBe(2)
     expect(saved.at(-1)).toEqual({
       theme: 'auto', thinking: 'full', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
     expect(thinking).toEqual(['full'])
     expect(notices.filter(([text]) => text.startsWith('preferences not saved:')))
@@ -7509,7 +7509,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     await press(stdin, '\r')
     expect(saved.at(-1)).toEqual({
       theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
     await press(stdin, '\r')
     expect(saved.at(-1)?.rail).toBe('freehand')
@@ -8235,7 +8235,7 @@ describe('v0.6.4 Piece 1: synchronous approval inspect, panel and preference ref
     expect(saved[1]).toMatchObject({ rail: 'spineless', timelineRail: 'off' })
     expect(saved.at(-1)).toMatchObject({
       theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'off', banner: 'full', density: 'comfortable', footer: 'full',
+      rail: 'spineless', timelineRail: 'off', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
     })
   }, 20_000)
 

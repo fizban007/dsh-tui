@@ -1,9 +1,8 @@
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { configPath, loadConfigDefault, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
-import { loadNotifyConfig, loadNotifyMode, saveNotifyMode } from '../src/state/config.js'
 import { loadThemeConfig } from '../src/ui/custom-themes.js'
 
 describe('targets', () => {
@@ -171,23 +170,22 @@ describe('config.toml notify setting', () => {
     return { env: { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv, file }
   }
 
-  it('round-trips a saved notify mode while preserving the rest of config.toml', () => {
-    const { env, file } = withConfig('default = "flare"\n# keep\n[ui]\ntheme = "dark"\n')
-    expect(loadNotifyMode(env)).toBe('auto')
-    expect(saveNotifyMode('osc777', env)).toEqual({ ok: true })
-    expect(loadNotifyConfig(env)).toEqual({ notify: 'osc777', configured: true, warnings: [] })
-    expect(loadThemeConfig(env).ui.notify).toBe('osc777')
-    const stored = readFileSync(file, 'utf8')
-    expect(stored).toContain('# keep')
-    expect(stored).toContain('theme = "dark"')
-    expect(stored).toContain('notify = "osc777"')
+  it('reads [ui] notify as a validated read-only default beside the other UI knobs', () => {
+    const { env } = withConfig('default = "flare"\n# keep\n[ui]\ntheme = "dark"\nnotify = "osc777"\n')
+    const loaded = loadThemeConfig(env)
+    expect(loaded.ui.theme).toBe('dark')
+    expect(loaded.ui.notify).toBe('osc777')
+    expect(loaded.warnings).toEqual([])
   })
 
-  it('falls back to auto on an invalid value with a warning', () => {
+  it('falls back to auto on an invalid value with a warning and ignores a top-level notify key', () => {
     const { env } = withConfig('[ui]\nnotify = "loud"\n')
-    const loaded = loadNotifyConfig(env)
-    expect(loaded.notify).toBe('auto')
+    const loaded = loadThemeConfig(env)
+    expect(loaded.ui.notify).toBe('auto')
     expect(loaded.warnings.some(line => line.includes('ui.notify'))).toBe(true)
-    expect(loadThemeConfig(env).ui.notify).toBe('auto')
+
+    const topLevel = withConfig('notify = "osc9"\n')
+    expect(loadThemeConfig(topLevel.env).ui.notify).toBeUndefined()
+    expect(loadThemeConfig(topLevel.env).warnings).toEqual([])
   })
 })
