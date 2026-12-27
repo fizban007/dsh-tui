@@ -17,6 +17,7 @@ import type { ThemePreference, TuiPreferences } from './state/preferences.js'
 import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/programStatus.js'
 import { DEFAULT_NOTIFY_MODE } from './core/notify.js'
 import { effectiveSecretValues, redactSecrets } from './core/redact.js'
+import type { WorktreeInfo } from './core/worktree.js'
 import type { ConfigOverrides, ResolvedTarget } from './types.js'
 
 /** What a rendered TUI app exposes: Ink's `Instance`, or a test stand-in. */
@@ -40,6 +41,8 @@ export interface TuiOptions {
   resumeSessionId?: string
   /** Open the resume picker on mount (`--resume` without an id). */
   resumePicker?: boolean
+  /** Resolved `-w/--worktree` selection; shown as a startup notice (cwd is already the worktree). */
+  worktree?: WorktreeInfo
   /**
    * The connection promise `cli.ts` already started in parallel with `import('./tui.js')`
    * (v0.6.2 Pass 2 P2). When absent, `runTui` starts `connect()` itself, before the theme
@@ -339,6 +342,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Non-fatal `config.toml` theme warnings (a skipped malformed custom theme, an invalid
   // `[ui]` value) surface once as startup notices instead of being swallowed silently.
   for (const warning of themeConfig.warnings) controller.addNotice(warning, 'warn')
+  if (options.worktree !== undefined) {
+    controller.addNotice(
+      `Worktree ${options.worktree.reused ? 'reused' : 'created'}: ${options.worktree.path} (branch ${options.worktree.branch})`,
+      'dim',
+    )
+  }
   // The saved reasoning-summary verbosity applies from the first frame, so a resumed session
   // and a fresh one start folded the way the user left them.
   if (prefs.thinking !== undefined) controller.setThinking(prefs.thinking)

@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -26,7 +27,7 @@ import { main } from '../src/cli.js'
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
 
-const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'DSH_HOME'] as const
+const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'DSH_HOME', 'XDG_STATE_HOME'] as const
 let saved: Record<string, string | undefined> = {}
 let home = ''
 
@@ -449,6 +450,148 @@ describe('dst exec native structured output CLI wiring (Wave 4B)', () => {
       expect(usage).toContain('--output-json')
       expect(usage).toContain('--output-schema <path|->')
       expect(usage).toContain('--output-lark <path>')
+    } finally {
+      log.mockRestore()
+    }
+  })
+})
+
+
+describe('dst exec CI guardrails and worktree CLI wiring (Piece #10)', () => {
+  function initRepoAt(dir: string): void {
+    mkdirSync(dir, { recursive: true })
+    const git = (...args: string[]): void => {
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-C', dir, ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    }
+    git('init', '-q', '-b', 'main')
+    writeFileSync(join(dir, 'README.md'), 'initial\n')
+    git('add', 'README.md')
+    git('commit', '-q', '-m', 'initial')
+  }
+
+  it('forwards --max-turns and normalized --tools/--disallowed-tools to runExec', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const code = await main([
+      'exec', '--repo', work,
+      '--max-turns', '4',
+      '--tools', 'read, write', '--tools', 'scout',
+      '--disallowed-tools', 'modify,write',
+      'hello',
+    ])
+    expect(code).toBe(0)
+    const options = captured.exec.at(-1)!
+    expect(options.prompt).toBe('hello')
+    expect(options.maxTurns).toBe(4)
+    expect(options.tools).toEqual(['read', 'write', 'scout'])
+    expect(options.disallowedTools).toEqual(['modify', 'write'])
+    expect(options.target.cwd).toBe(realpathSync(work))
+  })
+
+  it('rejects bad --max-turns and tool-filter specs with exit 2 before runExec', async () => {
+    const work = join(home, 'work')
+    mkdirSync(work)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const cases: Array<[string[], RegExp]> = [
+        [['exec', '--repo', work, '--max-turns', '0', 'hello'], /--max-turns needs a positive integer/],
+        [['exec', '--repo', work, '--max-turns=-1', 'hello'], /--max-turns needs a positive integer/],
+        [['exec', '--repo', work, '--max-turns', '1.5', 'hello'], /--max-turns needs a positive integer/],
+        [['exec', '--repo', work, '--max-turns', 'abc', 'hello'], /--max-turns needs a positive integer/],
+        [['exec', '--repo', work, '--max-turns', 'hello'], /--max-turns needs a positive integer/],
+        [['exec', '--repo', work, '--tools', '', 'hello'], /--tools contains an empty tool name/],
+        [['exec', '--repo', work, '--tools', 'scout,', 'hello'], /--tools contains an empty tool name/],
+        [['exec', '--repo', work, '--tools', 'scout,,audit', 'hello'], /--tools contains an empty tool name/],
+        [['exec', '--repo', work, '--tools', 'bad tool', 'hello'], /--tools has an invalid tool name/],
+        [['exec', '--repo', work, '--disallowed-tools', ',', 'hello'], /--disallowed-tools contains an empty tool name/],
+        [['exec', '--repo', work, '--tools', 'scout', '--disallowed-tools', 'scout', 'hello'], /contradictory tool filter/],
+        [['exec', '--repo', work, '--tools', 'scout,audit', '--disallowed-tools', 'scout,audit', 'hello'], /contradictory tool filter/],
+      ]
+      for (const [argv, pattern] of cases) {
+        error.mockClear()
+        captured.exec.length = 0
+        const code = await main(argv)
+        expect(code, argv.join(' ')).toBe(2)
+        expect(error.mock.calls.flat().map(String).join('\n'), argv.join(' ')).toMatch(pattern)
+        expect(captured.exec, argv.join(' ')).toHaveLength(0)
+      }
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('resolves -w/--worktree into the target cwd, reports it to runExec, reuses it and keeps it', async () => {
+    const repo = join(home, 'repo')
+    const state = join(home, 'state')
+    process.env.XDG_STATE_HOME = state
+    initRepoAt(repo)
+    const first = await main(['exec', '--repo', repo, '-w', 'ci', 'hello'])
+    expect(first).toBe(0)
+    const opts = captured.exec.at(-1)!
+    const expected = join(state, 'dsh-tui', 'worktrees', 'repo', 'ci')
+    expect(opts.worktree).toMatchObject({ name: 'ci', branch: 'dst/ci', reused: false })
+    expect(realpathSync(opts.worktree.path)).toBe(realpathSync(expected))
+    expect(realpathSync(opts.target.cwd)).toBe(realpathSync(expected))
+    expect(opts.explicitCwd).toBe(true)
+    expect(existsSync(expected)).toBe(true)
+    writeFileSync(join(expected, 'agent-edit.txt'), 'persisted\n')
+
+    // Second invocation reuses the registered worktree; the edit survives.
+    const second = await main(['exec', '--repo', repo, '--worktree', 'ci', 'again'])
+    expect(second).toBe(0)
+    const opts2 = captured.exec.at(-1)!
+    expect(opts2.worktree).toMatchObject({ path: opts.worktree.path, branch: 'dst/ci', reused: true })
+    expect(readFileSync(join(expected, 'agent-edit.txt'), 'utf8')).toBe('persisted\n')
+    // The CLI never deletes the worktree after the run returns.
+    expect(existsSync(expected)).toBe(true)
+    const porcelain = execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })
+    expect(porcelain).toContain(expected)
+  })
+
+  it('generates a unique worktree slug for a bare -w and rejects non-git/invalid selections with exit 2', async () => {
+    const repo = join(home, 'repo')
+    const state = join(home, 'state')
+    process.env.XDG_STATE_HOME = state
+    initRepoAt(repo)
+    const generated = await main(['exec', '--repo', repo, '-w', '--json', 'hello'])
+    expect(generated).toBe(0)
+    const opts = captured.exec.at(-1)!
+    expect(opts.worktree.name).toMatch(/^wt-\d{8}-\d{6}-[0-9a-f]{4}$/)
+    expect(opts.worktree.branch).toBe(`dst/${opts.worktree.name}`)
+    expect(opts.worktree.reused).toBe(false)
+    expect(existsSync(opts.worktree.path)).toBe(true)
+
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const plain = join(home, 'plain')
+      mkdirSync(plain)
+      captured.exec.length = 0
+      expect(await main(['exec', '--repo', plain, '-w', 'ci', 'hello'])).toBe(2)
+      expect(error.mock.calls.flat().map(String).join('\n')).toMatch(/not inside a git work tree/)
+      error.mockClear()
+      expect(await main(['exec', '--repo', repo, '-w', 'bad/name', 'hello'])).toBe(2)
+      expect(error.mock.calls.flat().map(String).join('\n')).toMatch(/invalid worktree name/)
+      error.mockClear()
+      expect(await main(['setup', '-w', 'ci'])).toBe(2)
+      expect(error.mock.calls.flat().map(String).join('\n')).toMatch(/supported only for the interactive UI/)
+      expect(captured.exec).toHaveLength(0)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('documents --max-turns, --tools, --disallowed-tools and -w in --help', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(await main(['--help'])).toBe(0)
+      const usage = log.mock.calls.flat().map(String).join('\n')
+      expect(usage).toContain('--max-turns <n>')
+      expect(usage).toContain('--tools <list>')
+      expect(usage).toContain('--disallowed-tools <list>')
+      expect(usage).toContain('-w, --worktree [name]')
+      expect(usage).toContain('status max_turns')
     } finally {
       log.mockRestore()
     }

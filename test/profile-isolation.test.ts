@@ -429,6 +429,7 @@ describe('core isolation: the core never knows Flare', () => {
     'core/clipboard.ts',
     'core/session.ts',
     'core/export.ts',
+    'core/worktree.ts',
   ]
 
   it('imports nothing from src/profiles/flare/ in the core renderer, controller or command/tool modules', () => {

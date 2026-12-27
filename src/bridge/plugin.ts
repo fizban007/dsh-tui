@@ -29,6 +29,7 @@ import {
 import { forkStoredSession } from './fork.js'
 import { resolveSetPermissionRequest, setSessionPermission } from './permission.js'
 import { renameSessionTitle } from './rename.js'
+import { filterSessionTools } from './tool-filter.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
 import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
@@ -203,6 +204,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionHistory: return this.sessionHistory(params)
       case BRIDGE_METHODS.sessionContext: return await this.sessionContext(params)
       case BRIDGE_METHODS.sessionRename: return await this.renameSession(params)
+      case BRIDGE_METHODS.sessionToolFilter: return await this.toolFilterSession(params)
       case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
@@ -263,6 +265,18 @@ class BridgeServer extends BaseServer {
       sessionFor: async (id: string) => (await this.ensureRecord(id)).handle.agent.session,
       onRenamed: (id: string) => { sessionDetailCache.delete(id) },
     })
+  }
+
+  /**
+   * `session/tool-filter`: mask inherited tools for one live session through the agent's
+   * scoped `ctx.tools.restrict`. Fails closed before the restriction when a requested name
+   * is not currently available or the allow/deny spec is contradictory.
+   */
+  private async toolFilterSession(params: any): Promise<any> {
+    return await filterSessionTools({
+      tools: this.service('tools'),
+      agentFor: async (sessionId: string) => (await this.ensureRecord(sessionId)).handle.agent,
+    }, params)
   }
 
   /** Resolve a Cordis service without tripping its inject guard when the service is absent. */

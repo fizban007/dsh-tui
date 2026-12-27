@@ -77,16 +77,20 @@ dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
 dst --resume [id-or-title]        # resume by exact id, id prefix, or title; no arg opens the picker
+dst -w [name]                     # start the TUI in a git worktree (branch dst/<name>)
 dst exec "Summarize src/cli.ts"   # run one headless turn (final answer on stdout only)
+dst exec -w [name] "task"         # headless run inside a git worktree
 dst probe [-p <name>]             # inspect route, capabilities, overlay, and diagnostics
 dst doctor [--json]               # offline diagnostics for Node, dsh, profiles, git, terminal, overlayfs
 dst raw [--yes] "prompt"          # protocol debugger: print raw JSON-RPC notifications
 dst --version                     # print version
 ```
 
-Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id-or-title]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id-or-title]`, `-w`/`--worktree [name]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
 `--resume <id-or-title>` resolves in order: exact session id, unique id prefix (at least 6 characters), exact normalized title (`fix-login-bug` matches `Fix login bug`), then unique normalized title substring. Ambiguous or missing matches fail cleanly with the candidate list (`<short-id>  <title>`) instead of guessing. `dst doctor` runs entirely offline (no network, bridge startup or dsh child except `dsh --version`/`git --version`) and prints `ok`/`warn`/`fail` checks with actionable hints; `--json` returns `{ ok, checks }`.
+
+`-w` / `--worktree [name]` resolves the base repository from `--cwd`/`--repo` (or the current directory), creates or reuses a worktree at `$XDG_STATE_HOME/dsh-tui/worktrees/<repoSlug>/<name>` on branch `dst/<name>`, and switches the session's effective working directory to it. An explicit name must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` with no `..`; omitting the name generates `wt-<yyyymmdd-hhmmss>-<4hex>` (use `--` before a prompt, e.g. `dst exec -w -- "fix tests"`, when leaving the name out). Existing registered worktrees are reused; branch or path collisions fail with a clear error; non-git directories exit `2`. Worktrees are never auto-deleted on exit. In the TUI the path and branch appear as a startup notice; `dst exec` prints them on stderr.
 
 Flare profile overrides: `--url <url>` (`llm-flare.baseURL`), `--allow-unsafe` (`flare-agent.allowUnsafe`), `--no-agents-md` (`flare-agent.loadAgentsMd: false`).
 
@@ -111,16 +115,23 @@ dst exec -c --permission workspace-write --add-dir /path/to/shared --timeout 2m 
 dst exec -p flare --output-json "Return {ok, summary}"
 dst exec -p flare --output-schema schema.json "Extract findings"
 dst exec -p flare --output-lark grammar.lark "Emit structured report"
+
+# CI guardrails and isolated checkouts:
+dst exec -p flare --tools scout,audit --max-turns 8 "Audit src/ for race conditions"
+dst exec -p flare --disallowed-tools modify "Read-only triage"
+dst exec -w ci-check --permission workspace-write "Fix the failing tests"
 ```
 
 Key `dst exec` flags:
 - **Inputs:** positional `<prompt...>`, piped stdin or `-`, `--prompt-file <path>`, repeatable `--image <path>` (PNG/JPEG/WebP/GIF magic-byte verified).
 - **Sessions & permissions:** `--resume <id-or-title>`, `-c`/`--continue`, `--permission <preset>`, repeatable `--add-dir <dir>` (merged into `sandbox-policy` writable roots), `--max-tokens <n>`, `--timeout <duration>`, `--allow-truncated`, `--yes` (auto-approve SDK `approval/request`), `--allow-unsafe` (Flare safety bypass), `--allow-denied` (do not fail on denied approvals).
+- **CI guardrails:** `--max-turns <n>` (positive integer; cancels the turn when an assistant/model step beyond `n` is attempted, emits `status: "max_turns"`, prints a stderr diagnostic, exits `1`, or `0` with `--allow-truncated`), repeatable comma-separated `--tools <list>` and `--disallowed-tools <list>` (applied through the capability-gated `session/tool-filter` bridge verb to the live agent on both DSH and Flare profiles; effective set is `allowed \ disallowed`; empty names/contradictory allow+deny exit `2`; stock servers or bridges without the verb fail closed with exit `2` before `session/query`), and `-w`/`--worktree [name]` (git worktree path/branch reported on stderr, reuse on repeat, never deleted).
 - **Output:** `--output-format text|json|ndjson` (`--json` aliases `ndjson`), `--include-deltas` (stream `reasoning_delta`/`text_delta` in `ndjson`), `--verbose` / `--show-thinking` / `--print-session-id` (stderr diagnostics in `text` mode). In `ndjson`, non-`final` events are secret-redacted and bounded (8 KiB/field, 32 KiB/line) while terminal `final.text` stays lossless; `json`/`ndjson` emit structured `{ type: "error" }` JSON on stdout even for CLI or pre-connect failures.
-- **Exit codes:** `0` clean completion · `1` runtime/turn error, truncated output, or denied approval · `2` usage/validation error or unsupported profile constraint · `124` timeout · `129` `SIGHUP` · `130` `SIGINT` · `143` `SIGTERM`.
+- **Exit codes:** `0` clean completion (`--allow-truncated` makes truncated/max-turns exits `0`) · `1` runtime/turn error, truncated output, max-turns cap, or denied approval · `2` usage/validation error, contradictory/unsupported tool filter, or unsupported profile constraint · `124` timeout · `129` `SIGHUP` · `130` `SIGINT` · `143` `SIGTERM`.
 
 ## Features
 
+- **Optional git worktrees** (`-w [name]` / `--worktree [name]`): thin `git worktree add` wrapper under `$XDG_STATE_HOME/dsh-tui/worktrees/<repoSlug>/<name>` on branch `dst/<name>`, reusable and never auto-deleted, for both the interactive TUI and `dst exec`.
 - **Fullscreen & `--inline` modes** with full CommonMark/GFM streaming Markdown, clickable OSC 8 links, 14 built-in themes + `ansi` terminal-native mode + custom `[themes.<name>]` overrides (filterable live-preview `/theme` picker with startup `OSC 11 + DA1` background detection), configurable layout knobs in `/config` (`freehand` vs `spineless` rail, timeline rail, banner, density, minimal footer), and responsive narrow-terminal footer degradation.
 - **Coding-loop ergonomics:**
   - `!cmd` local shell passthrough (foldable transcript card, `Esc` cancel, never sent to the model)

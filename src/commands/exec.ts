@@ -4,6 +4,7 @@ import { basename, resolve as resolvePath } from 'node:path'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
 import { createStreamingSecretRedactor, effectiveSecretValues, redactSecrets, type StreamingSecretRedactor } from '../core/redact.js'
+import type { WorktreeInfo } from '../core/worktree.js'
 import { connect, connectAbortedError } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
 import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
@@ -278,6 +279,66 @@ export function parseExecPermission(raw: string): string {
   const preset = String(raw ?? '').trim()
   if (preset.length === 0) throw new ExecUsageError('--permission needs a preset name (e.g. read-only, workspace-write, danger-full-access)')
   return preset
+}
+
+/**
+ * Parse `--max-turns <n>`: a positive safe integer. Zero, negative, fractional, empty and
+ * non-numeric values are usage errors raised before `dsh` spawns.
+ */
+export function parseExecMaxTurns(raw: string): number {
+  const trimmed = String(raw ?? '').trim()
+  const value = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ExecUsageError(`--max-turns needs a positive integer (got ${JSON.stringify(String(raw ?? ''))})`)
+  }
+  return value
+}
+
+/** One tool name as accepted by `--tools`/`--disallowed-tools`. */
+const EXEC_TOOL_NAME_PATTERN = /^[A-Za-z0-9_.:-]+$/
+
+/**
+ * Parse a repeatable comma-separated tool list (`--tools scout,audit --tools modify`).
+ * Every entry is trimmed, duplicated names are removed and empty entries are rejected with
+ * a usage error rather than silently ignored. `undefined` (flag absent) stays `undefined`.
+ */
+export function parseExecToolList(
+  raw: string | readonly string[] | undefined,
+  flag = '--tools',
+): string[] | undefined {
+  if (raw === undefined) return undefined
+  const entries = typeof raw === 'string' ? [raw] : [...raw]
+  if (entries.length === 0) throw new ExecUsageError(`${flag} needs at least one tool name`)
+  const names: string[] = []
+  for (const entry of entries) {
+    if (typeof entry !== 'string') throw new ExecUsageError(`${flag} needs a comma-separated list of tool names`)
+    const parts = entry.split(',')
+    for (const part of parts) {
+      const name = part.trim()
+      if (name.length === 0) {
+        throw new ExecUsageError(`${flag} contains an empty tool name (use a comma-separated list like scout,audit)`)
+      }
+      if (!EXEC_TOOL_NAME_PATTERN.test(name)) {
+        throw new ExecUsageError(`${flag} has an invalid tool name ${JSON.stringify(name)}`)
+      }
+      if (!names.includes(name)) names.push(name)
+    }
+  }
+  if (names.length === 0) throw new ExecUsageError(`${flag} needs at least one tool name`)
+  return names
+}
+
+/**
+ * Refuse a contradictory `--tools`/`--disallowed-tools` pair: a non-empty allow list whose
+ * every member is also denied leaves no tool to call. An explicit empty allow list is a
+ * separate (direct-RPC) case; a deny-only list that removes every tool is allowed.
+ */
+export function assertExecToolFilter(tools: readonly string[] | undefined, disallowed: readonly string[] | undefined): void {
+  if (tools === undefined || disallowed === undefined || tools.length === 0) return
+  const allowed = tools.filter(name => !disallowed.includes(name))
+  if (allowed.length === 0) {
+    throw new ExecUsageError('--tools and --disallowed-tools leave no tools (contradictory tool filter)')
+  }
 }
 
 // ---- native structured output (`--output-json` / `--output-schema` / `--output-lark`) ----------- //
@@ -736,8 +797,16 @@ export interface ExecOptions {
   yes?: boolean
   /** `--allow-denied`: a denied approval no longer fails a completed turn. */
   allowDenied?: boolean
-  /** `--allow-truncated`: treat a token-limited answer as success (same as `dst raw`). */
+  /** `--allow-truncated`: treat a token-limited or max-turns-capped answer as success. */
   allowTruncated?: boolean
+  /** `--max-turns <n>`: hard cap on assistant/model rounds; exceeding it cancels the turn. */
+  maxTurns?: number
+  /** `--tools <list>`: allowlist forwarded to the capability-gated `session/tool-filter` bridge verb. */
+  tools?: readonly string[]
+  /** `--disallowed-tools <list>`: denylist forwarded to `session/tool-filter`. */
+  disallowedTools?: readonly string[]
+  /** Resolved `-w/--worktree` selection, reported on stderr; the target cwd is already the worktree. */
+  worktree?: WorktreeInfo
   /** `--verbose`: stream tool/reasoning progress lines to stderr. */
   verbose?: boolean
   /** `--show-thinking`: stream reasoning deltas to stderr. */
@@ -772,7 +841,7 @@ interface ExecTurnState {
 }
 
 /** The outcome of one run, before the stdout epilogue turns it into text / JSON / NDJSON. */
-export type ExecStatus = 'ok' | 'denied' | 'truncated' | 'timeout' | 'aborted' | 'error'
+export type ExecStatus = 'ok' | 'denied' | 'truncated' | 'max_turns' | 'timeout' | 'aborted' | 'error'
 
 interface ExecOutcome {
   exitCode: number
@@ -837,9 +906,10 @@ interface RunExecScope {
 /**
  * Run one headless turn and return the process exit code.
  *
- * Exit codes: `0` complete success, `1` runtime / turn / denial / incomplete error, `124`
- * timeout, `129` SIGHUP, `130` SIGINT, `143` SIGTERM. (Usage and input errors are `2` and
- * are raised by `main` before this ever runs.)
+ * Exit codes: `0` complete success (or `--allow-truncated` on a truncated/max-turns turn),
+ * `1` runtime / turn / denial / incomplete / truncated / max-turns error, `2` usage or an
+ * unenforceable filter/answer-format request, `124` timeout, `129` SIGHUP, `130` SIGINT,
+ * `143` SIGTERM. (Usage and input errors are `2` and are raised by `main` before this ever runs.)
  *
  * Stdout by `outputFormat`: `text` writes only the final assistant answer (trailing newline
  * when non-empty); `json` writes one `{ type: 'result', … }` summary object (or one
@@ -864,6 +934,10 @@ export async function runExec(options: ExecOptions): Promise<number> {
     secrets: () => secrets,
     setSecrets(values) { secrets = values },
     startedAt: Date.now(),
+  }
+
+  if (options.worktree !== undefined) {
+    scope.say(`exec: worktree ${options.worktree.reused ? 'reused' : 'created'} ${options.worktree.path} (branch ${options.worktree.branch})`)
   }
 
   const outcome = await runExecInner(options, scope)
@@ -967,6 +1041,23 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     errorCode: 'error',
     ...patch,
   })
+
+  if (options.maxTurns !== undefined) {
+    try {
+      parseExecMaxTurns(String(options.maxTurns))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      say(message)
+      return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'usage' })
+    }
+  }
+
+  const toolFilterRequested = options.tools !== undefined || options.disallowedTools !== undefined
+  if (toolFilterRequested && options.mode === 'stock') {
+    const message = 'exec: --tools/--disallowed-tools require the dsh-tui bridge (the stock sdk-jsonrpc-server cannot enforce tool filters)'
+    say(message)
+    return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'tool_filter' })
+  }
 
   // ---- signals, timeout & setup abort (armed BEFORE `connect()`) ---------------------------- //
   // Node does not run `process.on('exit')` on an uncaught SIGINT/SIGTERM/SIGHUP, and a slow
@@ -1123,6 +1214,18 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     }
   }
 
+  if (toolFilterRequested) {
+    const advertised = (connection.capabilities as { dshTui?: { methods?: unknown } } | undefined)?.dshTui?.methods
+    const methods = Array.isArray(advertised) ? advertised.filter((m): m is string => typeof m === 'string') : []
+    if (!methods.includes(BRIDGE_METHODS.sessionToolFilter)) {
+      const message = 'exec: --tools/--disallowed-tools require a bridge advertising session/tool-filter (this server/profile cannot enforce a tool filter)'
+      say(message)
+      detachSignals()
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'tool_filter' })
+    }
+  }
+
   // Profile-owned NDJSON events (Flare worker forks, DST subagents): the core exec runner
   // knows no profile's notification names, so the active profile — resolved capability-first
   // exactly as the TUI resolves it — supplies a per-run translator.
@@ -1164,6 +1267,19 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     sawAssistantMessage: false,
     lastReason: undefined,
     completed: undefined,
+  }
+  const maxTurnsLimit = options.maxTurns
+  let stepsStarted = 0
+  let assistantRounds = 0
+  let maxTurnsHit = false
+  let maxTurnsMessage: string | undefined
+  const triggerMaxTurns = (round: number): void => {
+    if (maxTurnsHit || maxTurnsLimit === undefined || interruptedSignal !== undefined || timedOut) return
+    maxTurnsHit = true
+    maxTurnsMessage = `exec: --max-turns ${maxTurnsLimit} reached at round ${round} — the turn was cancelled`
+    say(maxTurnsMessage)
+    cancelTurn()
+    finishTurn()
   }
   /**
    * Per-stream secret redactors for `--include-deltas` (v0.6.4 H05): a credential split across
@@ -1402,6 +1518,33 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   const startOutcome = await startSession()
   if (startOutcome !== undefined) return startOutcome
 
+  // Apply the capability-gated tool filter before prompt 1: a profile whose bridge
+  // advertises session/tool-filter validated and installs the restriction on the live
+  // agent (DSH and Flare alike). Any failure fails closed; no prompt is sent.
+  if (toolFilterRequested) {
+    try {
+      const filter: Record<string, unknown> = { sessionId }
+      if (options.tools !== undefined) filter.allow = [...options.tools]
+      if (options.disallowedTools !== undefined) filter.deny = [...options.disallowedTools]
+      const applied = await client.request(BRIDGE_METHODS.sessionToolFilter, filter, { signal: setupAbort.signal }) as { tools?: unknown }
+      const allowed = Array.isArray(applied?.tools)
+        ? applied.tools.filter((name): name is string => typeof name === 'string')
+        : undefined
+      if (allowed === undefined) throw new Error('the bridge returned no tools list')
+      if (verbose) say(`exec: tools ${allowed.length === 0 ? '(none)' : allowed.join(', ')}`)
+    } catch (error) {
+      const aborted = await abortedSetupOutcome()
+      if (aborted !== undefined) return aborted
+      const message = `exec: cannot enforce tool filter: ${errorMessage(error)}`
+      say(message)
+      detachSignals()
+      await closeQuietly(connection)
+      return baseOutcome({ exitCode: 2, status: 'error', ...startedFields(), error: message, errorCode: 'tool_filter' })
+    }
+    const filterAborted = await abortedSetupOutcome()
+    if (filterAborted !== undefined) return filterAborted
+  }
+
   // Apply the native answer format before prompt 1: the capability was checked right after
   // connecting, so this verb is advertised and the provider stores the format for the session
   // (it rides every following turn's `StartTurn` as `answer_constraint` plus a `[OUTPUT
@@ -1490,12 +1633,27 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
           break
         }
         case 'step/start': {
+          if (maxTurnsLimit !== undefined) {
+            stepsStarted += 1
+            if (stepsStarted > maxTurnsLimit) {
+              triggerMaxTurns(stepsStarted)
+              break
+            }
+          }
           const turn = numberField(data.turn)
           const step = numberField(data.step ?? data.round)
           emitEvent({ type: 'step_started', ...(turn === undefined ? {} : { turn }), ...(step === undefined ? {} : { step }) })
           break
         }
         case 'assistant/message': {
+          if (maxTurnsHit) break
+          if (maxTurnsLimit !== undefined) {
+            assistantRounds += 1
+            if (assistantRounds > maxTurnsLimit) {
+              triggerMaxTurns(assistantRounds)
+              break
+            }
+          }
           const blocks = Array.isArray(data.message?.content) ? data.message.content as Array<Record<string, any>> : []
           turnState.sawAssistantMessage = true
           turnState.lastText = blocks
@@ -1658,6 +1816,31 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     durationMs: Math.max(0, Date.now() - scope.startedAt),
   })
 
+  const currentTurnResult = (): { text: string; finishReason: string | undefined } => {
+    const text = turnState.completed?.finalResponse !== undefined
+      ? turnState.completed.finalResponse
+      : (turnState.sawAssistantMessage ? turnState.lastText : turnState.streamedText)
+    return { text, finishReason: turnState.completed?.finishReason ?? turnState.lastReason }
+  }
+
+  const maxTurnsOutcome = async (hadTurn: boolean): Promise<ExecOutcome> => {
+    await finishCancel(cancelRequest, connection)
+    // Deterministic max-turns outcome: report the partial answer accepted within the cap,
+    // with no provider finishReason (events arriving after the cap was hit are not trusted
+    // to describe a completed turn).
+    const partialText = turnState.sawAssistantMessage ? turnState.lastText : turnState.streamedText
+    const fields: Partial<ExecOutcome> = {
+      ...outcomeFields(),
+      hadTurn,
+      text: partialText,
+    }
+    const message = maxTurnsMessage ?? `exec: --max-turns ${String(options.maxTurns)} reached — the turn was cancelled`
+    if (options.allowTruncated === true) {
+      return baseOutcome({ exitCode: 0, status: 'max_turns', ...fields, errorCode: 'max_turns' })
+    }
+    return baseOutcome({ exitCode: 1, status: 'max_turns', ...fields, error: message, errorCode: 'max_turns' })
+  }
+
   // A signal (or the timeout) that landed during the last setup awaits must stop the run
   // before the prompt ever reaches the server.
   const preQueryAborted = await abortedSetupOutcome()
@@ -1692,6 +1875,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
           ...outcomeFields(), error: 'exec: timed out — the turn was cancelled', errorCode: 'timeout',
         })
       }
+      if (maxTurnsHit) return await maxTurnsOutcome(querySent)
       if (childExited !== undefined) {
         const message = `exec failed: dsh child exited (${childExited}) before the turn completed`
         say(message)
@@ -1738,6 +1922,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
         ...outcomeFields(), error: 'exec: timed out — the turn was cancelled', errorCode: 'timeout',
       })
     }
+    if (maxTurnsHit) return await maxTurnsOutcome(true)
     if (childExited !== undefined) {
       const message = `exec failed: dsh child exited (${childExited}) before the turn completed`
       say(message)
@@ -1749,10 +1934,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       return baseOutcome({ exitCode: 1, status: 'error', hadTurn: true, ...outcomeFields(), error: message, errorCode: 'agent_error' })
     }
 
-    const finalText = turnState.completed?.finalResponse !== undefined
-      ? turnState.completed.finalResponse
-      : (turnState.sawAssistantMessage ? turnState.lastText : turnState.streamedText)
-    const finishReason = turnState.completed?.finishReason ?? turnState.lastReason
+    const { text: finalText, finishReason } = currentTurnResult()
     const finished = (): Partial<ExecOutcome> => ({
       ...outcomeFields(),
       hadTurn: true,

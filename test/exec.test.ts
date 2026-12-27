@@ -1,13 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ExecUsageError, FLARE_ANSWER_FORMAT_METHOD, MAX_EXEC_ANSWER_FORMAT_BYTES, MAX_EXEC_FIELD_BYTES, MAX_EXEC_IMAGE_BYTES,
   MAX_EXEC_IMAGE_BYTES as IMAGE_CAP, MAX_EXEC_LINE_BYTES, MAX_EXEC_DEPTH, MAX_EXEC_TIMEOUT_MS, assertExecAnswerFormatExclusive,
-  assertExecOutputSchemaStdinFree, detectImageMimeType, encodeExecEventLine, encodeExecFinalLine, execErrorRecord,
-  loadExecAnswerFormat, loadExecImage, loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission,
-  parseExecTimeout, promptReadsStdin, resolveExecPrompt, runExec,
+  assertExecOutputSchemaStdinFree, assertExecToolFilter, detectImageMimeType, encodeExecEventLine, encodeExecFinalLine, execErrorRecord,
+  loadExecAnswerFormat, loadExecImage, loadExecImages, parseExecIncludeDeltas, parseExecMaxTurns, parseExecOutputFormat,
+  parseExecPermission, parseExecTimeout, parseExecToolList, promptReadsStdin, resolveExecPrompt, runExec,
 } from '../src/commands/exec.js'
 import type { Connection } from '../src/dsh/connection.js'
 import type { ResolvedTarget } from '../src/types.js'
@@ -2035,5 +2035,241 @@ describe('dst exec boot deadline, signals and query abort (v0.6.4 M04/M05/L04)',
     const record = JSON.parse(result.out.trim()) as Record<string, any>
     expect(record).toMatchObject({ type: 'result', version: 1, status: 'timeout', text: '' })
     expect(record.error).toContain('exec: timed out')
+  })
+})
+
+
+describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () => {
+  const jsonLines = (out: string): Array<Record<string, any>> =>
+    out.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as Record<string, any>)
+
+  it('validates --max-turns as a positive integer and parses/rejects tool lists', () => {
+    expect(parseExecMaxTurns('1')).toBe(1)
+    expect(parseExecMaxTurns(' 42 ')).toBe(42)
+    for (const bad of ['0', '-1', '1.5', 'abc', '', '  ', '99999999999999999999']) {
+      expect(() => parseExecMaxTurns(bad), bad).toThrow(ExecUsageError)
+      expect(() => parseExecMaxTurns(bad), bad).toThrow(/--max-turns needs a positive integer/)
+    }
+    expect(parseExecToolList('scout, audit,scout', '--tools')).toEqual(['scout', 'audit'])
+    expect(parseExecToolList(['read,write', 'scout'], '--tools')).toEqual(['read', 'write', 'scout'])
+    expect(parseExecToolList(undefined, '--tools')).toBeUndefined()
+    for (const bad of ['', ' ', ',', 'scout,', ',audit', 'scout,,audit', 'bad tool']) {
+      expect(() => parseExecToolList(bad, '--tools'), bad).toThrow(ExecUsageError)
+    }
+    expect(() => parseExecToolList([], '--tools')).toThrow(ExecUsageError)
+    // allow and allow\deny are compatible; a non-empty allow fully removed by deny is not.
+    expect(() => assertExecToolFilter(['scout', 'audit'], ['modify'])).not.toThrow()
+    expect(() => assertExecToolFilter(['scout', 'audit'], ['audit'])).not.toThrow()
+    expect(() => assertExecToolFilter(undefined, ['modify'])).not.toThrow()
+    expect(() => assertExecToolFilter(['scout'], ['scout'])).toThrow(/contradictory tool filter/)
+    expect(() => assertExecToolFilter(['scout', 'audit'], ['scout', 'audit'])).toThrow(/contradictory tool filter/)
+  })
+
+  it('cancels a runaway assistant-message loop at the --max-turns cap and reports max_turns', async () => {
+    const runScenario = async (extra: Record<string, unknown>) => {
+      let sid = ''
+      let cancels = 0
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return { kind: 'prompt' } },
+        'session/cancel': () => { cancels += 1; return {} },
+        'session/wait': () => {
+          const e = events(fake, () => sid)
+          e.assistant('round one')
+          e.assistant('round two')
+          e.assistant('round three')
+          e.turnEnd('completed')
+          return {}
+        },
+      })
+      const result = await captureRun(() => runExec({
+        target: target(), mode: 'bridge', prompt: 'loop forever', connect: async () => fake.connection,
+        ...extra,
+      } as Parameters<typeof runExec>[0]))
+      return { result, cancels, fake }
+    }
+
+    const capped = await runScenario({ maxTurns: 2 })
+    expect(capped.result.code).toBe(1)
+    expect(capped.result.out).toBe('round two\n')
+    expect(capped.result.err).toContain('--max-turns 2 reached at round 3')
+    expect(capped.cancels).toBeGreaterThanOrEqual(1)
+    expect(capped.fake.calls.filter(([method]) => method === 'session/query')).toHaveLength(1)
+
+    const json = await runScenario({ maxTurns: 2, outputFormat: 'json' })
+    expect(json.result.code).toBe(1)
+    const record = jsonLines(json.result.out)[0]!
+    expect(record).toMatchObject({
+      type: 'result', version: 1, status: 'max_turns', finishReason: null, text: 'round two',
+    })
+    expect(record.error).toContain('--max-turns 2')
+
+    const allowed = await runScenario({ maxTurns: 2, allowTruncated: true })
+    expect(allowed.result.code).toBe(0)
+    expect(allowed.result.out).toBe('round two\n')
+    expect(allowed.result.err).toContain('--max-turns 2')
+
+    const allowedJson = await runScenario({ maxTurns: 2, allowTruncated: true, outputFormat: 'json' })
+    const allowedRecord = jsonLines(allowedJson.result.out)[0]!
+    expect(allowedRecord).toMatchObject({ type: 'result', status: 'max_turns', text: 'round two' })
+    expect('error' in allowedRecord).toBe(false)
+
+    // Exactly n rounds and a completed turn is success, not an off-by-one cap.
+    const exact = await captureRun(async () => {
+      let sid = ''
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return {} },
+        'session/wait': () => {
+          const e = events(fake, () => sid)
+          e.assistant('one')
+          e.assistant('two')
+          e.turnEnd('completed')
+          return {}
+        },
+      })
+      return await runExec({
+        target: target(), mode: 'bridge', prompt: 'two steps', maxTurns: 2, connect: async () => fake.connection,
+      })
+    })
+    expect(exact.code).toBe(0)
+    expect(exact.out).toBe('two\n')
+  })
+
+  it('cancels when DSH attempts a step beyond --max-turns (step/start event path)', async () => {
+    let sid = ''
+    let cancels = 0
+    let fake!: Fake
+    fake = fakeFor({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/cancel': () => { cancels += 1; return {} },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        const step = (n: number) => fake.notify('session.event', {
+          sessionId: sid, event: { type: 'step/start', data: { turn: 1, step: n } },
+        })
+        step(1)
+        e.assistant('step one')
+        e.toolCall('scout', '{}')
+        e.toolResult('scout', 'ok')
+        step(2)
+        e.assistant('step two')
+        e.toolCall('scout', '{}')
+        e.toolResult('scout', 'ok')
+        step(3)
+        return {}
+      },
+    })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'loop tools', maxTurns: 2, connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(1)
+    expect(result.out).toBe('step two\n')
+    expect(result.err).toContain('--max-turns 2 reached at round 3')
+    expect(cancels).toBeGreaterThanOrEqual(1)
+  })
+
+  it('applies --tools/--disallowed-tools through session/tool-filter before session/query', async () => {
+    let sid = ''
+    let filteredParams: any
+    let fake!: Fake
+    fake = makeFakeConnection({
+      'session/query': (params) => { sid = params.sessionId; return {} },
+      'session/tool-filter': (params) => {
+        filteredParams = params
+        return { tools: ['scout', 'audit'], available: ['scout', 'audit', 'modify'] }
+      },
+      'session/wait': () => {
+        const e = events(fake, () => sid)
+        e.assistant('read-only audit complete')
+        e.turnEnd('completed')
+        return {}
+      },
+    }, { target: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
+    const result = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'audit', tools: ['scout', 'audit'], disallowedTools: ['modify'],
+      connect: async () => fake.connection,
+    }))
+    expect(result.code).toBe(0)
+    expect(result.out).toBe('read-only audit complete\n')
+    expect(result.err).toBe('')
+    expect(filteredParams).toEqual({ sessionId: sid, allow: ['scout', 'audit'], deny: ['modify'] })
+    const methods = fake.calls.map(([method]) => method)
+    // The filter was called first; the query came after it.
+    expect(methods.indexOf('session/tool-filter')).toBeLessThan(methods.indexOf('session/query'))
+  })
+
+  it('fails closed before querying when tool filtering is unsupported, stock, or rejected', async () => {
+    // Bridge without session/tool-filter advertised.
+    const noCapability = fakeFor({
+      'session/query': () => { throw new Error('query must not run') },
+      'session/wait': () => ({}),
+    })
+    const unsupported = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', tools: ['scout'], connect: async () => noCapability.connection,
+    }))
+    expect(unsupported.code).toBe(2)
+    expect(unsupported.out).toBe('')
+    expect(unsupported.err).toContain('session/tool-filter')
+    expect(noCapability.calls.some(([method]) => method === 'session/query')).toBe(false)
+
+    // Stock server: rejected before connect even runs.
+    let connected = false
+    const stock = await captureRun(() => runExec({
+      target: target(), mode: 'stock', prompt: 'hi', disallowedTools: ['modify'],
+      connect: async () => { connected = true; return noCapability.connection },
+    }))
+    expect(stock.code).toBe(2)
+    expect(stock.err).toContain('stock sdk-jsonrpc-server cannot enforce tool filters')
+    expect(connected).toBe(false)
+
+    // Bridge rejects an unknown/contradictory filter: exit 2, no query, structured error.
+    const rejecting = makeFakeConnection({
+      'session/tool-filter': () => { throw new Error('session/tool-filter allow names unknown tool "bogus"') },
+      'session/query': () => { throw new Error('query must not run') },
+    }, { target: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
+    const rejected = await captureRun(() => runExec({
+      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'json', tools: ['bogus'],
+      connect: async () => rejecting.connection,
+    }))
+    expect(rejected.code).toBe(2)
+    const errorRecord = jsonLines(rejected.out)[0]!
+    expect(errorRecord).toMatchObject({ type: 'error', version: 1, exitCode: 2, code: 'tool_filter' })
+    expect(String(errorRecord.message)).toContain('unknown tool "bogus"')
+    expect(rejected.err).toContain('cannot enforce tool filter')
+    expect(rejecting.calls.some(([method]) => method === 'session/query')).toBe(false)
+  })
+
+  it('reports a resolved worktree on stderr and never deletes its directory', async () => {
+    const dir = scratch()
+    mkdirSync(dir, { recursive: true })
+    const marker = join(dir, 'agent-edit.txt')
+    writeFileSync(marker, 'keep me\n')
+    try {
+      let sid = ''
+      let fake!: Fake
+      fake = fakeFor({
+        'session/query': (params) => { sid = params.sessionId; return {} },
+        'session/wait': () => {
+          const e = events(fake, () => sid)
+          e.assistant('worktree answer')
+          e.turnEnd('completed')
+          return {}
+        },
+      })
+      const result = await captureRun(() => runExec({
+        target: target(dir), mode: 'bridge', prompt: 'hi',
+        worktree: { path: dir, branch: 'dst/keep', name: 'keep', repoRoot: '/repo', reused: false },
+        connect: async () => fake.connection,
+      }))
+      expect(result.code).toBe(0)
+      expect(result.out).toBe('worktree answer\n')
+      expect(result.err).toContain(`worktree created ${dir}`)
+      expect(result.err).toContain('branch dst/keep')
+      expect(existsSync(marker)).toBe(true)
+      expect(readFileSync(marker, 'utf8')).toBe('keep me\n')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

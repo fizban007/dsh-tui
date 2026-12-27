@@ -181,6 +181,36 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     }
   })
 
+  it('shows the resolved worktree path and branch as a startup notice', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const worktree = {
+      path: '/state/dsh-tui/worktrees/repo/ci', branch: 'dst/ci', name: 'ci', repoRoot: '/repo', reused: false,
+    }
+    const run = runTui({
+      target,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      worktree,
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
+      expect(notices.some(item => (item as { text?: string }).text?.includes(`Worktree created: ${worktree.path} (branch dst/ci)`))).toBe(true)
+      const fake = makeFakeConnection({}, { target })
+      connection.resolve(fake.connection)
+      await waitFor(() => controller.getSnapshot().connecting !== true)
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
   it('starts the connection itself before the theme probe when cli.ts passed none', async () => {
     const restoreTty = stubTty()
     const order: string[] = []

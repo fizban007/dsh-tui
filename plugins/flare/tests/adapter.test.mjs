@@ -283,6 +283,24 @@ test('a turn offering no tools still sends an empty allowed tool list (F14)', as
   plain.adapter.close();
 });
 
+test('a tool subset from DSH declarations restricts the allowed trunk tools (CI read-only filter)', async () => {
+  const strict = { strict_tools: true, speculative_grammar_delivery: true, supports_vision: false };
+  const { adapter, starts } = strictCatalogAdapter(strict);
+  await drain(adapter.generate({
+    ...MAIN_TURN_INPUT,
+    tools: [
+      { name: 'scout', description: 's', parameters: {} },
+      { name: 'audit', description: 'a', parameters: {} },
+    ],
+  }));
+  assert.deepEqual(starts[0].tool_choice, {
+    mode: 'TOOL_CHOICE_ALLOWED',
+    allowed_tools: ['scout', 'audit'],
+    require_tool_call: false,
+  });
+  adapter.close();
+});
+
 test('capability refreshes notify observers once per fresh read', async () => {
   const adapter = new FlareAdapter(fakeContext, {
     provider: 'flare',

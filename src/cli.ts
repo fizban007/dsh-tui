@@ -24,7 +24,7 @@ enableCompileCache()
 const USAGE = `dst — a small, terminal-native TUI for the DeepSeek Harness
 
 Usage:
-  dst [tui] [options]                 interactive UI
+  dst [tui] [-w [name]] [options]      interactive UI
   dst probe [options]                 connect, report route/capabilities/diagnostics, exit
   dst raw [options] <prompt...>       send one prompt and print raw notifications
   dst exec [options] [prompt...]      headless one-shot: final answer on stdout, diagnostics on stderr
@@ -50,6 +50,9 @@ Options:
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
   --resume [id|title]   resume a session by id or title; with no argument, open the resume picker
+  -w, --worktree [name] run in a git worktree under $XDG_STATE_HOME/dsh-tui/worktrees/<repo>/<name>
+                        (branch dst/<name>; reuses an existing worktree, never deletes it; a
+                        name is generated when omitted; use -- before a prompt if omitting it)
   -V, --version         print the version
   --help                show this help
 
@@ -80,7 +83,11 @@ Exec options (dst exec):
   --permission <preset> permission preset applied before prompt 1 (read-only, workspace-write, danger-full-access)
   --yes                 auto-approve every approval request (allowed-once); distinct from --allow-unsafe
   --allow-denied        exit 0 even when an action was denied during the turn
-  --allow-truncated     exit 0 when the answer was truncated (length/max-tokens)
+  --allow-truncated     exit 0 when the answer was truncated or cut off by --max-turns
+  --max-turns <n>       cancel the turn after n assistant/model rounds (status max_turns; exit 1, or 0 with --allow-truncated)
+  --tools <list>        allow only these tools (comma-separated, repeatable; requires the bridge)
+  --disallowed-tools <list>  deny these tools (comma-separated, repeatable; requires the bridge)
+  -w, --worktree [name] run in a git worktree (branch dst/<name>; generated when omitted)
   --timeout <duration>  cancel the turn after 30s / 2m / 5000ms / plain seconds (exit 124)
   --verbose             stream tool and reasoning progress to stderr
   --show-thinking       stream reasoning to stderr
@@ -92,7 +99,8 @@ Exec options (dst exec):
   --output-schema <path|->  native structured output: constrain the answer to a JSON Schema object
   --output-lark <path>  native structured output: constrain the answer to a Lark grammar
                         (mutually exclusive; require a profile with native answer constraints, e.g. -p flare)
-  Exit codes: 0 success, 1 runtime/turn/denial/incomplete, 2 usage, 124 timeout, 129/130/143 signals
+  Exit codes: 0 success (or --allow-truncated on truncated/max-turns), 1 runtime/turn/denial/incomplete/truncated/max-turns,
+              2 usage/unsupported filter, 124 timeout, 129/130/143 signals
 
 Flare profile options:
   --allow-unsafe        auto-approve flagged flare actions (flare-agent.allowUnsafe)
@@ -207,7 +215,7 @@ const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update', '
 const VALUE_FLAGS = new Set([
   '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
   '--url', '--flare-url', '--only', '--ref', '--repo',
-  '--add-dir', '--max-tokens',
+  '--add-dir', '--max-tokens', '--max-turns', '--tools', '--disallowed-tools',
   '--prompt-file', '--image', '--permission', '--timeout', '--output-format',
   '--output-schema', '--output-lark',
 ])
@@ -251,6 +259,9 @@ const CLI_OPTIONS = {
   repo: { type: 'string' },
   'add-dir': { type: 'string', multiple: true },
   'max-tokens': { type: 'string' },
+  'max-turns': { type: 'string' },
+  tools: { type: 'string', multiple: true },
+  'disallowed-tools': { type: 'string', multiple: true },
   'prompt-file': { type: 'string' },
   image: { type: 'string', multiple: true },
   permission: { type: 'string' },
@@ -392,13 +403,91 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
   return { args, ...(resumeId === undefined ? {} : { resumeId }), resumePicker }
 }
 
+export interface ExtractedWorktree {
+  args: string[]
+  worktree?: { name?: string }
+}
+
+/**
+ * Extract the optional `-w` / `--worktree [name]` selection before `parseArgs`.
+ *
+ * Like `--resume`, the name is optional: a following non-flag token that is not a subcommand
+ * is taken as the name; otherwise the name is generated later. `--worktree=name` works too.
+ * Everything from `--` onward, and everything after a `raw`/`exec` prompt begins, passes
+ * through verbatim (a prompt that mentions `-w` is prompt text). `--resume` and its value
+ * stay attached as an option pair so extractResume still sees them.
+ */
+export function extractWorktree(argv: string[]): ExtractedWorktree {
+  const args: string[] = []
+  let worktree: { name?: string } | undefined
+  let subcommand: string | undefined
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index] ?? ''
+    if (arg === '--') {
+      args.push(...argv.slice(index))
+      break
+    }
+    if ((subcommand === 'raw' || subcommand === 'exec') && (arg === '-' || !arg.startsWith('-'))) {
+      args.push(...argv.slice(index))
+      break
+    }
+    if (arg === '-w' || arg === '--worktree') {
+      const next = argv[index + 1]
+      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+        worktree = { name: next }
+        index++
+      } else {
+        worktree = {}
+      }
+      continue
+    }
+    if (arg.startsWith('--worktree=')) {
+      const value = arg.slice('--worktree='.length)
+      worktree = value.length > 0 ? { name: value } : {}
+      continue
+    }
+    if (arg.startsWith('-w=')) {
+      const value = arg.slice('-w='.length)
+      worktree = value.length > 0 ? { name: value } : {}
+      continue
+    }
+    // `--resume` is extracted in a second pass; keep its optional value attached here so it
+    // is not mistaken for the subcommand or the start of a raw/exec prompt.
+    if (arg === '--resume') {
+      args.push(arg)
+      const next = argv[index + 1]
+      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+        args.push(next)
+        index++
+      }
+      continue
+    }
+    if (arg.startsWith('--resume=')) {
+      args.push(arg)
+      continue
+    }
+    args.push(arg)
+    if (VALUE_FLAGS.has(arg)) {
+      const value = argv[index + 1]
+      if (value !== undefined) {
+        args.push(value)
+        index++
+      }
+      continue
+    }
+    if (subcommand === undefined && !arg.startsWith('-')) subcommand = arg
+  }
+  return { args, ...(worktree === undefined ? {} : { worktree }) }
+}
+
 /**
  * Parse CLI argv: the option values, the ordered positionals (the `raw` prompt words
- * included) and the `--resume` extraction. `parseArgs` may throw — {@link main} turns that
- * into the usage message and exit 2.
+ * included), the `--resume` extraction and the optional `-w/--worktree` selection.
+ * `parseArgs` may throw — {@link main} turns that into the usage message and exit 2.
  */
 export function parseCliArgs(argv: string[]) {
-  const resume = extractResume(argv)
+  const worktree = extractWorktree(argv)
+  const resume = extractResume(worktree.args)
   // A `raw` prompt may itself contain a flag-shaped word (`raw explain the --resume flag`):
   // those tokens are prompt text. Only the part before the prompt is option-parsed, and the
   // prompt region is split so a known flag after it still parses (`raw "fix it" --yes`) while
@@ -410,7 +499,12 @@ export function parseCliArgs(argv: string[]) {
     allowPositionals: true,
     options: CLI_OPTIONS,
   })
-  return { values: parsed.values, positionals: [...parsed.positionals, ...prompt], resume }
+  return {
+    values: parsed.values,
+    positionals: [...parsed.positionals, ...prompt],
+    resume,
+    ...(worktree.worktree === undefined ? {} : { worktree: worktree.worktree }),
+  }
 }
 
 /**
@@ -420,9 +514,10 @@ export function parseCliArgs(argv: string[]) {
  */
 /** The first positional token of raw argv — the subcommand — skipping flags and their values. */
 function argvSubcommand(argv: readonly string[]): string | undefined {
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index] ?? ''
-    if (token === '--') return argv[index + 1]
+  const cleaned = extractWorktree([...argv]).args
+  for (let index = 0; index < cleaned.length; index += 1) {
+    const token = cleaned[index] ?? ''
+    if (token === '--') return cleaned[index + 1]
     if (token.startsWith('-')) {
       // A value-taking flag's argument belongs to the flag, not the subcommand position.
       if (VALUE_FLAGS.has(token)) index += 1
@@ -489,7 +584,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
-  const { values, positionals, resume } = parsed
+  const { values, positionals, resume, worktree: worktreeFlag } = parsed
   if (values.version === true) {
     console.log(VERSION)
     return 0
@@ -523,6 +618,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       writeExecJsonError(safe, 2, 'usage', { ...process.env, ...targetEnv })
     }
     return 2
+  }
+  if (worktreeFlag !== undefined && (command === 'setup' || command === 'update' || command === 'doctor')) {
+    return usageFail('-w/--worktree is supported only for the interactive UI and target commands (tui, exec, probe, raw)')
   }
   if (command === 'setup') {
     // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
@@ -602,6 +700,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   } catch (error) {
     return usageFail(error instanceof Error ? error.message : String(error))
   }
+  let worktree: import('./core/worktree.js').WorktreeInfo | undefined
+  if (worktreeFlag !== undefined) {
+    const { resolveWorktree, WorktreeError } = await import('./core/worktree.js')
+    try {
+      const baseCwd = resolve(expandHome(cwd ?? process.cwd(), process.env))
+      worktree = await resolveWorktree(baseCwd, worktreeFlag.name === undefined ? {} : { name: worktreeFlag.name })
+    } catch (error) {
+      if (error instanceof WorktreeError) return usageFail(error.message)
+      return usageFail(`worktree failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  const effectiveCwd = worktree === undefined ? cwd : worktree.path
   let target
   try {
     target = resolveTarget({
@@ -609,7 +719,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values.provider === undefined ? {} : { provider: values.provider }),
       ...(values.model === undefined ? {} : { model: values.model }),
       ...(values.effort === undefined ? {} : { effort: values.effort }),
-      ...(cwd === undefined ? {} : { cwd }),
+      ...(effectiveCwd === undefined ? {} : { cwd: effectiveCwd }),
       ...(values['dsh-home'] === undefined ? {} : { dshHome: values['dsh-home'] }),
     })
   } catch (error) {
@@ -660,9 +770,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     // unknown `--output-format`, a prompt that cannot be resolved, an unreadable/oversized/
     // non-image `--image`, a bad `--timeout`.
     const {
-      ExecUsageError, assertExecAnswerFormatExclusive, assertExecOutputSchemaStdinFree, loadExecAnswerFormat,
-      loadExecImages, parseExecIncludeDeltas, parseExecOutputFormat, parseExecPermission, parseExecTimeout,
-      readStdinText, resolveExecPrompt, runExec,
+      ExecUsageError, assertExecAnswerFormatExclusive, assertExecOutputSchemaStdinFree, assertExecToolFilter,
+      loadExecAnswerFormat, loadExecImages, parseExecIncludeDeltas, parseExecMaxTurns, parseExecOutputFormat,
+      parseExecPermission, parseExecTimeout, parseExecToolList, readStdinText, resolveExecPrompt, runExec,
     } = await import('./commands/exec.js')
     let outputFormat: ExecOutputFormat
     let includeDeltas = false
@@ -687,6 +797,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     let timeoutMs: number | undefined
     let permission: string | undefined
     let answerFormat: ExecAnswerFormat | undefined
+    let maxTurns: number | undefined
+    let toolFilter: { tools?: string[]; disallowedTools?: string[] } = {}
     const words = positionals.slice(1)
     const promptFile = typeof values['prompt-file'] === 'string' ? values['prompt-file'] : undefined
     const stdinTty = process.stdin.isTTY === true
@@ -704,6 +816,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         ...(promptFile === undefined ? {} : { promptFile }),
         stdinTty,
       })
+      if (values['max-turns'] !== undefined) maxTurns = parseExecMaxTurns(values['max-turns'])
+      const parsedTools = parseExecToolList(values.tools, '--tools')
+      const parsedDisallowed = parseExecToolList(values['disallowed-tools'], '--disallowed-tools')
+      assertExecToolFilter(parsedTools, parsedDisallowed)
+      toolFilter = {
+        ...(parsedTools === undefined ? {} : { tools: parsedTools }),
+        ...(parsedDisallowed === undefined ? {} : { disallowedTools: parsedDisallowed }),
+      }
       prompt = await resolveExecPrompt({
         words,
         ...(promptFile === undefined ? {} : { promptFile }),
@@ -730,8 +850,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(images.length === 0 ? {} : { images }),
       ...(resume.resumeId === undefined ? {} : { resumeId: resume.resumeId }),
       ...(values.continue === true ? { continueLatest: true } : {}),
-      // `--cwd` / `--repo` was passed: a resumed session must be verified (or moved) to it.
-      ...(cwd === undefined ? {} : { explicitCwd: true }),
+      // `--cwd` / `--repo` (or a resolved worktree) was passed: a resumed session must be
+      // verified (or moved) to it.
+      ...(effectiveCwd === undefined ? {} : { explicitCwd: true }),
       ...(permission === undefined ? {} : { permission }),
       yes: values.yes === true,
       ...(values['allow-denied'] === true ? { allowDenied: true } : {}),
@@ -740,6 +861,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values['show-thinking'] === true ? { showThinking: true } : {}),
       ...(values['print-session-id'] === true ? { printSessionId: true } : {}),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(maxTurns === undefined ? {} : { maxTurns }),
+      ...(toolFilter.tools === undefined ? {} : { tools: toolFilter.tools }),
+      ...(toolFilter.disallowedTools === undefined ? {} : { disallowedTools: toolFilter.disallowedTools }),
+      ...(worktree === undefined ? {} : { worktree }),
     })
   }
   if (values['continue'] === true && (resume.resumeId !== undefined || resume.resumePicker)) {
@@ -844,6 +969,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values['continue'] === true ? { continueSession: true } : {}),
       ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
       ...(resume.resumePicker ? { resumePicker: true } : {}),
+      ...(worktree === undefined ? {} : { worktree }),
     })
   } catch (error) {
     // `import('./tui.js')` (or anything before `runTui` took ownership) failed: abort and

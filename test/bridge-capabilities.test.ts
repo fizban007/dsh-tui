@@ -46,6 +46,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   skills: ['dst/skills'],
   mcpManager: ['dst/mcp'],
   sessionTitle: ['session/rename'],
+  tools: ['session/tool-filter'],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -63,6 +64,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   skills: [],
   mcpManager: [],
   sessionTitle: [],
+  tools: [],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -75,6 +77,7 @@ const ALL_METHODS = [
   'session/history',
   'session/context',
   'session/rename',
+  'session/tool-filter',
   'session/fork',
   'llm/catalog',
   'llm/model',
@@ -116,6 +119,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: false,
       mcpManager: false,
       sessionTitle: false,
+      tools: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -153,9 +157,10 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: true,
       mcpManager: true,
       sessionTitle: true,
+      tools: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(26)
+    expect(advertisedMethods(all)).toHaveLength(27)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -271,7 +276,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
       subagents: false, agents: false, skills: false, mcpManager: false,
-      sessionTitle: false,
+      sessionTitle: false, tools: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -445,6 +450,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: { list() {} },
       mcpManager: { list() {} },
       sessionTitle: { rename() {} },
+      tools: { getAll() {} },
     }))
     expect(everything).toEqual({
       sessionData: true,
@@ -460,6 +466,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: true,
       mcpManager: true,
       sessionTitle: true,
+      tools: true,
     })
     expect(probeServiceAvailability(lookup({
       sessionData: {},
@@ -470,6 +477,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: {},
       mcpManager: {},
       sessionTitle: {},
+      tools: {},
     }))).toEqual({
       sessionData: false,
       permissionPresets: false,
@@ -484,6 +492,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       skills: false,
       mcpManager: false,
       sessionTitle: false,
+      tools: false,
     })
   })
 
