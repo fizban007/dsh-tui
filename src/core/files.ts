@@ -26,6 +26,16 @@ export interface MentionToken {
   end: number
   /** The text between `@` and the cursor; may be empty (`@` alone lists everything). */
   query: string
+  /**
+   * True when the token used the `@!` hidden-search trigger: the `!` is stripped from
+   * `query` and the completion scan includes dotfiles/dot-directories (except `.git`).
+   */
+  includeHidden?: boolean
+  /**
+   * A `:L` / `:L1-L2` / `:L1-` line-range suffix sitting after the cursor while the user
+   * edits the path before the colon. Completing a file preserves this suffix.
+   */
+  lineSuffix?: string
 }
 
 export interface FileCandidate {
@@ -37,10 +47,16 @@ export interface FileCandidate {
 }
 
 /**
- * The `@<query>` token the cursor sits at the end of, or `undefined` when the cursor is
- * not inside one. A mention starts at an `@` at offset 0 or right after whitespace, and
- * runs to the cursor without any whitespace in between — so `@src/app.ts` is one token
- * while `mail@example.com` is not.
+ * The `@<query>` (or `@!<query>`) token the cursor sits at the end of, or `undefined` when
+ * the cursor is not inside one. A mention starts at an `@` at offset 0 or right after
+ * whitespace, and runs to the cursor without any whitespace in between — so `@src/app.ts`
+ * is one token while `mail@example.com` is not.
+ *
+ * A leading `!` right after `@` opts into hidden/dotfile search and is stripped from
+ * `query`. A `:L` / `:L1-L2` / `:L1-` line-range suffix after the cursor is preserved in
+ * `lineSuffix` while the cursor edits the path before the colon; once the cursor reaches
+ * or passes the colon, completion yields `undefined` so Enter submits the prompt instead
+ * of accepting a file row.
  */
 export function activeMention(input: string, cursor: number): MentionToken | undefined {
   const at = Math.max(0, Math.min(cursor, input.length))
@@ -50,7 +66,29 @@ export function activeMention(input: string, cursor: number): MentionToken | und
     if (ch !== '@') continue
     // The `@` has to open the token: start of the prompt, or after a space.
     if (index > 0 && !/\s/.test(input[index - 1] ?? '')) return undefined
-    return { start: index, end: at, query: input.slice(index + 1, at) }
+    const raw = input.slice(index + 1, at)
+    const includeHidden = raw.startsWith('!')
+    const queryStart = index + 1 + (includeHidden ? 1 : 0)
+    const query = input.slice(queryStart, at)
+    // Once the cursor is at or after a colon inside the token (`@file:10|`, `@file:|10-20`),
+    // the user is typing a line range: completion must not open or hijack Enter.
+    if (query.includes(':')) return undefined
+    let lineSuffix: string | undefined
+    let tokenEnd = at
+    while (tokenEnd < input.length && !/\s/.test(input[tokenEnd] ?? '')) tokenEnd += 1
+    const tail = input.slice(queryStart, tokenEnd)
+    const range = /(:\d+(?:-\d*)?)$/.exec(tail)
+    if (range !== null && range[1] !== undefined) {
+      const colon = queryStart + tail.length - range[1].length
+      if (colon >= at) lineSuffix = range[1]
+    }
+    return {
+      start: index,
+      end: at,
+      query,
+      ...(includeHidden ? { includeHidden: true } : {}),
+      ...(lineSuffix === undefined ? {} : { lineSuffix }),
+    }
   }
   return undefined
 }
@@ -139,18 +177,26 @@ export function clearWorkspaceFileCache(): void {
 export interface ListWorkspaceFilesOptions {
   maxEntries?: number
   maxDepth?: number
+  /**
+   * Also list hidden dotfiles and dot-directories (`@!` completions). `.git` (any case),
+   * `SKIP_DIRECTORIES` and build/cache trees are still skipped. Defaults to `false`,
+   * preserving plain `@<query>` behavior.
+   */
+  includeHidden?: boolean
 }
 
 /**
  * The workspace's files and directories for `@` completion: a bounded breadth-first walk
- * from *cwd* that skips `.git`, `node_modules`, build output and caches. The result is
- * cached per workspace for a few seconds, so a keystroke re-rank costs nothing; a
- * workspace that cannot be read yields `[]` rather than an error.
+ * from *cwd* that skips `.git`, `node_modules`, build output and caches (and hidden
+ * dotfiles unless `includeHidden` is set). The result is cached per workspace and hidden
+ * mode for a few seconds, so a keystroke re-rank costs nothing; a workspace that cannot be
+ * read yields `[]` rather than an error.
  */
 export function listWorkspaceFiles(cwd: string, options: ListWorkspaceFilesOptions = {}): FileCandidate[] {
   const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_MAX_ENTRIES))
   const maxDepth = Math.max(0, Math.floor(options.maxDepth ?? DEFAULT_MAX_DEPTH))
-  const key = `${cwd}\u0000${maxEntries}\u0000${maxDepth}`
+  const includeHidden = options.includeHidden === true
+  const key = `${cwd}\u0000${maxEntries}\u0000${maxDepth}\u0000${includeHidden ? 'hidden' : 'visible'}`
   const now = Date.now()
   const cached = cache.get(key)
   if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.files
@@ -175,6 +221,7 @@ export function listWorkspaceFiles(cwd: string, options: ListWorkspaceFilesOptio
       // may be uppercase): skip it before the directory/file split so it never leaks into
       // `@` completions.
       if (entry.name.toLowerCase() === '.git') continue
+      if (!includeHidden && entry.name.startsWith('.')) continue
       const path = current.dir.length === 0 ? entry.name : `${current.dir}/${entry.name}`
       if (entry.isDirectory()) {
         if (SKIP_DIRECTORIES.has(entry.name)) continue

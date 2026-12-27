@@ -2977,7 +2977,9 @@ export function App({
     const slashSelection = Math.min(slashIndex, Math.max(0, matches.length - 1))
     // `@<query>` at the cursor (and no slash menu): the workspace's files, ranked.
     const token = matches.length > 0 || dismissed.mention ? undefined : activeMention(text, position)
-    const files = token === undefined ? [] : rankFileCandidates(listWorkspaceFiles(state.cwd), token.query)
+    const files = token === undefined
+      ? []
+      : rankFileCandidates(listWorkspaceFiles(state.cwd, { includeHidden: token.includeHidden === true }), token.query)
     const fileSelection = Math.min(fileIndex, Math.max(0, files.length - 1))
     return {
       menu: matches,
@@ -3052,8 +3054,20 @@ export function App({
     const composer = ui.get().input
     const token = activeMention(composer, ui.get().cursor)
     if (token === undefined) return
-    const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
-    const next = `${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`
+    // A line range after the cursor (`@cli|:10-50`) is part of the token being replaced:
+    // completing a file keeps it (`@src/cli.ts:10-50 `); completing a directory drops it
+    // (`@src/`). `@!` is also inside token.start..token.end, so the replacement removes it.
+    const lineSuffix = token.lineSuffix ?? ''
+    let replaceEnd = token.end
+    if (lineSuffix.length > 0) {
+      let end = token.end
+      while (end < composer.length && !/\s/.test(composer[end] ?? '')) end += 1
+      if (composer.slice(end - lineSuffix.length, end) === lineSuffix) replaceEnd = end
+    }
+    const fragment = candidate.kind === 'directory'
+      ? `@${candidate.path}/`
+      : `@${candidate.path}${lineSuffix} `
+    const next = `${composer.slice(0, token.start)}${fragment}${composer.slice(replaceEnd)}`
     if (next !== composer) undoStack.current.record({ value: composer, cursor: ui.get().cursor })
     setDraft(next, token.start + fragment.length)
     prunePasteStore(next)

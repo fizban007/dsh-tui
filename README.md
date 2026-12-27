@@ -146,7 +146,7 @@ Key `dst exec` flags:
 **Keybindings:**
 - `Enter` send / steer while busy · `Tab` complete / queue while busy · `Shift+Tab` cycle permission preset · `Alt+Enter` / `Ctrl+J` newline
 - `↑↓` history (navigates lines first in multi-line drafts) · `Ctrl+R` searchable prompt history
-- `@` ranked workspace file mentions · `!` local shell passthrough
+- `@` ranked workspace file mentions (`@!` includes hidden files; `@file:10-50` pins a line range) · `!` local shell passthrough
 - `Ctrl+A`/`Home`, `Ctrl+E`/`End`, `Ctrl+K` line editing · `Alt+←`/`Ctrl+←`, `Alt+→`/`Ctrl+→`, `Alt+B`/`Alt+F` word jumps · `Alt+D` delete word forward
 - `Ctrl+W` delete word back · `Ctrl+Z` undo draft (bounded, coalesced typing) · `Alt+S` stash/swap/restore draft (auto-restores a stashed draft after submit) · `Ctrl+G` edit in `$EDITOR`
 - `Ctrl+O` expand/collapse tools & worker traces · `Ctrl+T` expand/collapse thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search

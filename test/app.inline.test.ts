@@ -1346,6 +1346,138 @@ describe('Ctrl+R history picker and @ file mentions (Wave 1)', () => {
     await tick()
     expect(third.stdout.text()).toContain('@assets/logo.svg y')
   })
+
+  it('searches hidden entries with @! and strips the trigger on completion', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-mention-hidden-'))
+    try {
+      mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true })
+      mkdirSync(join(cwd, '.git'), { recursive: true })
+      mkdirSync(join(cwd, 'node_modules', 'pkg'), { recursive: true })
+      writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'name: ci\n')
+      writeFileSync(join(cwd, '.env.example'), 'KEY=value\n')
+      writeFileSync(join(cwd, '.git', 'config'), '[core]\n')
+      writeFileSync(join(cwd, 'node_modules', 'pkg', 'index.js'), 'module.exports = {}\n')
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false, cwd }))
+
+      // `@!ci` finds the hidden workflow file (but never .git or node_modules).
+      const first = mountIdle(controller)
+      await tick()
+      first.stdin.write('@!ci')
+      await tick()
+      first.app.unmount()
+      await tick()
+      expect(first.stdout.text()).toContain('+ .github/workflows/ci.yml')
+
+      // Accepting the file replaces the whole `@!ci` token: no `!` survives.
+      const second = mountIdle(controller)
+      await tick()
+      second.stdin.write('@!ci')
+      await tick()
+      second.stdin.write('\t')
+      await tick()
+      second.stdin.write('x')
+      await tick()
+      second.app.unmount()
+      await tick()
+      expect(second.stdout.text()).toContain('@.github/workflows/ci.yml x')
+      expect(second.stdout.text()).not.toContain('@!')
+
+      // Accepting a hidden directory also strips the trigger and keeps drilling.
+      const third = mountIdle(controller)
+      await tick()
+      third.stdin.write('@!git')
+      await tick()
+      third.stdin.write('\t')
+      await tick()
+      third.stdin.write('x')
+      await tick()
+      third.app.unmount()
+      await tick()
+      expect(third.stdout.text()).toContain('@.github/x')
+
+      // Plain `@` still hides dotfiles and dot-directories.
+      const fourth = mountIdle(controller)
+      await tick()
+      fourth.stdin.write('@env')
+      await tick()
+      fourth.app.unmount()
+      await tick()
+      expect(fourth.stdout.text()).not.toContain('.env.example')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('submits @src/cli.ts:10-50 cleanly instead of hijacking Enter for a completion', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-mention-range-submit-'))
+    try {
+      mkdirSync(join(cwd, 'src'), { recursive: true })
+      writeFileSync(join(cwd, 'src', 'cli.ts'), 'export {}\n')
+      await withStateDir(async (target) => {
+        const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false, cwd }))
+        const { app, stdin } = mountIdle(controller, target)
+        await tick()
+        stdin.write('@src/cli.ts:10-50')
+        await tick()
+        stdin.write('\r')
+        await tick()
+        app.unmount()
+        await tick()
+        expect(sent).toEqual(['@src/cli.ts:10-50'])
+      })
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves a line range completing a file before the colon and drops it for a directory', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsh-tui-mention-range-edit-'))
+    try {
+      mkdirSync(join(cwd, 'src'), { recursive: true })
+      mkdirSync(join(cwd, 'assets'), { recursive: true })
+      writeFileSync(join(cwd, 'src', 'cli.ts'), 'export {}\n')
+      writeFileSync(join(cwd, 'assets', 'logo.svg'), '<svg/>\n')
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false, cwd }))
+
+      // `@cli|:10-50` accepts src/cli.ts and keeps `:10-50` exactly once.
+      const first = mountIdle(controller)
+      await tick()
+      first.stdin.write('@cli:10-50')
+      await tick()
+      for (let step = 0; step < 6; step += 1) {
+        first.stdin.write('\x1b[D')
+        await tick()
+      }
+      first.stdin.write('\t')
+      await tick()
+      first.stdin.write('x')
+      await tick()
+      first.app.unmount()
+      await tick()
+      expect(first.stdout.text()).toContain('@src/cli.ts:10-50 x')
+      expect(first.stdout.text()).not.toContain(':10-50:10-50')
+
+      // `@ass|:10-50` accepts the directory as `@assets/`, dropping the range suffix.
+      const second = mountIdle(controller)
+      await tick()
+      second.stdin.write('@ass:10-50')
+      await tick()
+      for (let step = 0; step < 6; step += 1) {
+        second.stdin.write('\x1b[D')
+        await tick()
+      }
+      second.stdin.write('\t')
+      await tick()
+      second.stdin.write('x')
+      await tick()
+      second.app.unmount()
+      await tick()
+      expect(second.stdout.text()).toContain('@assets/x')
+      expect(second.stdout.text()).not.toContain(':10-50')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {

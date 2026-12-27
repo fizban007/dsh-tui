@@ -34,6 +34,39 @@ describe('activeMention (the @ token under the cursor)', () => {
     expect(activeMention('@src', 99)).toEqual({ start: 0, end: 4, query: 'src' })
     expect(activeMention('@src', -3)).toBeUndefined()
   })
+
+  it('parses the @! hidden-search trigger without leaking it into the query', () => {
+    expect(activeMention('@!src', 5)).toEqual({ start: 0, end: 5, query: 'src', includeHidden: true })
+    expect(activeMention('@!', 2)).toEqual({ start: 0, end: 2, query: '', includeHidden: true })
+    expect(activeMention('look at @!ci', 12)).toEqual({
+      start: 8, end: 12, query: 'ci', includeHidden: true,
+    })
+    // Plain mentions omit the flag and keep their exact previous shape.
+    expect(activeMention('@src', 4)).toEqual({ start: 0, end: 4, query: 'src' })
+  })
+
+  it('keeps a line range while editing before the colon and closes completion once the cursor reaches it', () => {
+    expect(activeMention('@cli:10-50', 4)).toEqual({
+      start: 0, end: 4, query: 'cli', lineSuffix: ':10-50',
+    })
+    expect(activeMention('@cli:10-50', 2)).toEqual({
+      start: 0, end: 2, query: 'c', lineSuffix: ':10-50',
+    })
+    expect(activeMention('@src/cli.ts:10', 11)).toEqual({
+      start: 0, end: 11, query: 'src/cli.ts', lineSuffix: ':10',
+    })
+    expect(activeMention('@src/cli.ts:10-', 11)).toEqual({
+      start: 0, end: 11, query: 'src/cli.ts', lineSuffix: ':10-',
+    })
+    expect(activeMention('@!:10-5', 2)).toEqual({
+      start: 0, end: 2, query: '', includeHidden: true, lineSuffix: ':10-5',
+    })
+    // At or after the colon, completion yields undefined so Enter submits cleanly.
+    expect(activeMention('@cli:10-50', 5)).toBeUndefined()
+    expect(activeMention('@cli:10-50', 10)).toBeUndefined()
+    expect(activeMention('@src/cli.ts:10-50', 17)).toBeUndefined()
+    expect(activeMention('@src/cli.ts:', 12)).toBeUndefined()
+  })
 })
 
 describe('fuzzy subsequence scoring', () => {
@@ -99,9 +132,15 @@ describe('listWorkspaceFiles (bounded, cached workspace scan)', () => {
     mkdirSync(join(root, 'dist'), { recursive: true })
     mkdirSync(join(root, '.next'), { recursive: true })
     mkdirSync(join(root, '__pycache__'), { recursive: true })
+    mkdirSync(join(root, '.github', 'workflows'), { recursive: true })
+    mkdirSync(join(root, '.agents', 'skills'), { recursive: true })
     writeFileSync(join(root, 'README.md'), '# test\n')
     writeFileSync(join(root, 'src', 'app.ts'), 'export {}\n')
     writeFileSync(join(root, 'src', 'core', 'files.ts'), 'export {}\n')
+    writeFileSync(join(root, '.env.example'), 'KEY=value\n')
+    writeFileSync(join(root, '.gitignore'), 'dist\n')
+    writeFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'name: ci\n')
+    writeFileSync(join(root, '.agents', 'skills', 'review.md'), '# review\n')
     writeFileSync(join(root, '.git', 'config'), '[core]\n')
     writeFileSync(join(root, 'node_modules', 'left-pad', 'index.js'), 'module.exports = {}\n')
     writeFileSync(join(root, 'dist', 'out.js'), 'console.log(1)\n')
@@ -124,9 +163,43 @@ describe('listWorkspaceFiles (bounded, cached workspace scan)', () => {
     expect(listed.some(path => path.startsWith('dist'))).toBe(false)
     expect(listed.some(path => path.startsWith('.next'))).toBe(false)
     expect(listed.some(path => path.startsWith('__pycache__'))).toBe(false)
+    expect(listed.some(path => path.startsWith('.'))).toBe(false)
     // every entry carries its basename and kind
     expect(found.find(entry => entry.path === 'src')?.kind).toBe('directory')
     expect(found.find(entry => entry.path === 'src/app.ts')).toEqual({ path: 'src/app.ts', name: 'app.ts', kind: 'file' })
+  })
+
+  it('lists hidden dotfiles and dot-directories only when includeHidden is requested', () => {
+    const root = workspace()
+    const listed = paths(listWorkspaceFiles(root, { includeHidden: true }))
+    expect(listed).toContain('.github')
+    expect(listed).toContain('.github/workflows')
+    expect(listed).toContain('.github/workflows/ci.yml')
+    expect(listed).toContain('.agents/skills/review.md')
+    expect(listed).toContain('.env.example')
+    expect(listed).toContain('.gitignore')
+    expect(listed).toContain('src/app.ts')
+    // Hidden mode still skips .git, node_modules and build/cache directories.
+    expect(listed.some(path => path.toLowerCase() === '.git' || path.toLowerCase().startsWith('.git/'))).toBe(false)
+    expect(listed.some(path => path.startsWith('node_modules'))).toBe(false)
+    expect(listed.some(path => path.startsWith('dist'))).toBe(false)
+    expect(listed.some(path => path.startsWith('.next'))).toBe(false)
+    expect(listed.some(path => path.startsWith('__pycache__'))).toBe(false)
+  })
+
+  it('caches hidden and normal listings separately', () => {
+    const root = workspace()
+    const normal = listWorkspaceFiles(root)
+    const hidden = listWorkspaceFiles(root, { includeHidden: true })
+    expect(paths(normal)).not.toContain('.env.example')
+    expect(paths(normal)).not.toContain('.github/workflows/ci.yml')
+    expect(paths(hidden)).toContain('.env.example')
+    expect(paths(hidden)).toContain('.github/workflows/ci.yml')
+    expect(listWorkspaceFiles(root)).toBe(normal)
+    expect(listWorkspaceFiles(root, { includeHidden: false })).toBe(normal)
+    expect(listWorkspaceFiles(root, { includeHidden: true })).toBe(hidden)
+    expect(listWorkspaceFiles(root, { includeHidden: true })).not.toBe(normal)
+    expect(paths(normal).some(path => path.startsWith('.'))).toBe(false)
   })
 
   it('reuses the cached scan and respects the entry and depth bounds', () => {
@@ -164,6 +237,12 @@ describe('listWorkspaceFiles (bounded, cached workspace scan)', () => {
       expect(listed).not.toContain('wt-c/.git')
       expect(listed).not.toContain('wt-c/.GIT')
       expect(listed.some(path => path.toLowerCase().endsWith('/.git'))).toBe(false)
+      const hidden = paths(listWorkspaceFiles(root, { includeHidden: true }))
+      expect(hidden).toContain('wt-c/app.ts')
+      expect(hidden).not.toContain('.git')
+      expect(hidden).not.toContain('wt-c/.git')
+      expect(hidden).not.toContain('wt-c/.GIT')
+      expect(hidden.some(path => path.toLowerCase() === '.git' || path.toLowerCase().endsWith('/.git'))).toBe(false)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
