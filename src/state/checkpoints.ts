@@ -115,6 +115,51 @@ export function checkpointMetaPath(sessionId: string, env: NodeJS.ProcessEnv = p
   return file.endsWith('.json') ? `${file.slice(0, -'.json'.length)}.meta.json` : `${file}.meta.json`
 }
 
+/** Outcome of removing one session's local checkpoint artifacts. */
+export interface RemoveSessionCheckpointsResult {
+  ok: boolean
+  /** Number of checkpoint files (store + sidecar) actually removed. */
+  removed: number
+  error?: string
+}
+
+/**
+ * Best-effort cleanup of one deleted session's local checkpoint store: release its
+ * pinned git refs in every repository the stored entries name, then remove the checkpoint
+ * store and its `.meta.json` sidecar. Missing files are fine; a filesystem failure is
+ * returned rather than thrown so a confirmed session deletion can still report success.
+ */
+export function removeSessionCheckpoints(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): RemoveSessionCheckpointsResult {
+  if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+    return { ok: false, removed: 0, error: 'a session id is required' }
+  }
+  const id = sessionId.trim()
+  memoryFailures.delete(id)
+  const repos = new Set<string>()
+  try {
+    for (const entry of loadCheckpoints(id, env)) {
+      if (typeof entry.repoRoot === 'string' && entry.repoRoot.length > 0) repos.add(entry.repoRoot)
+    }
+  } catch { /* unreadable store still gets removed */ }
+  for (const repo of repos) {
+    try { unpinSessionCheckpointTrees(repo, id, env) } catch { /* best effort */ }
+  }
+  let removed = 0
+  try {
+    for (const file of [checkpointsPath(id, env), checkpointMetaPath(id, env)]) {
+      if (!existsSync(file)) continue
+      rmSync(file, { force: true })
+      removed += 1
+    }
+    return { ok: true, removed }
+  } catch (error) {
+    return { ok: false, removed, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 interface StoreMeta {
   droppedThrough?: number
   failures: CaptureFailure[]

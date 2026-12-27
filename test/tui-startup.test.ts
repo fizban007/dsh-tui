@@ -557,7 +557,7 @@ describe('v0.6.3 audit fixes: DSH_TUI_THEME registry and OSC 11 probe gating', (
 describe('startup resume/continue selection failures hold early prompts back (v0.6.4 H03)', () => {
   /** Boot `runTui` against a fake connection with the given startup options and handlers. */
   async function bootWithEarlyPrompt(
-    options: { resumeSessionId?: string; continueSession?: boolean },
+    options: { resumeSessionId?: string; continueSession?: boolean; fork?: { target?: string }; methods?: string[] },
     handlers: Record<string, (params: any) => unknown>,
   ): Promise<{ controller: SessionController; queries: unknown[]; finish: () => Promise<number> }> {
     const connection = deferred<Connection>()
@@ -581,7 +581,7 @@ describe('startup resume/continue selection failures hold early prompts back (v0
         queries.push(params)
         return { kind: 'prompt', messageId: 'm1' }
       },
-    }, { profile })
+    }, { profile, ...(options.methods === undefined ? {} : { methods: options.methods }) })
     connection.resolve(fake.connection)
     await waitFor(() => controller.getSnapshot().connecting !== true)
     await tick()
@@ -673,6 +673,129 @@ describe('startup resume/continue selection failures hold early prompts back (v0
       expect(queries[0]).toMatchObject({ sessionId: 'abc12345-1111-2222-3333-444455556666' })
       expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('resume failed'))).toBe(false)
       await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('forks --fork <title> once attached, resumes only the child and dispatches early prompts to it', async () => {
+    const restoreTty = stubTty()
+    try {
+      const forks: unknown[] = []
+      const resumes: unknown[] = []
+      const { controller, queries, finish } = await bootWithEarlyPrompt(
+        { fork: { target: 'fix-login-bug' }, methods: ['session/fork', 'session/history', 'session/set-config', 'session/close'] },
+        {
+          'session/list': (params: any) => {
+            expect(params).toEqual({ limit: 1000 })
+            return {
+              sessions: [
+                { sessionId: 'abc12345-1111-2222-3333-444455556666', title: 'Fix login bug' },
+                { sessionId: 'abc12345-9999-8888-7777-666655554444', title: 'Fix login tests' },
+              ],
+            }
+          },
+          'session/fork': (params: unknown) => {
+            forks.push(params)
+            return { sessionId: 'child-fork-1', at: 12 }
+          },
+          'session/resume': (params: any) => {
+            resumes.push(params)
+            if (params.sessionId === 'child-fork-1') return {}
+            throw new Error('the original session was opened')
+          },
+          'session/history': () => ({ sessionId: 'child-fork-1', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+          'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+        },
+      )
+      await waitFor(() => queries.length === 1)
+      expect(forks).toEqual([{ sessionId: 'abc12345-1111-2222-3333-444455556666' }])
+      expect(resumes).toEqual([{ sessionId: 'child-fork-1' }])
+      expect(queries[0]).toMatchObject({ sessionId: 'child-fork-1' })
+      expect(controller.getSnapshot().sessionId).toBe('child-fork-1')
+      expect(controller.getSnapshot().items.some(item => item.kind === 'notice' && item.text.includes('fork failed'))).toBe(false)
+      await expect(finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('bare --fork forks the most recent session in cwd, and --resume <id> --fork forks that session', async () => {
+    const restoreTty = stubTty()
+    try {
+      const latestForks: unknown[] = []
+      const latest = await bootWithEarlyPrompt(
+        { fork: {}, methods: ['session/fork', 'session/history', 'session/set-config', 'session/close'] },
+        {
+          'session/list': (params: any) => {
+            expect(params).toEqual({ cwd: '/tmp', limit: 1 })
+            return { sessions: [{ sessionId: 'latest-session', cwd: '/tmp', title: 'Latest' }] }
+          },
+          'session/fork': (params: unknown) => {
+            latestForks.push(params)
+            return { sessionId: 'child-latest', at: 3 }
+          },
+          'session/resume': () => ({}),
+          'session/history': () => ({ sessionId: 'child-latest', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+          'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+        },
+      )
+      await waitFor(() => latest.queries.length === 1)
+      expect(latestForks).toEqual([{ sessionId: 'latest-session' }])
+      expect(latest.controller.getSnapshot().sessionId).toBe('child-latest')
+      await expect(latest.finish()).resolves.toBe(0)
+
+      const combinedForks: unknown[] = []
+      const combinedResumes: unknown[] = []
+      const combined = await bootWithEarlyPrompt(
+        { resumeSessionId: 'resume-target-1234', fork: {}, methods: ['session/fork', 'session/history', 'session/set-config', 'session/close'] },
+        {
+          'session/list': () => ({ sessions: [{ sessionId: 'resume-target-1234', title: 'Resume target' }] }),
+          'session/fork': (params: unknown) => {
+            combinedForks.push(params)
+            return { sessionId: 'child-combined', at: 4 }
+          },
+          'session/resume': (params: unknown) => { combinedResumes.push(params); return {} },
+          'session/history': () => ({ sessionId: 'child-combined', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+          'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+        },
+      )
+      await waitFor(() => combined.queries.length === 1)
+      expect(combinedForks).toEqual([{ sessionId: 'resume-target-1234' }])
+      expect(combinedResumes).toEqual([{ sessionId: 'child-combined' }])
+      await expect(combined.finish()).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('fails --fork clearly when session/fork is unadvertised or there is no session to fork', async () => {
+    const restoreTty = stubTty()
+    try {
+      const resumes: unknown[] = []
+      const unsupported = await bootWithEarlyPrompt(
+        { fork: { target: 'stored-session' }, methods: ['session/list', 'session/history'] },
+        {
+          'session/list': () => ({ sessions: [{ sessionId: 'stored-session', title: 'Stored' }] }),
+          'session/resume': (params: unknown) => { resumes.push(params); return {} },
+        },
+      )
+      expect(resumes).toEqual([])
+      expect(unsupported.queries).toEqual([])
+      const unsupportedState = unsupported.controller.getSnapshot()
+      expect(unsupportedState.items.some(item => item.kind === 'notice' && item.text.includes('fork failed: fork needs the sessionData service'))).toBe(true)
+      expect(unsupportedState.restoredDraft).toBe('early prompt')
+      await expect(unsupported.finish()).resolves.toBe(0)
+
+      const empty = await bootWithEarlyPrompt(
+        { fork: {}, methods: ['session/fork'] },
+        { 'session/list': () => ({ sessions: [] }) },
+      )
+      expect(empty.queries).toEqual([])
+      const emptyState = empty.controller.getSnapshot()
+      expect(emptyState.items.some(item => item.kind === 'notice' && item.text.includes('no session to fork'))).toBe(true)
+      expect(emptyState.restoredDraft).toBe('early prompt')
+      await expect(empty.finish()).resolves.toBe(0)
     } finally {
       restoreTty()
     }

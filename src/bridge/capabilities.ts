@@ -71,6 +71,7 @@ export type BridgeServiceName =
   | 'mcpResources'
   | 'sessionTitle'
   | 'sessionSearch'
+  | 'sessionDelete'
   | 'tools'
 
 /** Which optional profile services the attached profile has mounted. */
@@ -128,6 +129,13 @@ export interface BridgeServiceAvailability {
    * `capabilities().enabled`.
    */
   sessionSearch?: boolean
+  /**
+   * The profile can permanently delete a stored session through DSH's verified deletion
+   * APIs: `workspaceRegistry.deleteSession` when a 0.4.x workspace registry is mounted, or
+   * `sessionPersistence.reserveDeletion` when that backend reports `capabilities().delete`.
+   * DSH 0.3.x has neither; a SQLite persistence backend reports `delete: false`.
+   */
+  sessionDelete?: boolean
   /** The profile mounts the DSH tools service (`@deepseek-ai/dsh-tools` provides `tools` with `getAll`). */
   tools?: boolean
 }
@@ -178,6 +186,10 @@ const METHODS: readonly MethodEntry[] = [
   // Absent in 0.3.x and any profile without that service, so a stock/old profile never
   // advertises a verb it would only fail.
   { method: BRIDGE_METHODS.sessionSearch, needs: 'sessionSearch' },
+  // Deletion is served by `ctx.workspaceRegistry.deleteSession` (0.4.x workspace layer) or
+  // `ctx.sessionPersistence.reserveDeletion` (0.4.x JSONL backend); absent in 0.3.x and
+  // unsupported by the SQLite persistence backend (`capabilities().delete: false`).
+  { method: BRIDGE_METHODS.sessionDelete, needs: 'sessionDelete' },
   { method: BRIDGE_METHODS.llmCatalog },
   { method: BRIDGE_METHODS.llmModel },
   { method: BRIDGE_METHODS.permissionCatalog, needs: 'permissionPresets' },
@@ -311,7 +323,7 @@ export function bridgeCapabilities(
 }
 
 /** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
-export type BridgeServiceLookup = (name: BridgeServiceName) => unknown
+export type BridgeServiceLookup = (name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry') => unknown
 
 /** Whether `service` exposes a callable `name` — the narrowest probe a verb can make. */
 function hasFunction(service: unknown, name: string): boolean {
@@ -341,6 +353,34 @@ function probeSessionSearch(service: unknown): boolean {
 }
 
 /**
+ * Whether the mounted deletion stack can permanently remove a stored session. DSH 0.4.x
+ * exposes deletion through `ctx.workspaceRegistry.deleteSession` (preferred when mounted)
+ * and through `ctx.sessionPersistence.capabilities().delete` + `reserveDeletion` (the JSONL
+ * backend reports `delete: true`, the SQLite backend `delete: false`). 0.3.x has neither
+ * method. A throwing/non-synchronous capabilities probe is treated as unsupported rather
+ * than advertising a verb that could only fail.
+ */
+function probeSessionDelete(persistence: unknown, workspaceRegistry: unknown): boolean {
+  const workspaceDelete = hasFunction(workspaceRegistry, 'deleteSession')
+  const persistenceReserve = hasFunction(persistence, 'reserveDeletion')
+  if (persistence === undefined || persistence === null) return workspaceDelete
+  const capabilities = (persistence as Record<string, unknown>).capabilities
+  if (typeof capabilities === 'function') {
+    let result: unknown
+    try {
+      result = capabilities.call(persistence)
+    } catch {
+      return false
+    }
+    // An async capabilities() cannot confirm deletion synchronously; a synchronous result
+    // must explicitly report delete: true.
+    if (result !== null && typeof result === 'object' && typeof (result as { then?: unknown }).then !== 'function'
+      && (result as { delete?: unknown }).delete !== true) return false
+  }
+  return workspaceDelete || persistenceReserve
+}
+
+/**
  * Which optional profile services a context mounts, in the shape the capability table
  * reads. Pure — the caller supplies the lookup — so the probes can be tested without
  * loading dsh.
@@ -364,6 +404,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const mcpResources = serviceOf('mcpResources')
   const sessionTitle = serviceOf('sessionTitle')
   const sessionSearch = serviceOf('sessionSearch')
+  const sessionPersistence = serviceOf('sessionPersistence')
+  const workspaceRegistry = serviceOf('workspaceRegistry')
   const tools = serviceOf('tools')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
@@ -384,6 +426,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     mcpResources: mcpResources !== undefined && mcpResources !== null && mcpResources !== false,
     sessionTitle: sessionTitle !== undefined && hasFunction(sessionTitle, 'rename'),
     sessionSearch: probeSessionSearch(sessionSearch),
+    sessionDelete: probeSessionDelete(sessionPersistence, workspaceRegistry),
     tools: tools !== undefined && hasFunction(tools, 'getAll'),
   }
 }

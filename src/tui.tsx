@@ -39,6 +39,8 @@ export interface TuiOptions {
   fullscreen?: boolean
   continueSession?: boolean
   resumeSessionId?: string
+  /** `--fork [id|title]`: fork a stored session at startup and resume the child. */
+  fork?: { target?: string }
   /** Open the resume picker on mount (`--resume` without an id). */
   resumePicker?: boolean
   /** Resolved `-w/--worktree` selection; shown as a startup notice (cwd is already the worktree). */
@@ -354,6 +356,27 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // `--resume <id>` / `-c` run once the connection is attached, BEFORE any early prompt is
   // dispatched, so a prompt typed while connecting lands in the resumed session.
   controller.registerStartupTask(async () => {
+    if (options.fork !== undefined) {
+      try {
+        const requested = options.fork.target ?? options.resumeSessionId
+        if (requested !== undefined) {
+          const resolved = await controller.resolveResumeId(requested)
+          await controller.forkStoredSession(resolved)
+          return true
+        }
+        const sessions = await controller.listSessions({ cwd: options.profile.cwd, limit: 1 })
+        const latest = sessions[0]
+        if (latest === undefined) {
+          controller.addNotice(`no session to fork in ${options.profile.cwd} — starting a new one`, 'dim')
+          return false
+        }
+        await controller.forkStoredSession(latest.sessionId)
+        return true
+      } catch (error) {
+        controller.addNotice(`fork failed: ${error instanceof Error ? error.message : String(error)}`, 'err')
+        return false
+      }
+    }
     if (options.resumeSessionId !== undefined) {
       try {
         const resolved = await controller.resolveResumeId(options.resumeSessionId)

@@ -16,6 +16,9 @@
  * Workspace full-text session search (`session/search`) is served by `./sessions.ts` through
  * the host's `ctx.sessionSearch` service (0.4.0-rc.1 `dsh-base`), capability-gated so a
  * profile without that service never advertises it.
+ * Session deletion (`session/delete`) uses the host's verified deletion APIs through the
+ * same module: `ctx.workspaceRegistry.deleteSession` when mounted, else the JSONL
+ * persistence `reserveDeletion` contract, capability-gated so 0.3.x/SQLite profiles hide it.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -34,7 +37,10 @@ import { resolveSetPermissionRequest, setSessionPermission } from './permission.
 import { renameSessionTitle } from './rename.js'
 import { filterSessionTools } from './tool-filter.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
-import { canonicalPath, createSessionDetailCache, listSessionsFrom, searchSessions as searchSessionsRequest } from './sessions.js'
+import {
+  canonicalPath, createSessionDetailCache, deleteStoredSession, listSessionsFrom,
+  searchSessions as searchSessionsRequest,
+} from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
 /**
@@ -210,6 +216,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionToolFilter: return await this.toolFilterSession(params)
       case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
       case BRIDGE_METHODS.sessionSearch: return await this.searchWorkspaceSessions(params)
+      case BRIDGE_METHODS.sessionDelete: return await this.deleteStoredSession(params)
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
       case BRIDGE_METHODS.permissionCatalog: return this.permissionCatalog()
@@ -388,6 +395,34 @@ class BridgeServer extends BaseServer {
       if (typeof headerCwd === 'string' && headerCwd.length > 0) return headerCwd
     }
     return process.cwd()
+  }
+
+  /**
+   * `session/delete`: permanently delete a stored session through the verified DSH
+   * deletion service. The bridge's own live session map and the host's `sessions` store
+   * are both checked first so a live/open session is never yanked out from under a turn;
+   * the listing detail cache is cleared for every id the service confirms removed.
+   */
+  private async deleteStoredSession(params: any): Promise<any> {
+    const liveSessions = this.service('sessions')
+    const isLive = (sessionId: string): boolean => {
+      if (this.sessionsMap().has(sessionId)) return true
+      try {
+        return liveSessions !== undefined && liveSessions !== null
+          && typeof liveSessions.get === 'function' && liveSessions.get(sessionId) !== undefined
+      } catch {
+        return false
+      }
+    }
+    return await deleteStoredSession({
+      sessionPersistence: this.service('sessionPersistence'),
+      workspaceRegistry: this.service('workspaceRegistry'),
+      sessionId: params?.sessionId,
+      isLive,
+      onDeleted: (sessionIds) => {
+        for (const id of sessionIds) sessionDetailCache.delete(id)
+      },
+    })
   }
 
   private async setSessionConfig(params: any): Promise<any> {

@@ -12,6 +12,9 @@ import {
   summarizeSessionEvents,
   type SessionPersistenceLike,
 } from '../src/bridge/sessions.js'
+import {
+  mergeSessionSearchRows, orderSessionsByLineage, SESSION_LINEAGE_MAX_DEPTH, sessionForkOfTag,
+} from '../src/core/sessions.js'
 
 const session = (sessionId: string, createdAt: number, updatedAt?: number) => ({
   sessionId,
@@ -335,5 +338,112 @@ describe('latest session title and canonical cwd matching (Wave C1)', () => {
     expect(canonicalPath('/definitely/not/here/dsh-tui-c1')).toBe('/definitely/not/here/dsh-tui-c1')
     // A relative path is resolved against the process cwd before it is canonicalized.
     expect(canonicalPath('./missing-dir/../dsh-tui-c1-missing')).toBe(join(process.cwd(), 'dsh-tui-c1-missing'))
+  })
+})
+
+describe('fork lineage in session/list and picker ordering (Piece 2)', () => {
+  it('extracts parentSession from stored headers and skips subagent children', async () => {
+    const persistence: SessionPersistenceLike = {
+      list: async () => [
+        { header: { id: 'root', cwd: '/work', createdAt: 400 } },
+        { header: { id: 'forked', cwd: '/work', createdAt: 200, parentSession: 'root' } },
+        { header: { id: 'orphan', cwd: '/work', createdAt: 100, parentSession: 'off-page-parent' } },
+        { header: { id: 'sub', cwd: '/work', createdAt: 500, parentSession: 'root', origin: 'subagent' } },
+      ],
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+    }
+    const result = await listSessionsFrom(persistence, { has: () => false }, { cwd: '/work', limit: 10 })
+    const byId = new Map(result.sessions.map(entry => [entry.sessionId, entry]))
+    expect(byId.has('sub')).toBe(false)
+    expect(byId.get('root')?.parentSession).toBeUndefined()
+    expect(byId.get('forked')?.parentSession).toBe('root')
+    expect(byId.get('orphan')?.parentSession).toBe('off-page-parent')
+  })
+
+  it('orders roots newest-first and indents forked descendants under their on-page parent', () => {
+    const sessions = [
+      { sessionId: 'r1', updatedAt: 400 },
+      { sessionId: 'r2', updatedAt: 300 },
+      { sessionId: 'c1', parentSession: 'r1', updatedAt: 350 },
+      { sessionId: 'c2', parentSession: 'r1', updatedAt: 340 },
+      { sessionId: 'g1', parentSession: 'c1', updatedAt: 330 },
+      { sessionId: 'r2-child', parentSession: 'r2', updatedAt: 320 },
+      { sessionId: 'orphan', parentSession: 'aaaa1111-bbbb-2222-cccc-333344445555', updatedAt: 310 },
+    ]
+    const ordered = orderSessionsByLineage(sessions)
+    expect(ordered.map(entry => entry.session.sessionId)).toEqual([
+      'r1', 'c1', 'g1', 'c2', 'orphan', 'r2', 'r2-child',
+    ])
+    const row = (id: string) => ordered.find(entry => entry.session.sessionId === id)!
+    expect(row('r1')).toMatchObject({ depth: 0, prefix: '', parentOnPage: false })
+    expect(row('c1')).toMatchObject({ depth: 1, prefix: '├─ ', parentOnPage: true })
+    expect(row('g1')).toMatchObject({ depth: 2, prefix: '│  └─ ', parentOnPage: true })
+    expect(row('c2')).toMatchObject({ depth: 1, prefix: '└─ ', parentOnPage: true })
+    expect(row('r2-child')).toMatchObject({ depth: 1, prefix: '└─ ', parentOnPage: true })
+    expect(row('orphan')).toMatchObject({ depth: 0, prefix: '', parentOnPage: false, offPageParent: 'aaaa1111-bbbb-2222-cccc-333344445555' })
+    expect(sessionForkOfTag(row('orphan').offPageParent!)).toBe('fork of aaaa1111')
+    expect(sessionForkOfTag('short')).toBe('fork of short')
+    // Root order is newest-first even when the input arrives unsorted.
+    const resorted = orderSessionsByLineage([
+      { sessionId: 'old-root', updatedAt: 100 },
+      { sessionId: 'new-root', updatedAt: 300 },
+    ])
+    expect(resorted.map(entry => entry.session.sessionId)).toEqual(['new-root', 'old-root'])
+  })
+
+  it('survives lineage cycles, self-parents and chains deeper than the indent cap', () => {
+    const cyclic = [
+      { sessionId: 'a', parentSession: 'b' },
+      { sessionId: 'b', parentSession: 'a' },
+      { sessionId: 'self', parentSession: 'self' },
+      { sessionId: 'plain' },
+    ]
+    const orderedCycle = orderSessionsByLineage(cyclic)
+    expect(orderedCycle).toHaveLength(4)
+    expect(new Set(orderedCycle.map(entry => entry.session.sessionId))).toEqual(new Set(['a', 'b', 'self', 'plain']))
+    expect(orderedCycle.find(entry => entry.session.sessionId === 'self')).toMatchObject({ depth: 0 })
+    expect(orderedCycle.find(entry => entry.session.sessionId === 'plain')).toMatchObject({ depth: 0 })
+
+    const chain = Array.from({ length: SESSION_LINEAGE_MAX_DEPTH + 3 }, (_, index) => ({
+      sessionId: `n${index}`,
+      ...(index === 0 ? {} : { parentSession: `n${index - 1}` }),
+    }))
+    const orderedChain = orderSessionsByLineage(chain)
+    expect(orderedChain).toHaveLength(chain.length)
+    expect(orderedChain.every(entry => entry.depth <= SESSION_LINEAGE_MAX_DEPTH)).toBe(true)
+    // The child at the cap boundary is promoted to root level with an off-page parent tag
+    // instead of being dropped; the remaining chain stays bounded and present.
+    const promoted = orderedChain.filter(entry => entry.depth === 0 && entry.offPageParent !== undefined)
+    expect(promoted.length).toBeGreaterThan(0)
+    expect(promoted[0]).toMatchObject({ session: { sessionId: `n${SESSION_LINEAGE_MAX_DEPTH + 1}` }, offPageParent: `n${SESSION_LINEAGE_MAX_DEPTH}` })
+  })
+
+  it('keeps mergeSessionSearchRows working on lineage-ordered rows', () => {
+    const sessions = [
+      { sessionId: 'parent-id-0001', updatedAt: 300 },
+      { sessionId: 'child-id-0002', parentSession: 'parent-id-0001', updatedAt: 200 },
+      { sessionId: 'orphan-id-0003', parentSession: 'missing-parent-9999', updatedAt: 100 },
+    ]
+    const ordered = orderSessionsByLineage(sessions)
+    const baseRows = ordered.map(({ session, prefix, offPageParent }) => ({
+      label: `${prefix}${session.sessionId}`,
+      detail: offPageParent === undefined ? session.sessionId : `${session.sessionId} · ${sessionForkOfTag(offPageParent)}`,
+      value: session.sessionId,
+      keywords: session.sessionId,
+    }))
+    const merged = mergeSessionSearchRows(baseRows, [
+      { sessionId: 'body-hit', title: 'Body hit', field: 'response', snippet: 'matched body' },
+      { sessionId: 'child-id-0002', title: 'Child', field: 'prompt', snippet: 'child matched' },
+    ], { query: 'match', limit: 10 })
+    expect(merged.map(row => row.value)).toEqual(['body-hit', 'child-id-0002', 'parent-id-0001', 'orphan-id-0003'])
+    expect(merged[1]).toMatchObject({ label: '└─ child-id-0002', detail: '[prompt] child matched', searchMatch: 'match' })
+    // Tree-ordered metadata rows and their off-page `fork of <id8>` detail survive unchanged.
+    expect(merged[2]).toMatchObject({ label: 'parent-id-0001' })
+    expect(merged[3]?.detail).toContain('fork of missing-')
+    // Delete-mode picker exclusions drop both metadata rows and body hits for the active id.
+    const excluded = mergeSessionSearchRows(baseRows, [
+      { sessionId: 'active-id', title: 'Active', field: 'title', snippet: 'active match' },
+    ], { query: 'match', excludeSessionIds: ['active-id', 'orphan-id-0003'] })
+    expect(excluded.map(row => row.value)).toEqual(['parent-id-0001', 'child-id-0002'])
   })
 })

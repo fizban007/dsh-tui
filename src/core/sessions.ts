@@ -24,6 +24,8 @@ export const SESSION_SEARCH_MAX_LIMIT = 50
 export const SESSION_SEARCH_SNIPPET_CHARS = 160
 /** Longest title returned by `session/search` (ellipsis included). */
 export const SESSION_SEARCH_TITLE_CHARS = 120
+/** Deepest fork nesting the session picker indents under an on-page parent. */
+export const SESSION_LINEAGE_MAX_DEPTH = 4
 
 /** Semantic field the host's full-text session index matched. */
 export type SessionSearchField = 'title' | 'prompt' | 'response' | 'thinking' | 'tool-call' | 'tool-result'
@@ -62,6 +64,123 @@ export interface SessionSearchPickerRow {
   keywords?: string
   /** The query this row matched in the host index; keeps the row visible under that exact filter. */
   searchMatch?: string
+}
+
+/** The fields fork-lineage ordering needs from a listed session. */
+export interface SessionLineageInput {
+  sessionId: string
+  parentSession?: string
+  updatedAt?: number
+  createdAt?: number
+}
+
+/** One session in lineage render order with its tree marker and parent visibility. */
+export interface SessionLineageEntry<T extends SessionLineageInput = SessionLineageInput> {
+  session: T
+  /** Indentation depth under an on-page parent (0 for roots and off-page orphans). */
+  depth: number
+  /** Tree marker prefix for the row label (`├─ ` / `└─ `, nested with continuation bars). */
+  prefix: string
+  /** Whether the session's parent is on the same page and rendered above it. */
+  parentOnPage: boolean
+  /** The parent id when it is not on this page; render as {@link sessionForkOfTag}. */
+  offPageParent?: string
+}
+
+/** Compact `fork of <parent8>` tag for a fork whose parent is not on the page. */
+export function sessionForkOfTag(parentSession: string): string {
+  return `fork of ${parentSession.slice(0, 8)}`
+}
+
+/**
+ * Order listed sessions (already newest-first) into fork-lineage render order.
+ *
+ * Roots keep their input order. A session whose parent is on the page follows its
+ * parent as an indented child with `├─ ` / `└─ ` tree markers; nested levels carry
+ * continuation bars for their ancestors. An orphan whose parent is not on the page
+ * stays a root and carries `offPageParent` so the picker can show a `fork of <id8>` tag.
+ * A `visited` set and a bounded depth keep cycles and very deep chains safe: cycle
+ * members are emitted as roots and children past the depth cap are promoted to roots.
+ */
+export function orderSessionsByLineage<T extends SessionLineageInput>(
+  sessions: readonly T[],
+): Array<SessionLineageEntry<T>> {
+  const byId = new Map<string, T>()
+  for (const session of sessions) {
+    if (typeof session.sessionId === 'string' && session.sessionId.length > 0 && !byId.has(session.sessionId)) {
+      byId.set(session.sessionId, session)
+    }
+  }
+  const parentOf = (session: T): string | undefined => (
+    typeof session.parentSession === 'string' && session.parentSession.length > 0 ? session.parentSession : undefined
+  )
+  const recency = (session: T): number => {
+    const updated = typeof session.updatedAt === 'number' && Number.isFinite(session.updatedAt) ? session.updatedAt : 0
+    const created = typeof session.createdAt === 'number' && Number.isFinite(session.createdAt) ? session.createdAt : 0
+    return Math.max(updated, created)
+  }
+  const newestFirst = (list: readonly T[]): T[] => [...list].sort((left, right) => recency(right) - recency(left))
+  const children = new Map<string, T[]>()
+  for (const session of sessions) {
+    const parent = parentOf(session)
+    if (parent === undefined || parent === session.sessionId || !byId.has(parent)) continue
+    const list = children.get(parent) ?? []
+    list.push(session)
+    children.set(parent, list)
+  }
+  for (const [parent, list] of children) children.set(parent, newestFirst(list))
+  const ordered: Array<SessionLineageEntry<T>> = []
+  const visited = new Set<string>()
+  const walk = (
+    session: T,
+    depth: number,
+    ancestorLast: readonly boolean[],
+    isLast: boolean,
+    offPageParent?: string,
+  ): void => {
+    if (visited.has(session.sessionId)) return
+    visited.add(session.sessionId)
+    const prefix = depth === 0
+      ? ''
+      : `${ancestorLast.map(last => (last ? '   ' : '│  ')).join('')}${isLast ? '└─ ' : '├─ '}`
+    ordered.push({
+      session,
+      depth,
+      prefix,
+      parentOnPage: depth > 0 && offPageParent === undefined,
+      ...(offPageParent === undefined ? {} : { offPageParent }),
+    })
+    const kids = (children.get(session.sessionId) ?? []).filter(kid => !visited.has(kid.sessionId))
+    if (kids.length === 0) return
+    if (depth >= SESSION_LINEAGE_MAX_DEPTH) {
+      // Past the depth cap, promote descendants to roots with the off-page tag rather than
+      // dropping them from the picker; the visited set still prevents cycles.
+      for (const kid of kids) walk(kid, 0, [], true, session.sessionId)
+      return
+    }
+    const childAncestors = depth === 0 ? [] : [...ancestorLast, isLast]
+    kids.forEach((kid, index) => {
+      walk(kid, depth + 1, childAncestors, index === kids.length - 1)
+    })
+  }
+  const roots: T[] = []
+  for (const session of sessions) {
+    if (visited.has(session.sessionId)) continue
+    const parent = parentOf(session)
+    if (parent !== undefined && parent !== session.sessionId && byId.has(parent)) continue
+    roots.push(session)
+  }
+  for (const session of newestFirst(roots)) {
+    if (visited.has(session.sessionId)) continue
+    const parent = parentOf(session)
+    if (parent !== undefined && parent !== session.sessionId) walk(session, 0, [], true, parent)
+    else walk(session, 0, [], true)
+  }
+  // Cycle members are unreachable from any root: emit each path as roots so no entry is lost.
+  for (const session of sessions) {
+    if (!visited.has(session.sessionId)) walk(session, 0, [], true)
+  }
+  return ordered
 }
 
 /** Trim and bound a search query to the bridge's accepted length (surrogate-safe). */
@@ -150,15 +269,17 @@ export function formatSessionSearchMatch(hit: SessionSearchHit): string | undefi
 export function mergeSessionSearchRows<T extends SessionSearchPickerRow>(
   baseRows: readonly T[],
   hits: readonly SessionSearchHit[],
-  options: { query: string; currentSessionId?: string; limit?: number },
+  options: { query: string; currentSessionId?: string; limit?: number; excludeSessionIds?: readonly string[] },
 ): SessionSearchPickerRow[] {
   const matchQuery = options.query.trim()
+  const excluded = new Set(options.excludeSessionIds ?? [])
   const baseById = new Map<string, T>()
   for (const row of baseRows) if (!baseById.has(row.value)) baseById.set(row.value, row)
   const maxHits = boundSessionSearchLimit(options.limit)
   const seen = new Set<string>()
   const merged: SessionSearchPickerRow[] = []
   for (const hit of hits) {
+    if (excluded.has(hit.sessionId)) continue
     if (seen.has(hit.sessionId) || seen.size >= maxHits) continue
     seen.add(hit.sessionId)
     const base = baseById.get(hit.sessionId)
@@ -189,7 +310,7 @@ export function mergeSessionSearchRows<T extends SessionSearchPickerRow>(
     }
   }
   for (const base of baseRows) {
-    if (!seen.has(base.value)) merged.push({ ...base })
+    if (!seen.has(base.value) && !excluded.has(base.value)) merged.push({ ...base })
   }
   return merged
 }

@@ -11529,3 +11529,268 @@ describe('workspace full-text search in the /sessions and /resume picker (Piece 
     await tick()
   }, 20_000)
 })
+
+describe('session lifecycle polish: fork lineage, /delete and Ctrl+D (Piece 2)', () => {
+  const sleep = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms) })
+
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  function mountFull(controller: SessionController, columns = 90, rows = 24): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (condition()) return
+      await sleep(10)
+    }
+    throw new Error('timed out waiting for screen')
+  }
+
+  interface PickerSession {
+    sessionId: string
+    cwd?: string
+    createdAt: number
+    updatedAt?: number
+    live?: boolean
+    title?: string
+    preview?: string
+    parentSession?: string
+  }
+
+  function lifecycleController(options: {
+    bridgeMethods?: string[]
+    sessions?: PickerSession[]
+    deleteError?: Error
+  }) {
+    const { controller, notices } = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      cwd: '/work',
+      sessionId: 'current-session',
+      bridgeMethods: options.bridgeMethods ?? ['session/list', 'session/delete'],
+    }))
+    const stub = controller as unknown as Record<string, any>
+    const deleteCalls: string[] = []
+    stub.listSessions = async () => options.sessions ?? []
+    stub.resumeSession = async (sessionId: string) => ({
+      sessionId, title: 'resumed', turns: 0, hiddenTurns: 0, replayed: false,
+    })
+    stub.deleteSession = async (sessionId: string) => {
+      deleteCalls.push(sessionId)
+      if (options.deleteError !== undefined) throw options.deleteError
+      return { sessionId, deletedSessionIds: [sessionId] }
+    }
+    return { controller, notices, deleteCalls }
+  }
+
+  async function runSlash(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+  }
+
+  it('renders fork lineage with tree markers and an off-page fork badge in /sessions', async () => {
+    const fixture = lifecycleController({
+      bridgeMethods: ['session/list'],
+      sessions: [
+        { sessionId: 'root-session-0001', cwd: '/work', createdAt: 100, updatedAt: 400, title: 'Root session', parentSession: undefined },
+        { sessionId: 'child-1-0002', cwd: '/work', createdAt: 110, updatedAt: 350, title: 'First fork', parentSession: 'root-session-0001' },
+        { sessionId: 'child-2-0003', cwd: '/work', createdAt: 120, updatedAt: 300, title: 'Second fork', parentSession: 'root-session-0001' },
+        { sessionId: 'orphan-session-0004', cwd: '/work', createdAt: 130, updatedAt: 250, title: 'Orphan fork', parentSession: 'deadbeef-1111-2222-3333-444455556666' },
+      ],
+    })
+    const { app, stdin, stdout } = mountFull(fixture.controller)
+    await tick()
+    await runSlash(stdin, '/sessions')
+    await waitFor(() => lastScreen(stdout).includes('Root session'))
+    const frame = lastScreen(stdout)
+    expect(frame).toContain('Root session')
+    expect(frame).toContain('├─ First fork')
+    expect(frame).toContain('└─ Second fork')
+    expect(frame).toContain('Orphan fork')
+    expect(frame).toContain('fork of deadbeef')
+    // Descendants follow their parent and their rows carry no off-page tag.
+    const rootAt = frame.indexOf('Root session')
+    expect(frame.indexOf('├─ First fork')).toBeGreaterThan(rootAt)
+    expect(frame.indexOf('└─ Second fork')).toBeGreaterThan(frame.indexOf('├─ First fork'))
+    expect(frame.indexOf('Orphan fork')).toBeGreaterThan(frame.indexOf('└─ Second fork'))
+    expect(frame.slice(frame.indexOf('├─ First fork')).split('\n')[0]).not.toContain('fork of')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('opens /delete picker without the current session and confirms before deleting', async () => {
+    const fixture = lifecycleController({
+      sessions: [
+        { sessionId: 'current-session', cwd: '/work', createdAt: 400, title: 'Current title' },
+        { sessionId: 'del00001-aaaa-bbbb-cccc-dddddddddddd', cwd: '/work', createdAt: 300, title: 'Old alpha' },
+        { sessionId: 'del00002-aaaa-bbbb-cccc-dddddddddddd', cwd: '/work', createdAt: 200, title: 'Old beta' },
+      ],
+    })
+    const { app, stdin, stdout } = mountFull(fixture.controller)
+    await tick()
+    await runSlash(stdin, '/delete')
+    await waitFor(() => lastScreen(stdout).includes('Delete a session'))
+    const pickerFrame = lastScreen(stdout)
+    expect(pickerFrame).toContain('Old alpha')
+    expect(pickerFrame).toContain('Old beta')
+    expect(pickerFrame).not.toContain('Current title')
+
+    // Enter on the first row opens the confirmation modal; Cancel is selected by default.
+    stdin.write('\r')
+    await tick()
+    await waitFor(() => lastScreen(stdout).includes('Delete session?'))
+    const confirmFrame = lastScreen(stdout)
+    expect(confirmFrame).toContain('Old alpha')
+    expect(confirmFrame).toContain('del00001')
+    expect(confirmFrame).toContain('❯ Cancel')
+    expect(confirmFrame).toContain('Delete session')
+    // Confirm modal is not filterable; Enter on the default Cancel row deletes nothing.
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(fixture.deleteCalls).toEqual([])
+    expect(lastScreen(stdout)).not.toContain('Delete session?')
+
+    // Reopen, confirm, move to Delete session and confirm.
+    await runSlash(stdin, '/delete')
+    await waitFor(() => lastScreen(stdout).includes('Delete a session'))
+    stdin.write('\r')
+    await tick()
+    await waitFor(() => lastScreen(stdout).includes('Delete session?'))
+    stdin.write('\x1b[B')
+    await tick()
+    expect(lastScreen(stdout)).toContain('❯ Delete session')
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(fixture.deleteCalls).toEqual(['del00001-aaaa-bbbb-cccc-dddddddddddd'])
+    expect(fixture.notices).toContainEqual(['Deleted session Old alpha (del00001)', 'dim'])
+    expect(lastScreen(stdout)).not.toContain('Delete session?')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('/delete <id-or-title> resolves through the session list, refuses the active session, and confirms', async () => {
+    const fixture = lifecycleController({
+      sessions: [
+        { sessionId: 'current-session', cwd: '/work', createdAt: 400, title: 'Current title' },
+        { sessionId: 'del00002-aaaa-bbbb-cccc-dddddddddddd', cwd: '/work', createdAt: 200, title: 'Old beta' },
+      ],
+    })
+    const { app, stdin, stdout } = mountFull(fixture.controller)
+    await tick()
+    await runSlash(stdin, '/delete Old beta')
+    await waitFor(() => lastScreen(stdout).includes('Delete session?'))
+    const frame = lastScreen(stdout)
+    expect(frame).toContain('Old beta')
+    expect(frame).toContain('del00002')
+    expect(frame).toContain('❯ Cancel')
+    stdin.write('\x1b[B')
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(fixture.deleteCalls).toEqual(['del00002-aaaa-bbbb-cccc-dddddddddddd'])
+    expect(fixture.notices).toContainEqual(['Deleted session Old beta (del00002)', 'dim'])
+
+    // Resolving the active session refuses cleanly without opening a confirmation.
+    await runSlash(stdin, '/delete Current title')
+    await tick()
+    expect(fixture.notices).toContainEqual(['Cannot delete the active session', 'warn'])
+    expect(lastScreen(stdout)).not.toContain('Delete session?')
+    expect(fixture.deleteCalls).toHaveLength(1)
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('Ctrl+D on a highlighted /sessions row opens confirmation only when session/delete is advertised, and letters filter', async () => {
+    const fixture = lifecycleController({
+      sessions: [
+        { sessionId: 'current-session', cwd: '/work', createdAt: 400, title: 'Current title' },
+        { sessionId: 'del00003-aaaa-bbbb-cccc-dddddddddddd', cwd: '/work', createdAt: 300, title: 'Older row' },
+      ],
+    })
+    const { app, stdin, stdout } = mountFull(fixture.controller)
+    await tick()
+    await runSlash(stdin, '/sessions')
+    await waitFor(() => lastScreen(stdout).includes('Sessions'))
+    // The current row is row 0, so the first non-current row is selected by default.
+    expect(lastScreen(stdout)).toContain('❯ Older row')
+    // A plain `d` is filter text, never a delete shortcut.
+    stdin.write('d')
+    await tick()
+    expect(lastScreen(stdout)).toContain('filter: d')
+    expect(lastScreen(stdout)).not.toContain('Delete session?')
+    stdin.write('\x7f')
+    await tick()
+    stdin.write('\x1b[B')
+    await tick()
+    // Ctrl+D opens the confirmation naming the highlighted non-current session.
+    stdin.write('\x04')
+    await tick()
+    await waitFor(() => lastScreen(stdout).includes('Delete session?'))
+    expect(lastScreen(stdout)).toContain('Older row')
+    expect(lastScreen(stdout)).toContain('del00003')
+    stdin.write('\r')
+    await tick()
+    expect(fixture.deleteCalls).toEqual([])
+    app.unmount()
+    await tick()
+
+    // Unadvertised: Ctrl+D leaves the picker open and never calls delete.
+    const unadvertised = lifecycleController({
+      bridgeMethods: ['session/list'],
+      sessions: [
+        { sessionId: 'current-session', cwd: '/work', createdAt: 400, title: 'Current title' },
+        { sessionId: 'del00003-aaaa-bbbb-cccc-dddddddddddd', cwd: '/work', createdAt: 300, title: 'Older row' },
+      ],
+    })
+    const second = mountFull(unadvertised.controller)
+    await tick()
+    await runSlash(second.stdin, '/sessions')
+    await waitFor(() => lastScreen(second.stdout).includes('Sessions'))
+    second.stdin.write('\x04')
+    await tick()
+    expect(lastScreen(second.stdout)).toContain('Sessions')
+    expect(lastScreen(second.stdout)).not.toContain('Delete session?')
+    expect(unadvertised.deleteCalls).toEqual([])
+    second.app.unmount()
+    await tick()
+  }, 20_000)
+})

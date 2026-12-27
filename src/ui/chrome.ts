@@ -775,7 +775,7 @@ export interface PickerRow {
 }
 
 export interface Picker {
-  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config' | 'profile'
+  action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'delete-confirm' | 'theme' | 'config' | 'profile'
   /**
    * Identity of the approval request this picker belongs to (`PendingApproval.id`). Part of
    * the memo key for the wrapped preview rows (see {@link approvalPreviewMemoStats}), so two
@@ -791,6 +791,10 @@ export interface Picker {
   allowTyped?: boolean
   /** A profile's picker (`action === 'profile'`): called with the chosen row's value. */
   onSelect?: (value: string) => void | Promise<void>
+  /** What choosing a row in a `session` picker does (default `resume`; `delete` confirms deletion). */
+  sessionAction?: 'resume' | 'delete'
+  /** The session a `delete-confirm` picker will delete (title and id named in its subtitle). */
+  deleteTarget?: { sessionId: string; title: string }
   /**
    * Prominent content drawn between the subtitle and the rows — an approval's command
    * or file path. Each entry is one logical line; it is wrapped to the picker body and

@@ -50,6 +50,8 @@ Options:
   --inline              use the inline scrollback UI instead of the fullscreen TUI
   -c, --continue        continue the most recent session in this directory
   --resume [id|title]   resume a session by id or title; with no argument, open the resume picker
+  --fork [id|title]     fork a stored session at startup and resume the child (bare forks the newest
+                        session in this directory; with --resume [id|title], forks that session)
   -w, --worktree [name] run in a git worktree under $XDG_STATE_HOME/dsh-tui/worktrees/<repo>/<name>
                         (branch dst/<name>; reuses an existing worktree, never deletes it; a
                         name is generated when omitted; use -- before a prompt if omitting it)
@@ -403,6 +405,60 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
   return { args, ...(resumeId === undefined ? {} : { resumeId }), resumePicker }
 }
 
+/**
+ * Extract the optional `--fork` selection before `parseArgs`.
+ *
+ * `--fork` alone forks the most recent session in the workspace; `--fork <id-or-title>`
+ * and `--fork=<id-or-title>` name the stored session to fork. A following token that
+ * starts with `-` or names a subcommand is not a fork target, so `--fork --resume abc`
+ * leaves `--resume abc` for {@link extractResume} and bare `--fork` for the newest session.
+ * Everything from `--` onward and everything after a `raw`/`exec` prompt begins passes
+ * through verbatim.
+ */
+export function extractFork(argv: string[]): { args: string[]; forkRequested: boolean; forkTarget?: string } {
+  const args: string[] = []
+  let forkRequested = false
+  let forkTarget: string | undefined
+  let subcommand: string | undefined
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index] ?? ''
+    if (arg === '--') {
+      args.push(...argv.slice(index))
+      break
+    }
+    if ((subcommand === 'raw' || subcommand === 'exec') && (arg === '-' || !arg.startsWith('-'))) {
+      args.push(...argv.slice(index))
+      break
+    }
+    if (arg === '--fork') {
+      forkRequested = true
+      const next = argv[index + 1]
+      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+        forkTarget = next
+        index++
+      }
+      continue
+    }
+    if (arg.startsWith('--fork=')) {
+      forkRequested = true
+      const value = arg.slice('--fork='.length)
+      if (value.length > 0) forkTarget = value
+      continue
+    }
+    args.push(arg)
+    if (VALUE_FLAGS.has(arg)) {
+      const value = argv[index + 1]
+      if (value !== undefined) {
+        args.push(value)
+        index++
+      }
+      continue
+    }
+    if (subcommand === undefined && !arg.startsWith('-')) subcommand = arg
+  }
+  return { args, forkRequested, ...(forkTarget === undefined ? {} : { forkTarget }) }
+}
+
 export interface ExtractedWorktree {
   args: string[]
   worktree?: { name?: string }
@@ -488,21 +544,25 @@ export function extractWorktree(argv: string[]): ExtractedWorktree {
 export function parseCliArgs(argv: string[]) {
   const worktree = extractWorktree(argv)
   const resume = extractResume(worktree.args)
+  const fork = extractFork(resume.args)
   // A `raw` prompt may itself contain a flag-shaped word (`raw explain the --resume flag`):
   // those tokens are prompt text. Only the part before the prompt is option-parsed, and the
   // prompt region is split so a known flag after it still parses (`raw "fix it" --yes`) while
   // everything else stays literal prompt text, in order.
-  const promptStart = rawPromptStart(resume.args)
-  const { options, prompt } = partitionRawTail(resume.args.slice(promptStart))
+  const promptStart = rawPromptStart(fork.args)
+  const { options, prompt } = partitionRawTail(fork.args.slice(promptStart))
   const parsed = parseArgs({
-    args: [...resume.args.slice(0, promptStart), ...options],
+    args: [...fork.args.slice(0, promptStart), ...options],
     allowPositionals: true,
     options: CLI_OPTIONS,
   })
   return {
     values: parsed.values,
     positionals: [...parsed.positionals, ...prompt],
-    resume,
+    resume: { ...resume, args: fork.args },
+    ...(fork.forkRequested
+      ? { fork: fork.forkTarget === undefined ? {} : { target: fork.forkTarget } }
+      : {}),
     ...(worktree.worktree === undefined ? {} : { worktree: worktree.worktree }),
   }
 }
@@ -584,7 +644,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
-  const { values, positionals, resume, worktree: worktreeFlag } = parsed
+  const { values, positionals, resume, worktree: worktreeFlag, fork: forkFlag } = parsed
+  const forkRequested = forkFlag !== undefined
+  const forkTarget = forkFlag?.target
   if (values.version === true) {
     console.log(VERSION)
     return 0
@@ -621,6 +683,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   if (worktreeFlag !== undefined && (command === 'setup' || command === 'update' || command === 'doctor')) {
     return usageFail('-w/--worktree is supported only for the interactive UI and profile commands (tui, exec, probe, raw)')
+  }
+  if (forkRequested && command !== 'tui') {
+    return usageFail('--fork is supported only for the interactive UI (dst --fork [id|title])')
   }
   if (command === 'setup') {
     // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
@@ -871,6 +936,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error('choose either -c/--continue or --resume [id]')
     return 2
   }
+  if (forkRequested) {
+    if (forkTarget !== undefined && values['continue'] === true) {
+      console.error('choose either -c/--continue or --fork <id-or-title>')
+      return 2
+    }
+    if (forkTarget !== undefined && resume.resumeId !== undefined && forkTarget !== resume.resumeId) {
+      return usageFail('--fork <id-or-title> conflicts with --resume <other>: pass one session or name the same one')
+    }
+    if (resume.resumePicker) {
+      return usageFail('--fork cannot be combined with bare --resume; pass --fork <id-or-title> or --resume <id-or-title> --fork')
+    }
+  }
   // The interactive UI needs a TTY: checked BEFORE anything is spawned or the TUI graph is
   // imported, so `echo hi | dst` still exits 2 without loading react/ink or starting `dsh`
   // (v0.6.2 Pass 2 P2).
@@ -969,6 +1046,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(values['continue'] === true ? { continueSession: true } : {}),
       ...(resume.resumeId === undefined ? {} : { resumeSessionId: resume.resumeId }),
       ...(resume.resumePicker ? { resumePicker: true } : {}),
+      ...(forkFlag === undefined ? {} : { fork: forkFlag }),
       ...(worktree === undefined ? {} : { worktree }),
     })
   } catch (error) {

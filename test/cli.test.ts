@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  MAX_MAX_TOKENS, configOverridesFromFlags, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
+  MAX_MAX_TOKENS, configOverridesFromFlags, extractFork, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
 } from '../src/cli.js'
 
 describe('--resume argument parsing', () => {
@@ -46,6 +46,70 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume', 'tui', '--inline'])).toEqual({ args: ['tui', '--inline'], resumePicker: true })
     expect(extractResume(['--resume', 'update'])).toEqual({ args: ['update'], resumePicker: true })
     expect(extractResume(['--resume', 'setup', '--only', 'flare'])).toEqual({ args: ['setup', '--only', 'flare'], resumePicker: true })
+  })
+})
+
+describe('--fork argument parsing and validation', () => {
+  it('treats a bare --fork as forking the newest session in cwd', () => {
+    expect(extractFork(['--fork'])).toEqual({ args: [], forkRequested: true })
+    expect(extractFork(['--fork', '--profile', 'flare'])).toEqual({ args: ['--profile', 'flare'], forkRequested: true })
+    expect(extractFork(['--fork='])).toEqual({ args: [], forkRequested: true })
+    expect(parseCliArgs(['--fork']).fork).toEqual({})
+    expect(parseCliArgs(['--fork=']).fork).toEqual({})
+  })
+
+  it('keeps --fork <id> and --fork=<id> as the session to fork', () => {
+    expect(extractFork(['--fork', 'abc123', '--cwd', '/x']))
+      .toEqual({ args: ['--cwd', '/x'], forkRequested: true, forkTarget: 'abc123' })
+    expect(extractFork(['--fork=abc123'])).toEqual({ args: [], forkRequested: true, forkTarget: 'abc123' })
+    expect(parseCliArgs(['--fork', 'abc123']).fork).toEqual({ target: 'abc123' })
+    expect(parseCliArgs(['--fork=abc123']).fork).toEqual({ target: 'abc123' })
+    // Never takes a subcommand as the fork target.
+    expect(extractFork(['--fork', 'probe'])).toEqual({ args: ['probe'], forkRequested: true })
+    expect(extractFork(['--fork', 'raw', 'hi'])).toEqual({ args: ['raw', 'hi'], forkRequested: true })
+  })
+
+  it('combines with --resume and leaves raw prompts containing --fork as text', () => {
+    expect(extractFork(['--fork', '--resume', 'abc123'])).toEqual({ args: ['--resume', 'abc123'], forkRequested: true })
+    const combined = parseCliArgs(['--resume', 'abc123', '--fork'])
+    expect(combined.resume).toEqual({ args: [], resumeId: 'abc123', resumePicker: false })
+    expect(combined.fork).toEqual({})
+    const same = parseCliArgs(['--fork', 'abc123', '--resume', 'abc123'])
+    expect(same.fork).toEqual({ target: 'abc123' })
+    expect(same.resume.resumeId).toBe('abc123')
+    expect(parseCliArgs(['--fork', '--resume', 'abc123']).fork).toEqual({})
+    expect(parseCliArgs(['--fork', '--resume', 'abc123']).resume.resumeId).toBe('abc123')
+    // Raw prompt text stays literal after the first prompt word and after `--`.
+    expect(parseCliArgs(['raw', 'explain', '--fork']).positionals).toEqual(['raw', 'explain', '--fork'])
+    expect(parseCliArgs(['raw', 'explain', '--fork']).fork).toBeUndefined()
+    expect(parseCliArgs(['--', '--fork']).positionals).toEqual(['--fork'])
+    expect(extractFork(['--', '--fork'])).toEqual({ args: ['--', '--fork'], forkRequested: false })
+  })
+
+  it('rejects conflicting --fork/--resume/--continue combinations and non-TUI commands with exit 2', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const different = await main(['--fork', 'one-session', '--resume', 'other-session'])
+      expect(different).toBe(2)
+      expect(error.mock.calls.flat().join('\n')).toContain('conflicts with --resume')
+
+      error.mockClear()
+      const continueConflict = await main(['--fork', 'one-session', '--continue'])
+      expect(continueConflict).toBe(2)
+      expect(error.mock.calls.flat().join('\n')).toContain('choose either -c/--continue or --fork <id-or-title>')
+
+      error.mockClear()
+      const pickerConflict = await main(['--resume', '--fork'])
+      expect(pickerConflict).toBe(2)
+      expect(error.mock.calls.flat().join('\n')).toContain('cannot be combined with bare --resume')
+
+      error.mockClear()
+      const nonTui = await main(['--fork', 'probe'])
+      expect(nonTui).toBe(2)
+      expect(error.mock.calls.flat().join('\n')).toContain('--fork is supported only for the interactive UI')
+    } finally {
+      error.mockRestore()
+    }
   })
 })
 

@@ -38,6 +38,8 @@ export interface ListedSession {
   live: boolean
   title?: string
   preview?: string
+  /** Direct parent session id when the stored header records fork lineage. */
+  parentSession?: string
 }
 
 /** What the listing derives from a session's log: its last activity, title and preview. */
@@ -232,7 +234,16 @@ export async function listSessionsFrom(
     if (header === undefined || header.origin === 'subagent') continue
     if (typeof header.cwd !== 'string' || !header.cwd.startsWith('/')) continue
     if (cwdFilter !== undefined && resolvePath(header.cwd) !== cwdFilter) continue
-    sessions.push({ sessionId: header.id, cwd: header.cwd, createdAt: header.createdAt ?? 0, live: live.has(header.id) })
+    const parentSession = typeof header.parentSession === 'string' && header.parentSession.length > 0
+      ? header.parentSession
+      : undefined
+    sessions.push({
+      sessionId: header.id,
+      cwd: header.cwd,
+      createdAt: header.createdAt ?? 0,
+      live: live.has(header.id),
+      ...(parentSession === undefined ? {} : { parentSession }),
+    })
     stamps.set(header.id, snapshotStamp(snapshot))
   }
   for (const session of sessions) {
@@ -537,4 +548,104 @@ export async function searchSessions(
     return { hits: [], indexing: false }
   }
   return { hits: sanitizeSearchHits(outcome.items, limit), indexing: outcome.indexing }
+}
+
+/** What `session/delete` removed. */
+export interface DeleteStoredSessionResult {
+  deleted: true
+  /** The requested session id. */
+  sessionId: string
+  /** Every id removed, root first (descendants included when the workspace registry deletes them). */
+  deletedSessionIds: string[]
+}
+
+/** Host services and guards `session/delete` needs; injected so tests can fake them. */
+export interface DeleteStoredSessionHost {
+  /** `ctx.sessionPersistence` (`@deepseek-ai/dsh-session-persistence`). */
+  sessionPersistence?: any
+  /** `ctx.workspaceRegistry` (`@deepseek-ai/dsh-workspace`, 0.4.x workspace layers). */
+  workspaceRegistry?: any
+  sessionId: unknown
+  /** Whether the bridge or host still holds the session live/open. */
+  isLive?: (sessionId: string) => boolean
+  /** Called once the deletion service confirms the ids removed. */
+  onDeleted?: (sessionIds: readonly string[]) => void
+}
+
+function persistenceDeleteSupported(persistence: any): boolean {
+  if (persistence === undefined || persistence === null) return false
+  if (typeof persistence.capabilities === 'function') {
+    const capabilities = persistence.capabilities()
+    if (capabilities !== null && typeof capabilities === 'object'
+      && typeof (capabilities as { then?: unknown }).then !== 'function') {
+      return (capabilities as { delete?: unknown }).delete === true
+    }
+  }
+  return typeof persistence.reserveDeletion === 'function'
+}
+
+/**
+ * `session/delete`: permanently delete one stored session through the host's verified
+ * DSH deletion API.
+ *
+ * Prefers `ctx.workspaceRegistry.deleteSession(sessionId)` when the workspace registry is
+ * mounted (DSH 0.4.x): it also stops and removes subagent/side descendants and clears the
+ * registry's headers/accounts/archive/pin sets, returning the deleted ids root first.
+ * Otherwise falls back to `ctx.sessionPersistence.reserveDeletion(sessionId)` (0.4.x JSONL
+ * persistence; `capabilities().delete: true`), deleting through the held reservation so the
+ * write lock is released correctly on success and on failure. A currently live/open session
+ * is refused before any deletion call, and unsupported persistence (0.3.x has neither API;
+ * SQLite reports `delete: false`) fails with a clear error instead of touching files
+ * directly.
+ */
+export async function deleteStoredSession(host: DeleteStoredSessionHost): Promise<DeleteStoredSessionResult> {
+  const rawId = host.sessionId
+  if (typeof rawId !== 'string' || rawId.trim().length === 0) {
+    throw new TypeError('sessionId must be a non-empty string')
+  }
+  const sessionId = rawId.trim()
+  if (host.isLive?.(sessionId) === true) {
+    throw new Error(`cannot delete session ${sessionId}: it is live/open in this profile`)
+  }
+  const workspaceRegistry = host.workspaceRegistry
+  const persistence = host.sessionPersistence
+  let deletedSessionIds: string[] = []
+  if (workspaceRegistry !== undefined && workspaceRegistry !== null
+    && typeof workspaceRegistry.deleteSession === 'function') {
+    if (persistence !== undefined && persistence !== null
+      && typeof persistence.capabilities === 'function' && !persistenceDeleteSupported(persistence)) {
+      throw new Error('session/delete needs a session persistence backend that supports deletion')
+    }
+    const returned = await workspaceRegistry.deleteSession(sessionId)
+    const ids = Array.isArray(returned)
+      ? returned.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+      : []
+    deletedSessionIds = ids.length > 0 ? [...new Set(ids)] : [sessionId]
+  } else if (persistence !== undefined && persistence !== null
+    && typeof persistence.reserveDeletion === 'function') {
+    if (!persistenceDeleteSupported(persistence)) {
+      throw new Error('session/delete needs a session persistence backend that supports deletion')
+    }
+    if (typeof persistence.stat === 'function') {
+      const existing = await persistence.stat(sessionId)
+      if (existing === undefined || existing === null) {
+        throw new Error(`cannot delete session ${sessionId}: no such stored session`)
+      }
+    }
+    const reservation = await persistence.reserveDeletion(sessionId)
+    if (reservation === undefined || reservation === null || typeof reservation.delete !== 'function') {
+      throw new Error('session persistence returned no deletion reservation')
+    }
+    try {
+      await reservation.delete()
+    } catch (error) {
+      try { await reservation.release?.() } catch { /* best-effort release after a failed delete */ }
+      throw error
+    }
+    deletedSessionIds = [sessionId]
+  } else {
+    throw new Error('session/delete needs the workspaceRegistry or sessionPersistence deletion service in this profile')
+  }
+  host.onDeleted?.(deletedSessionIds)
+  return { deleted: true, sessionId, deletedSessionIds }
 }

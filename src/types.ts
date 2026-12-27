@@ -66,4 +66,6 @@ export interface SessionSummary {
   live: boolean
   title?: string
   preview?: string
+  /** Parent session id for a forked/rewind child (absent on root sessions). */
+  parentSession?: string
 }

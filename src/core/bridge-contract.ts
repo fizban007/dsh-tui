@@ -49,6 +49,8 @@ export const BRIDGE_METHODS = {
   sessionFork: 'session/fork',
   /** Search stored sessions in a workspace through the host's session-search service. */
   sessionSearch: 'session/search',
+  /** Delete a stored session through the host's session deletion service. */
+  sessionDelete: 'session/delete',
   /** List the models the provider offers. */
   llmCatalog: 'llm/catalog',
   /** Report one model's route and options. */

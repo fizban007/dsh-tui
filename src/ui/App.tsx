@@ -66,9 +66,11 @@ import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 import {
-  mergeSessionSearchRows, sessionSearchQueryFromFilter, SESSION_SEARCH_DEFAULT_LIMIT,
+  lookupResumeSessionId, mergeSessionSearchRows, orderSessionsByLineage, RESUME_SCAN_LIMIT,
+  sessionForkOfTag, sessionSearchQueryFromFilter, SESSION_SEARCH_DEFAULT_LIMIT,
   type SessionSearchHit, type SessionSearchResult,
 } from '../core/sessions.js'
+import type { SessionSummary } from '../types.js'
 import {
   createUiStore, type ApprovalInspect, type BottomPanel, type PickerInstance, type QuestionFlow,
   type RewindChoice, type UiPrefsState, type UiStore,
@@ -968,6 +970,7 @@ export function App({
       query: current.filter.trim(),
       currentSessionId: state.sessionId,
       limit: SESSION_SEARCH_DEFAULT_LIMIT,
+      ...(current.sessionAction === 'delete' ? { excludeSessionIds: [state.sessionId] } : {}),
     })
     const subtitle = indexing ? `${base.subtitle} · indexing…` : base.subtitle
     const selected = pickerShown(current).includes(current.index) ? current.rows[current.index] : undefined
@@ -2058,20 +2061,36 @@ export function App({
     }
   }
 
-  /** The searchable session picker behind `/resume`, `/sessions` and bare `--resume`. */
-  const openSessionsPicker = async (heading: string): Promise<void> => {
+  /**
+   * The searchable session picker behind `/resume`, `/sessions`, `/delete` and bare
+   * `--resume`. Rows follow fork lineage (children indented under on-page parents, an
+   * off-page parent tagged `fork of <id8>`); `sessionAction: 'delete'` excludes the
+   * active session and turns a selected row into a delete confirmation instead of a resume.
+   */
+  const openSessionsPicker = async (
+    heading: string,
+    options: { sessionAction?: 'resume' | 'delete' } = {},
+  ): Promise<void> => {
     const token = beginAsyncPicker()
+    const sessionAction = options.sessionAction ?? 'resume'
     try {
-      const sessions = await controller.listSessions({ cwd: state.cwd, limit: SESSION_SEARCH_DEFAULT_LIMIT })
+      const loaded = await controller.listSessions({ cwd: state.cwd, limit: SESSION_SEARCH_DEFAULT_LIMIT })
       if (ui.get().pendingPickerToken !== token) return
-      const rows: PickerRow[] = sessions.map(session => {
+      const sessions = sessionAction === 'delete'
+        ? loaded.filter(session => session.sessionId !== state.sessionId)
+        : loaded
+      const ordered = orderSessionsByLineage(sessions)
+      const rows: PickerRow[] = ordered.map(({ session, prefix, offPageParent }) => {
         const current = session.sessionId === state.sessionId
-        const label = `${session.title ?? session.preview ?? '(untitled)'}${current ? '  (current)' : ''}`
-        const keywords = [session.title ?? '', session.preview ?? '', session.sessionId]
+        const title = session.title ?? session.preview ?? '(untitled)'
+        const label = `${prefix}${title}${current ? '  (current)' : ''}`
+        const baseDetail = `${session.live ? 'live · ' : ''}${session.sessionId.slice(0, 8)} · ${whenLabel(session.updatedAt ?? session.createdAt)}`
+        const detail = offPageParent === undefined ? baseDetail : `${baseDetail} · ${sessionForkOfTag(offPageParent)}`
+        const keywords = [session.title ?? '', session.preview ?? '', session.sessionId, session.parentSession ?? '']
           .filter(part => part.length > 0).join(' ')
         return {
           label,
-          detail: `${session.live ? 'live · ' : ''}${session.sessionId.slice(0, 8)} · ${whenLabel(session.updatedAt ?? session.createdAt)}`,
+          detail,
           value: session.sessionId,
           keywords,
         }
@@ -2081,23 +2100,61 @@ export function App({
         // the metadata page (or an empty page) may match once the user types a query.
         if (!state.bridgeMethods.includes(BRIDGE_METHODS.sessionSearch)) {
           if (!clearPendingPicker(token)) return
-          controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
+          controller.addInfo([[{
+            text: sessionAction === 'delete'
+              ? `No other sessions in ${state.cwd} to delete.`
+              : `No earlier sessions in ${state.cwd}.`,
+            dim: true,
+          }]])
           return
         }
       }
       resetSessionSearchState()
-      const subtitle = `${state.cwd} · newest first`
+      const deleteCapable = state.bridgeMethods.includes(BRIDGE_METHODS.sessionDelete)
+      const subtitle = sessionAction === 'delete'
+        ? `${state.cwd} · select a session to delete`
+        : `${state.cwd} · newest first${deleteCapable ? ' · Ctrl+D delete' : ''}`
       sessionPickerBaseRef.current = { rows, subtitle }
       const firstOther = rows.findIndex(row => row.value !== state.sessionId)
       setPicker({
         action: 'session', title: heading,
         subtitle,
         rows, index: firstOther < 0 ? 0 : firstOther, filter: '', filterable: true,
+        sessionAction,
       })
     } catch (error) {
       if (!clearPendingPicker(token)) return
       controller.addNotice(`session list failed: ${typeError(error)}`, 'err')
     }
+  }
+
+  /** The session title a listed picker row displays (strips tree markers/current marker). */
+  const sessionTitleFromRow = (row: PickerRow): string => {
+    const label = row.label
+      .replace(/^(?:[│ ]*[├└]─ )+/u, '')
+      .replace(/\s+\(current\)$/u, '')
+      .trim()
+    return label.length > 0 && label !== '(untitled)' ? label : ''
+  }
+
+  /** The always-confirm delete modal: Cancel is row 0 (the safe default), Delete row 1. */
+  const openDeleteConfirm = (target: { sessionId: string; title?: string }): void => {
+    const sessionId = typeof target.sessionId === 'string' ? target.sessionId.trim() : ''
+    if (sessionId.length === 0) return
+    const title = (target.title ?? '').replace(/\s+/g, ' ').trim()
+    setPicker({
+      action: 'delete-confirm',
+      title: 'Delete session?',
+      subtitle: `${title.length > 0 ? title : '(untitled)'} · ${sessionId.slice(0, 8)}`,
+      rows: [
+        { label: 'Cancel', detail: 'keep the session', value: 'cancel' },
+        { label: 'Delete session', detail: 'remove stored history · cannot be undone', value: 'delete' },
+      ],
+      index: 0,
+      filter: '',
+      filterable: false,
+      deleteTarget: { sessionId, title },
+    })
   }
 
   /**
@@ -2282,6 +2339,14 @@ export function App({
       return
     }
     if (current.action === 'session') {
+      if (current.sessionAction === 'delete') {
+        if (row.value === state.sessionId) {
+          showFlash('Cannot delete the active session', 3)
+          return
+        }
+        openDeleteConfirm({ sessionId: row.value, title: sessionTitleFromRow(row) })
+        return
+      }
       setPicker(undefined)
       if (row.value === state.sessionId) {
         showFlash('Already in that session', 2)
@@ -2292,6 +2357,21 @@ export function App({
         showFlash(info.title.length > 0 ? `Resumed ${info.title}` : `Resumed ${info.sessionId.slice(0, 8)}`, 3)
       } catch (error) {
         controller.addNotice(`resume failed: ${typeError(error)}`, 'err')
+      }
+      return
+    }
+    if (current.action === 'delete-confirm') {
+      const target = current.deleteTarget
+      setPicker(undefined)
+      if (target === undefined || row.value !== 'delete') return
+      try {
+        const result = await controller.deleteSession(target.sessionId)
+        const shortId = result.sessionId.slice(0, 8)
+        const label = target.title.length > 0 ? `${target.title} (${shortId})` : shortId
+        controller.addNotice(`Deleted session ${label}`, 'dim')
+        showFlash(`Deleted ${shortId}`, 3)
+      } catch (error) {
+        controller.addNotice(`delete failed: ${typeError(error)}`, 'err')
       }
       return
     }
@@ -2680,6 +2760,40 @@ export function App({
       case '/config': openConfigPicker(); break
       case '/resume': await openSessionsPicker('Resume a session'); break
       case '/sessions': await openSessionsPicker('Sessions'); break
+      case '/delete': {
+        const live = controller.getSnapshot()
+        if (!live.bridgeMethods.includes(BRIDGE_METHODS.sessionDelete)) {
+          controller.addNotice('delete needs the session/delete capability in this profile', 'warn')
+          break
+        }
+        const requested = args.trim()
+        if (requested.length === 0) {
+          await openSessionsPicker('Delete a session', { sessionAction: 'delete' })
+          break
+        }
+        try {
+          let sessions: SessionSummary[] | undefined
+          let listError: unknown
+          try {
+            sessions = await controller.listSessions({ limit: RESUME_SCAN_LIMIT })
+          } catch (error) {
+            listError = error
+          }
+          const sessionId = await lookupResumeSessionId(requested, async () => {
+            if (sessions === undefined) throw listError ?? new Error('session list failed')
+            return { sessions }
+          })
+          if (sessionId === controller.getSnapshot().sessionId) {
+            controller.addNotice('Cannot delete the active session', 'warn')
+            break
+          }
+          const title = sessions?.find(session => session.sessionId === sessionId)?.title
+          openDeleteConfirm({ sessionId, ...(title === undefined ? {} : { title }) })
+        } catch (error) {
+          controller.addNotice(`delete failed: ${typeError(error)}`, 'err')
+        }
+        break
+      }
       case '/fork': {
         try {
           const info = await controller.forkSession(args)
@@ -4463,6 +4577,19 @@ export function App({
       // names no row at all when nothing is visible.
       const selectedIndex = resolvedPickerIndex()
       const selectedRow = selectedIndex === undefined ? undefined : pickerRows[selectedIndex]
+      // Ctrl+D on a session row asks to delete it (never a plain `d`: the picker is
+      // filterable, so letters type into the query). Only an advertised session/delete
+      // opens the confirmation, and the active session itself is refused up front.
+      if (pickerNow.action === 'session' && key.ctrl && chunk === 'd') {
+        if (selectedRow === undefined) return
+        if (selectedRow.value === state.sessionId) {
+          showFlash('Cannot delete the active session', 3)
+          return
+        }
+        if (!controller.getSnapshot().bridgeMethods.includes(BRIDGE_METHODS.sessionDelete)) return
+        openDeleteConfirm({ sessionId: selectedRow.value, title: sessionTitleFromRow(selectedRow) })
+        return
+      }
       // The live flow decides whether this is a multi-select question: a coalesced chunk
       // that just advanced to the next question must read the question it advanced to,
       // not the one the frame painted (Round-5 U17).

@@ -29,6 +29,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/new', about: 'start a new session in this directory', group: 'Session', kind: 'local' },
       { name: '/resume', about: 'resume an earlier session in this directory (opens the picker)', group: 'Session', kind: 'local' },
       { name: '/sessions', about: 'search and switch sessions in this directory (type to filter)', group: 'Session', kind: 'local' },
+      { name: '/delete', about: 'delete a stored session (/delete <id-or-title>; opens a picker with no argument)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.sessionDelete },
       { name: '/fork', about: 'fork this session into a new one at the current point (/fork [name])', group: 'Session', kind: 'local' },
       { name: '/rename', about: 'rename this session (/rename <new title>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.sessionRename },
       { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n]; /rewind 0 restores the latest checkpoint)', group: 'Session', kind: 'local' },

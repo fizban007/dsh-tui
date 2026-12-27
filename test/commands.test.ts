@@ -183,4 +183,21 @@ describe('slash commands', () => {
     // Unknown capabilities (undefined) never hide anything.
     expect(shownCommands().map(command => command.name)).toContain('/rename')
   })
+  it('offers /delete only when session/delete is advertised', () => {
+    const withDelete = shownCommands(undefined, undefined, ['session/delete']).map(command => command.name)
+    const withoutDelete = shownCommands(undefined, undefined, ['session/cancel']).map(command => command.name)
+    expect(withDelete).toContain('/delete')
+    expect(withoutDelete).not.toContain('/delete')
+    expect(resolveCommand('/delete')).toMatchObject({
+      name: '/delete',
+      group: 'Session',
+      kind: 'local',
+      requires: 'session/delete',
+    })
+    expect(isNativeCommand('/delete')).toBe(false)
+    expect(menuMatches('/del', undefined, undefined, ['session/cancel']).map(command => command.name)).not.toContain('/delete')
+    expect(menuMatches('/del', undefined, undefined, ['session/delete']).map(command => command.name)).toContain('/delete')
+    // Unknown capabilities (undefined) never hide the command.
+    expect(shownCommands().map(command => command.name)).toContain('/delete')
+  })
 })

@@ -176,9 +176,3 @@
 # alongside the Flare adapter.
 - id: llm-pi-ai
   disabled: true
-
-# Keep workspace full-text session search off the Flare profile: dsh-base 0.4.x mounts
-# @deepseek-ai/dsh-session-search-sqlite, whose disposable SQLite index is not part of
-# Flare's lightweight surface (0.3.x has no such row; the disable is a harmless no-op there).
-- id: session-search-sqlite
-  disabled: true

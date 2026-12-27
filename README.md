@@ -77,6 +77,7 @@ dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
 dst --resume [id-or-title]        # resume by exact id, id prefix, or title; no arg opens the picker
+dst --fork [id-or-title]          # fork a stored session and resume the child (bare forks the newest in cwd)
 dst -w [name]                     # start the TUI in a git worktree (branch dst/<name>)
 dst exec "Summarize src/cli.ts"   # run one headless turn (final answer on stdout only)
 dst exec -w [name] "task"         # headless run inside a git worktree
@@ -86,7 +87,7 @@ dst raw [--yes] "prompt"          # protocol debugger: print raw JSON-RPC notifi
 dst --version                     # print version
 ```
 
-Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id-or-title]`, `-w`/`--worktree [name]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Common CLI flags: `-p`/`--profile <name>`, `--provider`, `--model`, `--effort`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen), `-c`/`--continue`, `--resume [id-or-title]`, `--fork [id-or-title]`, `-w`/`--worktree [name]`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
 `--resume <id-or-title>` resolves in order: exact session id, unique id prefix (at least 6 characters), exact normalized title (`fix-login-bug` matches `Fix login bug`), then unique normalized title substring. Ambiguous or missing matches fail cleanly with the candidate list (`<short-id>  <title>`) instead of guessing. `dst doctor` runs entirely offline (no network, bridge startup or dsh child except `dsh --version`/`git --version`) and prints `ok`/`warn`/`fail` checks with actionable hints; `--json` returns `{ ok, checks }`.
 
@@ -145,7 +146,9 @@ Key `dst exec` flags:
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
   - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP), and `/rename <new title>` persistent session titles
 - **Sessions, `/fork`, and `/rewind`:**
-  - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, `/fork [name]` branching, and `/sessions` / `/resume` pickers that filter metadata locally and — when the profile mounts `ctx.sessionSearch` (DSH 0.4.x `dsh-tui` profile) — debounce workspace full-text search across prompts, responses, thinking and tool activity, showing compact `[field] snippet` badges and body-matched sessions that can be resumed directly (with a dim `indexing…` hint while the cold index builds; profiles without search keep the local filter).
+  - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, `/fork [name]` branching, and `/sessions` / `/resume` pickers that filter metadata locally and — when the profile mounts `ctx.sessionSearch` (DSH 0.4.x base profiles, including `dsh-tui` and `flare`) — debounce workspace full-text search across prompts, responses, thinking and tool activity, showing compact `[field] snippet` badges and body-matched sessions that can be resumed directly (with a dim `indexing…` hint while the cold index builds; DSH 0.3.x / profiles without search keep the local filter).
+  - Fork lineage in `/sessions` & `/resume`: forked children indent under an on-page parent with `├─ ` / `└─ ` tree markers, while a fork whose parent is on another page shows a compact `fork of <parent8>` tag.
+  - Session deletion: capability-gated `/delete [id-or-title]` (no argument opens a picker of non-current sessions), `Ctrl+D` on a highlighted non-current `/sessions` row, and an always-confirm modal defaulting to Cancel; confirming deletes through DSH's verified deletion service (never raw file removal), refuses the active/live session, cleans up the local checkpoint store, and reports a clear notice. Launch with `dst --fork [id-or-title]` (or `dst --resume <id> --fork`) to fork a stored session at startup and open the child.
   - Automatic per-turn git working-tree checkpoints (last 50 turns, temporary index so staged changes stay untouched, worktree-isolated, fail-closed git neutralisers) with staged crash-recovery markers (`PendingRewind`) and `/rewind 0` undo/swap.
 - **Flare profile (`-p flare`):**
   - Two-level coordinator with isolated copy-on-write `scout`, `audit`, and `modify` workers (`read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image` and visual `image_pins` on vision-capable servers).
@@ -156,7 +159,7 @@ Key `dst exec` flags:
 
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
-- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rename <new title>`, `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
+- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/delete [id-or-title]`, `/fork [name]` (`/branch`), `/rename <new title>`, `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
 - **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/doctor`, `/help`
 - **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp` (`dsh-tui` profile; `/skills` and `/mcp` appear when the attached bridge advertises the mounted skills/MCP services); loaded user-invocable skills also appear as dynamic `/<skill-name>` rows in the `/` menu and `/help` (Tab inserts `/<skill-name> ` and Enter submits the prompt for DSH to expand; built-in commands win name collisions); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
@@ -169,7 +172,7 @@ Key `dst exec` flags:
 - `Ctrl+O` expand/collapse tools & worker traces · `Ctrl+T` expand/collapse thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search
 - `Ctrl+V` / `Alt+V` attach a clipboard image · drop/bracketed-paste a local image path or accept an `@image` mention to attach it as `[Image #N]` (atomic pill; `Ctrl+Z` undo, `Alt+S` stash/restore, 8 per turn, 16 MiB each)
 - `Esc` cancel (`/btw` first; Flare workers interrupt the active tool first, then a second `Esc` stops the turn) · `Esc Esc` on empty idle prompt opens rewind picker
-- `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty
+- `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty (in `/sessions`, deletes a highlighted non-current row after confirmation when advertised)
 
 **Mouse:** click thinking/tool blocks, worker lanes, `/btw` cards, or user prompt arrows to fold/expand; drag to select and copy via OSC 52; wheel scrolls transcripts and modals; right-edge timeline rail jumps directly to turns; `/mouse` releases mouse capture to the terminal.
 

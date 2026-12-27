@@ -1648,6 +1648,44 @@ describe('SessionController', () => {
     void notify
   })
 
+  it('forks an arbitrary stored session at startup without resuming the original first', async () => {
+    const childEvents = [
+      { type: 'session/title', time: 10, data: { title: 'Startup child' } },
+      { type: 'turn/start', time: 20, data: { turn: 1 } },
+      { type: 'user/message', time: 25, data: { content: [{ type: 'text', text: 'first prompt' }], source: { kind: 'user' } } },
+      { type: 'turn/end', time: 30, data: { reason: { kind: 'completed' } } },
+    ]
+    const { connection, calls } = fakeConnection({
+      'session/fork': () => ({ sessionId: 'child-startup', at: 5 }),
+      'session/history': () => ({
+        sessionId: 'child-startup', header: { cwd: '/work' }, total: childEvents.length, events: childEvents, nextCursor: null,
+      }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+      'session/close': () => ({ closed: true }),
+      'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
+    })
+    ;(connection as { capabilities: unknown }).capabilities = {
+      dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
+    }
+    const controller = new SessionController(connection)
+    const freshSession = controller.getSnapshot().sessionId
+    const info = await controller.forkStoredSession(' stored-parent-1234 ')
+    expect(calls.find(call => call[0] === 'session/fork')).toEqual(['session/fork', { sessionId: 'stored-parent-1234' }])
+    expect(calls.filter(call => call[0] === 'session/resume')).toEqual([['session/resume', { sessionId: 'child-startup' }]])
+    // The original source was never opened/resumed; only the forked child is entered.
+    expect(calls.some(call => call[0] === 'session/resume' && (call[1] as { sessionId?: string }).sessionId === 'stored-parent-1234')).toBe(false)
+    expect(calls.find(call => call[0] === 'session/close')).toEqual(['session/close', { sessionId: freshSession }])
+    expect(info).toMatchObject({ sessionId: 'child-startup', title: 'Startup child', from: 'stored-parent-1234', turns: 1 })
+    expect(controller.getSnapshot().sessionId).toBe('child-startup')
+    const notice = controller.getSnapshot().items.at(-1)
+    expect(notice).toMatchObject({ kind: 'notice', style: 'dim' })
+    expect((notice as { text?: string }).text).toBe('Forked child-st from stored-p')
+
+    await expect(controller.forkStoredSession('   ')).rejects.toThrow(/fork needs a session id/)
+    const noCapability = new SessionController(fakeConnection().connection)
+    await expect(noCapability.forkStoredSession('stored-parent')).rejects.toThrow(/fork needs the sessionData service/)
+  })
+
   it('carries the parent checkpoints into the fork so /rewind works right after one (audit B23)', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'dsh-tui-fork-ckpt-repo-'))
     const state = mkdtempSync(join(tmpdir(), 'dsh-tui-fork-ckpt-state-'))

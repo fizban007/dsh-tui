@@ -32,6 +32,7 @@ import {
   latestStoredCheckpoint,
   loadCheckpoints,
   pruneCheckpoints,
+  removeSessionCheckpoints,
   restoreGitTree,
   saveCheckpoint,
   saveRewindState,
@@ -2671,6 +2672,36 @@ export class SessionController {
   }
 
   /**
+   * Permanently delete one stored session through the capability-gated `session/delete`
+   * bridge verb, then clean up its local checkpoint store (best effort). The active
+   * session is refused up front so a deletion can never yank the live transcript away;
+   * a profile without the advertised verb fails clearly rather than silently doing nothing.
+   */
+  async deleteSession(sessionId: string): Promise<{ sessionId: string; deletedSessionIds: string[] }> {
+    const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (id.length === 0) throw new TypeError('delete needs a session id')
+    if (id === this.state.sessionId) throw new Error('cannot delete the active session')
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionDelete)) {
+      throw new Error('delete needs the session/delete capability in this profile')
+    }
+    const raw = await this.connection.client.request(BRIDGE_METHODS.sessionDelete, { sessionId: id }) as {
+      deleted?: unknown
+      deletedSessionIds?: unknown
+    }
+    if (raw !== null && typeof raw === 'object' && raw.deleted === false) {
+      throw new Error('session/delete did not delete the session')
+    }
+    const reported = Array.isArray(raw?.deletedSessionIds)
+      ? raw.deletedSessionIds.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+      : []
+    const deletedSessionIds = reported.length > 0 ? [...new Set(reported)] : [id]
+    for (const deleted of new Set([id, ...deletedSessionIds])) {
+      try { removeSessionCheckpoints(deleted) } catch { /* checkpoint cleanup is best-effort */ }
+    }
+    return { sessionId: id, deletedSessionIds }
+  }
+
+  /**
    * Resolve `--resume <id-or-title>` to a concrete session id through `session/list`
    * (exact id, unique id prefix, exact normalized title, unique title substring). A
    * server without `session/list` falls back to treating the argument as an exact id.
@@ -2934,11 +2965,31 @@ export class SessionController {
       throw new Error('session is still running')
     }
     this.refuseWhileSwitching()
+    return await this.forkFromSession(this.state.sessionId, name)
+  }
+
+  /**
+   * Fork an arbitrary stored session by id through `session/fork` and resume the child
+   * (the startup `--fork [id|title]` path). The source log is never opened/resumed first;
+   * a failed or unsupported fork rejects clearly before any session switch.
+   */
+  async forkStoredSession(sourceSessionId: string, name?: string): Promise<ForkInfo> {
+    const source = typeof sourceSessionId === 'string' ? sourceSessionId.trim() : ''
+    if (source.length === 0) throw new TypeError('fork needs a session id')
+    if (this.state.inFlight || this.state.status === 'running') {
+      this.set({ hint: 'still running' })
+      throw new Error('session is still running')
+    }
+    this.refuseWhileSwitching()
+    return await this.forkFromSession(source, name)
+  }
+
+  /** Shared `session/fork` + child resume path for `/fork` and startup `--fork`. */
+  private async forkFromSession(from: string, name?: string): Promise<ForkInfo> {
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionFork)) {
       throw new Error('fork needs the sessionData service in this profile')
     }
     return await this.withSwitch(async () => {
-      const from = this.state.sessionId
       const title = typeof name === 'string' ? name.trim() : ''
       const result = await this.connection.client.request(BRIDGE_METHODS.sessionFork, {
         sessionId: from,

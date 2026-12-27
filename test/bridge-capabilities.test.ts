@@ -48,6 +48,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   mcpResources: ['dst/mcp'],
   sessionTitle: ['session/rename'],
   sessionSearch: ['session/search'],
+  sessionDelete: ['session/delete'],
   tools: ['session/tool-filter'],
 }
 
@@ -68,6 +69,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   mcpResources: [],
   sessionTitle: [],
   sessionSearch: [],
+  sessionDelete: [],
   tools: [],
 }
 
@@ -84,6 +86,7 @@ const ALL_METHODS = [
   'session/tool-filter',
   'session/fork',
   'session/search',
+  'session/delete',
   'llm/catalog',
   'llm/model',
   'permission/catalog',
@@ -126,6 +129,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: false,
       sessionTitle: false,
       sessionSearch: false,
+      sessionDelete: false,
       tools: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
@@ -170,10 +174,11 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: true,
       sessionTitle: true,
       sessionSearch: true,
+      sessionDelete: true,
       tools: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(28)
+    expect(advertisedMethods(all)).toHaveLength(29)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -289,7 +294,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
       subagents: false, agents: false, skills: false, mcpManager: false,
-      sessionTitle: false, sessionSearch: false, tools: false,
+      sessionTitle: false, sessionSearch: false, sessionDelete: false, tools: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -465,6 +470,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: {},
       sessionTitle: { rename() {} },
       sessionSearch: { search() {}, capabilities: () => ({ enabled: true }) },
+      sessionPersistence: { capabilities: () => ({ delete: true }), reserveDeletion() {} },
       tools: { getAll() {} },
     }))
     expect(everything).toEqual({
@@ -483,6 +489,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: true,
       sessionTitle: true,
       sessionSearch: true,
+      sessionDelete: true,
       tools: true,
     })
     expect(probeServiceAvailability(lookup({
@@ -496,6 +503,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: {},
       sessionTitle: {},
       sessionSearch: {},
+      sessionPersistence: { capabilities: () => ({ delete: false }), reserveDeletion() {} },
       tools: {},
     }))).toEqual({
       sessionData: false,
@@ -513,6 +521,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpResources: true,
       sessionTitle: false,
       sessionSearch: false,
+      sessionDelete: false,
       tools: false,
     })
   })
@@ -709,5 +718,67 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
     expect(source).toContain('case BRIDGE_METHODS.sessionSearch: return await this.searchWorkspaceSessions(params)')
     expect(source).toContain('searchSessionsRequest(sessionSearch')
+  })
+
+  it('gates session/delete on a deletion-capable persistence/workspace service', () => {
+    expect(advertisedMethods({})).not.toContain('session/delete')
+    expect(advertisedMethods({ sessionDelete: false })).not.toContain('session/delete')
+    const methods = advertisedMethods({ sessionDelete: true })
+    expect(methods).toContain('session/delete')
+    expect(methods.filter(method => !ALWAYS_AVAILABLE.includes(method))).toEqual(['session/delete'])
+    expect(methods).toHaveLength(ALWAYS_AVAILABLE.length + 1)
+    expect(advertisedNotifications({ sessionDelete: true })).toEqual(['dsh-tui/stream'])
+    const ordered = advertisedMethods({ sessionSearch: true, sessionDelete: true })
+    expect(ordered.indexOf('session/delete')).toBe(ordered.indexOf('session/search') + 1)
+    expect(methods.indexOf('session/delete')).toBeLessThan(methods.indexOf('llm/catalog'))
+    expect(advertisedMethods({ sessionFork: true } as unknown as BridgeServiceAvailability)).not.toContain('session/delete')
+
+    const lookup = (services: Record<string, unknown>) =>
+      (name: string): unknown => services[name]
+    const persistence = (options: { delete?: unknown; reserved?: boolean } = {}) => ({
+      ...(options.reserved === false ? {} : { reserveDeletion() {} }),
+      capabilities: () => ({ delete: options.delete ?? true }),
+    })
+    // JSONL-style persistence: capabilities().delete true + reserveDeletion.
+    expect(probeServiceAvailability(lookup({ sessionPersistence: persistence() })).sessionDelete).toBe(true)
+    // SQLite-style persistence: capabilities().delete false even with reserveDeletion.
+    expect(probeServiceAvailability(lookup({ sessionPersistence: persistence({ delete: false }) })).sessionDelete).toBe(false)
+    // Capability true but no callable deletion function.
+    expect(probeServiceAvailability(lookup({ sessionPersistence: persistence({ reserved: false }) })).sessionDelete).toBe(false)
+    // Workspace registry on top of a deletion-capable persistence.
+    expect(probeServiceAvailability(lookup({
+      sessionPersistence: persistence(),
+      workspaceRegistry: { deleteSession() {} },
+    })).sessionDelete).toBe(true)
+    // Workspace registry on SQLite persistence still cannot delete.
+    expect(probeServiceAvailability(lookup({
+      sessionPersistence: persistence({ delete: false }),
+      workspaceRegistry: { deleteSession() {} },
+    })).sessionDelete).toBe(false)
+    // Workspace registry alone (workspace layer fake) or reserveDeletion alone still probes.
+    expect(probeServiceAvailability(lookup({ workspaceRegistry: { deleteSession() {} } })).sessionDelete).toBe(true)
+    expect(probeServiceAvailability(lookup({ workspaceRegistry: { deleteSession: 'yes' } })).sessionDelete).toBe(false)
+    expect(probeServiceAvailability(lookup({ sessionPersistence: { reserveDeletion() {} } })).sessionDelete).toBe(true)
+    // 0.3.x has neither API; a throwing probe or absent service stays unsupported.
+    expect(probeServiceAvailability(lookup({ sessionPersistence: { list() {} }, workspaceRegistry: {} })).sessionDelete).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      sessionPersistence: { capabilities: () => { throw new Error('no backend') }, reserveDeletion() {} },
+    })).sessionDelete).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      sessionPersistence: { capabilities: () => Promise.resolve({ delete: true }), reserveDeletion() {} },
+    })).sessionDelete).toBe(true)
+    const absent = probeServiceAvailability(() => undefined)
+    expect(absent.sessionDelete).toBe(false)
+    expect(advertisedMethods(absent)).not.toContain('session/delete')
+
+    const probed = probeServiceAvailability(lookup({
+      sessionPersistence: persistence(),
+      workspaceRegistry: { deleteSession() {} },
+    }))
+    expect(advertisedMethods(probed)).toContain('session/delete')
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    expect(source).toContain('case BRIDGE_METHODS.sessionDelete: return await this.deleteStoredSession(params)')
+    expect(source).toContain("sessionPersistence: this.service('sessionPersistence')")
+    expect(source).toContain("workspaceRegistry: this.service('workspaceRegistry')")
   })
 })
