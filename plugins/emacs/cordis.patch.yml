@@ -1,0 +1,3 @@
+- insert:
+    - id: emacs-tui-bridge
+      name: '@alex/dsh-emacs'

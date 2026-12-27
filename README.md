@@ -243,6 +243,7 @@ Environment variables:
 ## Bundled Profiles & Plugins
 
 - [plugins/flare/README.md](plugins/flare/README.md) — configuring and using the bundled Flare plugins (`llm-flare`, `flare-agent`, `flare-compaction`).
+- [plugins/emacs/README.md](plugins/emacs/README.md) — installing, toggling, and speaking to the standalone `@alex/dsh-emacs` local Unix-socket bridge for Emacs 31.
 - [profiles/README.md](profiles/README.md) — the `dsh-tui` and `flare` profile templates installed by `dst setup`.
 
 ## Development & Contributing
@@ -253,6 +254,7 @@ npm run typecheck               # TypeScript (tsconfig.json) + checkJs on plugin
 npm run build                   # compile CLI and bundle bridge (dist/)
 npx vitest run                  # unit and integration tests (including profile isolation, import cycles, public hygiene)
 node --test plugins/flare/tests/*.test.mjs
+node --test plugins/emacs/tests/*.test.mjs
 npm run pack:release            # build and verify release tarball
 node scripts/ci-smoke.mjs       # real-dsh smoke test in a fresh DSH_HOME
 ```

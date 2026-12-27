@@ -1,0 +1,28 @@
+{
+  "name": "@alex/dsh-emacs",
+  "version": "0.1.0",
+  "description": "Local Unix-socket bridge that lets Emacs query and drive interactive dsh-tui sessions through Cordis tuiControl.",
+  "type": "module",
+  "private": false,
+  "license": "Apache-2.0",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "src",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

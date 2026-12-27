@@ -75,6 +75,8 @@ export interface UiControlStatusResponse {
   modalKind?: UiControlModalKind
   busy: boolean
   sessionId?: string
+  /** Current session title when non-empty (used by multi-TUI completion pickers). */
+  title?: string
   cwd?: string
   profile?: string
   draftLength: number

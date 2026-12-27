@@ -38,6 +38,10 @@ const REQUIRED_ENTRIES = [
   'package/plugins/flare/agent.js',
   'package/plugins/flare/compaction.js',
   'package/plugins/flare/proto/continuations.proto',
+  'package/plugins/emacs/index.js',
+  'package/plugins/emacs/package.json',
+  'package/plugins/emacs/cordis.patch.yml',
+  'package/plugins/emacs/locale/en.json',
   'package/profiles/dsh-tui/plugins/progress-updates.mjs',
   'package/profiles/flare/cordis.patch.yml',
 ]
@@ -51,6 +55,7 @@ const FORBIDDEN_ENTRIES = [
   { pattern: /^package\/profiles\/dsh-tui\/package\.json$/, why: 'a dev-checkout profile manifest' },
   { pattern: /^package\/profiles\/flare\/package\.json$/, why: 'a dev-checkout profile manifest' },
   { pattern: /(^|\/)plugins\/flare\/tests\//, why: 'flare worker tests' },
+  { pattern: /(^|\/)plugins\/emacs\/tests\//, why: 'emacs bridge tests' },
   { pattern: /(^|\/)dist\/bridge\//, why: 'dead per-file bridge output (the bridge ships as dist/dsh-tui-bridge.mjs)' },
 ]
 

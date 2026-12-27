@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Emacs TUI bridge",
+    "description": "Local Unix-socket bridge that lets Emacs query and drive interactive dsh-tui sessions through the generic ui-control service. Dormant in headless, stock and web runs."
+  }
+}

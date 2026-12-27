@@ -516,6 +516,12 @@ describe('mounted App ui-control handler', () => {
         draftLength: 0,
       })
       const sessionId = controller.getSnapshot().sessionId
+      fake.notify('session.event', {
+        sessionId, event: { type: 'session/title', data: { title: 'Named session' } },
+      })
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({
+        ok: true, title: 'Named session', state: 'idle',
+      })
       fake.notify('session.status', { sessionId, status: 'running' })
       await tick()
       expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({

@@ -3547,6 +3547,7 @@ export function App({
         ...(modalKind === undefined ? {} : { modalKind }),
         busy,
         sessionId: liveState.sessionId,
+        ...(liveState.title.length > 0 ? { title: liveState.title } : {}),
         cwd: liveState.cwd,
         profile: profileName,
         draftLength: ui.get().input.length,
