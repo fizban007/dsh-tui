@@ -8,7 +8,7 @@
  * progress or `/btw` logic of its own.
  */
 import type { Item, TrunkDraft, WorkerActivity, WorkerProgress } from '../../core/session.js'
-import { cancelBtwWith, settleRejectedBtw } from '../btw.js'
+import { askBtwWith, cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 import { flareWorkerResult } from './tools.js'
 
@@ -332,50 +332,14 @@ export function applyTrunkProgress(host: ProfileNotificationHost, p: Record<stri
 
 /** Ask a read-only side question off the live trunk without touching the main transcript. */
 export async function askBtw(host: ProfileNotificationHost, question: string): Promise<void> {
-  const clean = question.trim()
-  if (clean.length === 0) {
-    host.addNotice('Usage: /btw <question>', 'dim')
-    return
-  }
-  if (!host.state.bridgeMethods.includes('flare/btw')) {
-    host.addNotice('btw needs the flare provider and bridge in this profile', 'warn')
-    return
-  }
-  const sessionId = host.state.sessionId
-  const itemId = host.nextItemId()
-  const btwId = `btw-${itemId}`
-  const startedAt = Date.now()
-  host.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
-  try {
-    const result = await host.request('flare/btw', {
-      sessionId, question: clean, callId: btwId,
-    }) as { output?: unknown }
-    if (host.state.sessionId !== sessionId) return
-    const output = typeof result?.output === 'string' ? result.output : ''
-    const parsed = flareWorkerResult('scout', output)
-    const status = parsed?.success === true ? 'done' : 'error'
-    const durationMs = Math.max(0, Date.now() - startedAt)
-    // A card that is still `cancelling` takes the answer: the worker finished
-    // before the bridge could stop it, so the completion wins the race.
-    host.set({
-      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
-        : item),
-    })
-  } catch (error) {
-    if (host.state.sessionId !== sessionId) return
-    const message = error instanceof Error ? error.message : String(error)
-    const durationMs = Math.max(0, Date.now() - startedAt)
-    // The rejection is the run's real end: `btw cancelled` settles the card as `cancelled`
-    // and any other failure as `error`, even while a cancel is in flight (`cancelling`). A
-    // card left cancelling would be moved back to `running` by the cancel RPC's
-    // `{ cancelled: 0 }`, and stay running with no request behind it.
-    host.set({
-      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? settleRejectedBtw(item, message, durationMs)
-        : item),
-    })
-  }
+  await askBtwWith(host, question, {
+    method: 'flare/btw',
+    missingCapabilityNotice: 'btw needs the flare provider and bridge in this profile',
+    errorPrefix: 'btw failed',
+    // A Flare `/btw` is a `scout` worker run: its text envelope's `success` decides the
+    // card status (DST's plain `dst/btw` answer is always `done`).
+    outputStatus: output => flareWorkerResult('scout', output)?.success === true ? 'done' : 'error',
+  })
 }
 
 /**

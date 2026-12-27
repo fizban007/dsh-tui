@@ -12,7 +12,7 @@
  * did.
  */
 import type { Item } from '../../core/session.js'
-import { cancelBtwWith, settleRejectedBtw } from '../btw.js'
+import { askBtwWith, cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 
 /** The status values `dsh-tool-todo` writes for one checklist entry. */
@@ -449,45 +449,11 @@ export function applyDstNotification(
 
 /** Ask a read-only side question off the live session without touching the main transcript. */
 export async function askDstBtw(host: ProfileNotificationHost, question: string): Promise<void> {
-  const clean = question.trim()
-  if (clean.length === 0) {
-    host.addNotice('Usage: /btw <question>', 'dim')
-    return
-  }
-  if (!host.state.bridgeMethods.includes('dst/btw')) {
-    host.addNotice('btw needs the dsh-tui bridge in this profile', 'warn')
-    return
-  }
-  const sessionId = host.state.sessionId
-  const itemId = host.nextItemId()
-  const btwId = `btw-${itemId}`
-  const startedAt = Date.now()
-  host.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
-  try {
-    const result = await host.request('dst/btw', {
-      sessionId, question: clean, callId: btwId,
-    }) as { output?: unknown }
-    if (host.state.sessionId !== sessionId) return
-    const output = typeof result?.output === 'string' ? result.output : ''
-    const durationMs = Math.max(0, Date.now() - startedAt)
-    host.set({
-      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? (item.status === 'cancelled' ? item : { ...item, status: 'done', output, durationMs })
-        : item),
-    })
-  } catch (error) {
-    if (host.state.sessionId !== sessionId) return
-    const message = error instanceof Error ? error.message : String(error)
-    const durationMs = Math.max(0, Date.now() - startedAt)
-    // The rejection is the run's real end, so it settles the card even while a cancel is
-    // in flight (`cancelling`): a card left cancelling would be moved back to `running` by
-    // the cancel RPC's `{ cancelled: 0 }`, and stay running with no request behind it.
-    host.set({
-      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
-        ? settleRejectedBtw(item, message, durationMs)
-        : item),
-    })
-  }
+  await askBtwWith(host, question, {
+    method: 'dst/btw',
+    missingCapabilityNotice: 'btw needs the dsh-tui bridge in this profile',
+    errorPrefix: 'btw failed',
+  })
 }
 
 /** Cancel running `/btw` side questions on a DSH-base profile. */

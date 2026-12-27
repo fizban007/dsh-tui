@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  btwCardMarkdown, cancelBtwWith, renderBtwCard, settleRejectedBtw, type BtwItem,
+  askBtwWith, btwCardMarkdown, cancelBtwWith, renderBtwCard, settleRejectedBtw, type BtwItem,
 } from '../src/profiles/btw.js'
 import { askDstBtw } from '../src/profiles/dst/state.js'
 import { askBtw } from '../src/profiles/flare/state.js'
@@ -235,6 +235,32 @@ describe('btw card rejection settlement (v0.5.2 L4)', () => {
     answerCancel({ cancelled: 0 })
     await cancel
     expect(fake.snapshot().items[0]).toMatchObject({ status: 'error' })
+  })
+
+  it('shares the request lifecycle while keeping each profile\'s status mapping and error prefix', async () => {
+    // Flare parses a `scout` envelope for the card status; DST keeps a plain answer `done`.
+    const flare = btwHost(['flare/btw'])
+    flare.host.request = async () => ({ output: 'success: false\nSummary: worker failed' })
+    await askBtw(flare.host, 'why?')
+    expect(flare.snapshot().items[0]).toMatchObject({
+      status: 'error', output: 'success: false\nSummary: worker failed',
+    })
+
+    const dst = btwHost(['dst/btw'])
+    dst.host.request = async () => ({ output: 'success: false\nSummary: plain answer' })
+    await askDstBtw(dst.host, 'why?')
+    expect(dst.snapshot().items[0]).toMatchObject({
+      status: 'done', output: 'success: false\nSummary: plain answer',
+    })
+
+    const custom = btwHost(['custom/btw'])
+    custom.host.request = async () => { throw new Error('boom') }
+    await askBtwWith(custom.host, 'why?', {
+      method: 'custom/btw',
+      missingCapabilityNotice: 'needs custom/btw',
+      errorPrefix: 'custom btw failed',
+    })
+    expect(custom.snapshot().items[0]).toMatchObject({ status: 'error', output: 'custom btw failed: boom' })
   })
 
   it('never revives a card that already settled', () => {

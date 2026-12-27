@@ -78,6 +78,86 @@ interface SessionLogEntry {
   index: number
 }
 
+/** One page of `session/history` with the absolute index its events start at. */
+interface HistoryPage {
+  events: unknown[]
+  /** Absolute index of the page's first event (0 when the log length is unknown). */
+  start: number
+}
+
+/** The `session/history` pages walked backwards from the newest page. */
+interface HistoryWalk {
+  /** Pages oldest-first, so flattening them yields the log in order. */
+  pages: HistoryPage[]
+  /** The newest page's header, when the bridge sent one. */
+  header?: { cwd?: unknown }
+  /** The bridge's reported log length, when the newest page sent one. */
+  total?: number
+  /** Whether the walk reached the start of the log rather than the page cap. */
+  pagesComplete: boolean
+  /** The first page failure message, when a page could not be fetched. */
+  error?: string
+}
+
+/**
+ * Walk a session's `session/history` backwards from the newest page: the bridge answers
+ * with a window of events plus `nextCursor` (the `before` value for the page before it,
+ * `null` once the page reaches the start of the log). Older pages are prepended so the
+ * result is the log in order; a bridge that does not page omits `nextCursor`, stopping
+ * after the newest page. Shared by the resume replay (events/header/completeness/error)
+ * and `/rewind`'s log reader (absolute event indices; any page failure is fatal).
+ */
+async function walkSessionHistory(
+  request: (method: string, params: object) => Promise<unknown>,
+  sessionId: string,
+): Promise<HistoryWalk> {
+  let before: number | undefined
+  const pages: HistoryPage[] = []
+  let header: { cwd?: unknown } | undefined
+  let total: number | undefined
+  let pagesComplete = false
+  let error: string | undefined
+  for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
+    let history: {
+      header?: { cwd?: unknown }
+      events?: unknown[]
+      total?: number
+      nextCursor?: number | null
+    }
+    try {
+      history = await request(BRIDGE_METHODS.sessionHistory, {
+        sessionId,
+        limit: REPLAY_PAGE_SIZE,
+        ...(before === undefined ? {} : { before }),
+      }) as typeof history
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure)
+      break
+    }
+    if (page === 0) {
+      if (history?.header !== undefined) header = history.header
+      if (typeof history?.total === 'number') total = history.total
+    }
+    const events = Array.isArray(history?.events) ? history.events : []
+    const end = before ?? total
+    const start = end === undefined ? 0 : Math.max(0, end - events.length)
+    pages.unshift({ events, start })
+    const cursor = history?.nextCursor
+    if (typeof cursor !== 'number' || cursor <= 0) {
+      pagesComplete = true
+      break
+    }
+    before = cursor
+  }
+  return {
+    pages,
+    ...(header === undefined ? {} : { header }),
+    ...(total === undefined ? {} : { total }),
+    pagesComplete,
+    ...(error === undefined ? {} : { error }),
+  }
+}
+
 /** One option in the bridge's permission catalog, normalized for the picker and cycling. */
 interface PermissionCatalogOption {
   value: string
@@ -2504,55 +2584,23 @@ export class SessionController {
     if (this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) {
       historyAvailable = true
       try {
-        // Walk the log backwards from the newest page: the bridge answers with a
-        // window of events plus `nextCursor` (the `before` value for the page before
-        // it, `null` once the page reaches the start of the log). Older pages are
-        // prepended, so `events` is the whole log in order and a single
-        // `replayEvents` pass below assigns every item its id — an id never depends
-        // on where a page boundary fell.
-        // A bridge that does not page omits `nextCursor`; the loop then stops after
-        // the newest page, which is exactly the single slice this used to request.
-        let before: number | undefined
-        const pages: unknown[][] = []
-        for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
-          let history: {
-            header?: { cwd?: unknown }
-            events?: unknown[]
-            total?: number
-            nextCursor?: number | null
-          }
-          try {
-            history = await this.connection.client.request(BRIDGE_METHODS.sessionHistory, {
-              sessionId,
-              limit: REPLAY_PAGE_SIZE,
-              ...(before === undefined ? {} : { before }),
-            }) as typeof history
-          } catch (error) {
-            // A page that could not be fetched ends the walk: what was already
-            // loaded is still replayed and `total` below counts the shortfall.
-            replayError = error instanceof Error ? error.message : String(error)
-            break
-          }
-          if (page === 0) {
-            // The header is the session's own metadata — the directory it was
-            // created in (a fallback for the live working-directory answer above)
-            // and the length of the whole log, so a short replay is measured
-            // against every event rather than against one page.
-            if (liveCwd === undefined && typeof history?.header?.cwd === 'string' && history.header.cwd.length > 0) {
-              cwd = history.header.cwd
-            }
-            if (typeof history?.total === 'number') eventTotal = history.total
-          }
-          pages.unshift(Array.isArray(history?.events) ? history.events : [])
-          const cursor = history?.nextCursor
-          if (typeof cursor !== 'number' || cursor <= 0) {
-            // The walk reached the head of the log: every event is in `pages`.
-            pagesComplete = true
-            break
-          }
-          before = cursor
+        const walk = await walkSessionHistory(
+          (method, params) => this.connection.client.request(method, params),
+          sessionId,
+        )
+        // A page that could not be fetched ends the walk: what was already loaded is
+        // still replayed and `total` below counts the shortfall.
+        if (walk.error !== undefined) replayError = walk.error
+        // The header is the session's own metadata — the directory it was created in
+        // (a fallback for the live working-directory answer above) and the length of
+        // the whole log, so a short replay is measured against every event rather than
+        // against one page.
+        if (liveCwd === undefined && typeof walk.header?.cwd === 'string' && walk.header.cwd.length > 0) {
+          cwd = walk.header.cwd
         }
-        events = pages.flat()
+        if (walk.total !== undefined) eventTotal = walk.total
+        pagesComplete = walk.pagesComplete
+        events = walk.pages.flatMap(page => page.events)
         for (const event of events as Array<Record<string, any>>) {
           if (event?.type === 'permission/preset' && typeof event.data?.preset === 'string') permissionPreset = event.data.preset
           if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') preset = event.data.agentPreset
@@ -3206,39 +3254,19 @@ export class SessionController {
    */
   private async readSessionLog(): Promise<SessionLogView | undefined> {
     if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionHistory)) return undefined
-    const sessionId = this.state.sessionId
-    let before: number | undefined
-    // Pages newest-first: each entry is `[absoluteStartIndex, events]`.
-    const pages: Array<{ start: number; events: unknown[] }> = []
-    let total: number | undefined
-    for (let page = 0; page < REPLAY_MAX_PAGES; page += 1) {
-      let history: { events?: unknown[]; total?: number; nextCursor?: number | null }
-      try {
-        history = await this.connection.client.request(BRIDGE_METHODS.sessionHistory, {
-          sessionId,
-          limit: REPLAY_PAGE_SIZE,
-          ...(before === undefined ? {} : { before }),
-        }) as typeof history
-      } catch {
-        return undefined
-      }
-      const events = Array.isArray(history?.events) ? history.events : []
-      if (page === 0 && typeof history?.total === 'number') total = history.total
-      const end = before ?? total
-      const start = end === undefined ? 0 : Math.max(0, end - events.length)
-      pages.unshift({ start, events })
-      const cursor = history?.nextCursor
-      if (typeof cursor !== 'number' || cursor <= 0) break
-      before = cursor
-    }
+    const walk = await walkSessionHistory(
+      (method, params) => this.connection.client.request(method, params),
+      this.state.sessionId,
+    )
+    if (walk.error !== undefined) return undefined
     const entries: SessionLogEntry[] = []
-    for (const page of pages) {
+    for (const page of walk.pages) {
       for (let offset = 0; offset < page.events.length; offset += 1) {
         const event = page.events[offset] as { type?: unknown; seq?: unknown } | undefined
         entries.push({ event, index: page.start + offset })
       }
     }
-    return { entries, ...(total === undefined ? {} : { total }) }
+    return { entries, ...(walk.total === undefined ? {} : { total: walk.total }) }
   }
 
   /**

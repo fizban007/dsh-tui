@@ -84,12 +84,88 @@ function fencedMarkdown(text: string, language = 'text'): string {
  * (`btw cancelled`), `error` for any other failure. A card that already settled
  * (`cancelled`, `done`, `error`) is returned unchanged.
  */
-export function settleRejectedBtw(item: BtwItem, message: string, durationMs: number): BtwItem {
+export function settleRejectedBtw(
+  item: BtwItem,
+  message: string,
+  durationMs: number,
+  errorPrefix = 'btw failed',
+): BtwItem {
   if (item.status === 'cancelled' || item.status === 'done' || item.status === 'error') return item
   if (/^btw cancelled$/i.test(message.trim())) {
     return { ...item, status: 'cancelled', durationMs }
   }
-  return { ...item, status: 'error', output: `btw failed: ${message}`, durationMs }
+  return { ...item, status: 'error', output: `${errorPrefix}: ${message}`, durationMs }
+}
+
+/** Profile-specific parameters for {@link askBtwWith}. */
+export interface AskBtwWithOptions {
+  /** Bridge RPC method for the side question (`dst/btw` or `flare/btw`). */
+  method: string
+  /** Warning shown when the bridge does not advertise {@link method}. */
+  missingCapabilityNotice: string
+  /** Prefix of a rejected request's card output (default `btw failed`). */
+  errorPrefix?: string
+  /**
+   * Optional output parser/status mapper for a profile whose answer envelope can report
+   * failure (Flare's `scout` worker result); defaults to `done` for every output.
+   */
+  outputStatus?: (output: string) => 'done' | 'error'
+}
+
+/**
+ * Shared `/btw` request lifecycle for both profiles: validate the question and bridge
+ * capability, append the running card, await the profile's RPC method, and settle the card
+ * on success or rejection. The card id is the request's `callId` so live progress streams
+ * address it, and a card already `cancelled` keeps its state over a late answer.
+ */
+export async function askBtwWith(
+  host: ProfileNotificationHost,
+  question: string,
+  options: AskBtwWithOptions,
+): Promise<void> {
+  const clean = question.trim()
+  if (clean.length === 0) {
+    host.addNotice('Usage: /btw <question>', 'dim')
+    return
+  }
+  if (!host.state.bridgeMethods.includes(options.method)) {
+    host.addNotice(options.missingCapabilityNotice, 'warn')
+    return
+  }
+  const sessionId = host.state.sessionId
+  const itemId = host.nextItemId()
+  const btwId = `btw-${itemId}`
+  const startedAt = Date.now()
+  host.append({ id: itemId, kind: 'btw', btwId, question: clean, status: 'running', steps: [], startedAt })
+  try {
+    const result = await host.request(options.method, {
+      sessionId, question: clean, callId: btwId,
+    }) as { output?: unknown }
+    if (host.state.sessionId !== sessionId) return
+    const output = typeof result?.output === 'string' ? result.output : ''
+    const status = options.outputStatus?.(output) ?? 'done'
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    // A card that is still `cancelling` takes the answer: the worker finished before the
+    // bridge could stop it, so the completion wins the race.
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? (item.status === 'cancelled' ? item : { ...item, status, output, durationMs })
+        : item),
+    })
+  } catch (error) {
+    if (host.state.sessionId !== sessionId) return
+    const message = error instanceof Error ? error.message : String(error)
+    const durationMs = Math.max(0, Date.now() - startedAt)
+    // The rejection is the run's real end: `btw cancelled` settles the card as `cancelled`
+    // and any other failure as `error`, even while a cancel is in flight (`cancelling`). A
+    // card left cancelling would be moved back to `running` by the cancel RPC's
+    // `{ cancelled: 0 }`, and stay running with no request behind it.
+    host.set({
+      items: host.state.items.map(item => item.id === itemId && item.kind === 'btw'
+        ? settleRejectedBtw(item, message, durationMs, options.errorPrefix)
+        : item),
+    })
+  }
 }
 
 /** Markdown-significant characters a question could use to style or structure the line. */

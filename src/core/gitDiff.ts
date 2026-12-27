@@ -10,8 +10,8 @@
  * `BASE_NEUTRAL_CONFIG` overrides (`core.fsmonitor=false`, `diff.external=`,
  * `core.pager=cat`, `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) through
  * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff` and `--no-textconv` on top,
- * so a repository the agent can write cannot run a command through `.git/config` or
- * `.gitattributes`.
+ * so a repository cannot run an external diff driver, textconv, fsmonitor, pager, or hook
+ * through `.git/config` or `.gitattributes`.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
  * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
  * missing `git`, a directory that is not a repository, or a failing command all come
