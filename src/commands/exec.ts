@@ -986,9 +986,11 @@ function createWriteOutSink(writeOut: (text: string) => void | Promise<void>): E
 
 /**
  * The real stdout sink: write each chunk and wait for its completion callback (or a stream
- * `error` event) before the next one, so an `EPIPE`/`ENOSPC`/stream failure is detected and
- * flushed rather than ignored. A stream mock that returns `true` without invoking the
- * callback still settles after a couple of event-loop turns instead of hanging forever.
+ * `error`/`close` event) before the next one, so an `EPIPE`/`ENOSPC`/stream failure is
+ * detected and flushed rather than ignored. There is no timer shortcut: a buffered write
+ * that returned `true` still settles only when Node invokes the write callback or the
+ * stream errors/closes, so an asynchronous EPIPE/ENOSPC delivered after the write call is
+ * never missed.
  */
 function createStdoutSink(stream: NodeJS.WriteStream = process.stdout): ExecWriteSink {
   let chain: Promise<void> = Promise.resolve()
@@ -998,7 +1000,14 @@ function createStdoutSink(stream: NodeJS.WriteStream = process.stdout): ExecWrit
     if (failure === undefined) failure = asError(error)
     abortPending?.(asError(error))
   }
+  const onClose = (): void => {
+    if (abortPending === undefined) return
+    const error = Object.assign(new Error('stdout stream closed before the write completed'), { code: 'ERR_STREAM_PREMATURE_CLOSE' })
+    if (failure === undefined) failure = error
+    abortPending(error)
+  }
   stream.on('error', onError)
+  stream.on('close', onClose)
   const writeChunk = (text: string): Promise<void> => new Promise<void>((resolve) => {
     if (failure !== undefined) {
       resolve()
@@ -1013,19 +1022,10 @@ function createStdoutSink(stream: NodeJS.WriteStream = process.stdout): ExecWrit
       resolve()
     }
     abortPending = (error: Error): void => { settle(error) }
-    let accepted = false
     try {
-      accepted = stream.write(text, (error?: Error | null) => { settle(error) })
+      stream.write(text, (error?: Error | null) => { settle(error) })
     } catch (error) {
       settle(asError(error))
-      return
-    }
-    if (accepted === true) {
-      setImmediate(() => {
-        setImmediate(() => {
-          if (!settled) settle(failure ?? null)
-        })
-      })
     }
   })
   return {
@@ -1038,6 +1038,7 @@ function createStdoutSink(stream: NodeJS.WriteStream = process.stdout): ExecWrit
     async flush(): Promise<void> {
       await chain
       stream.off('error', onError)
+      stream.off('close', onClose)
     },
     get error(): Error | undefined { return failure },
   }
@@ -1311,15 +1312,29 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     }
   }
   /**
+   * Close the connection while the signal handlers stay armed, then detach them: a second
+   * `Ctrl-C` during a hanging `connection.close()` must still force-exit 130.
+   */
+  const closeThenDetach = async (): Promise<void> => {
+    try {
+      await closeQuietly(connection)
+    } finally {
+      detachSignals()
+    }
+  }
+  /**
    * Outcome for a run interrupted by a signal or the timeout while `connect()` or session
-   * setup was still running: detach the handlers, cancel (bounded) and close the connection,
-   * and return the deterministic exit code (129/130/143 or 124). `undefined` when neither
-   * happened.
+   * setup was still running: cancel (bounded) and close the connection with the signal
+   * handlers still armed, then detach them, and return the deterministic exit code
+   * (129/130/143 or 124). `undefined` when neither happened.
    */
   const abortedSetupOutcome = async (): Promise<ExecOutcome | undefined> => {
     if (interruptedSignal === undefined && !timedOut) return undefined
-    if (connected) await finishCancel(cancelRequest, connection)
-    detachSignals()
+    try {
+      if (connected) await finishCancel(cancelRequest, connection)
+    } finally {
+      detachSignals()
+    }
     if (interruptedSignal !== undefined) {
       const signal = interruptedSignal
       const message = `exec: turn cancelled (${signal})`
@@ -1383,8 +1398,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     if (!methods.includes(FLARE_ANSWER_FORMAT_METHOD)) {
       const message = 'exec: --output-json / --output-schema / --output-lark require a profile supporting native answer constraints (for example, -p flare)'
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'answer_format' })
     }
   }
@@ -1395,8 +1409,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     if (!methods.includes(BRIDGE_METHODS.sessionToolFilter)) {
       const message = 'exec: --tools/--disallowed-tools require a bridge advertising session/tool-filter (this server/profile cannot enforce a tool filter)'
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 2, status: 'error', error: message, errorCode: 'tool_filter' })
     }
   }
@@ -1530,8 +1543,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (aborted !== undefined) return aborted
       const message = `exec failed: cannot list sessions: ${errorMessage(error)}`
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'session_list' })
     }
     const listedAborted = await abortedSetupOutcome()
@@ -1541,8 +1553,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     if (id === undefined) {
       const message = `exec: no previous session for ${connection.profile.cwd}`
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'no_session' })
     }
     sessionId = id
@@ -1560,8 +1571,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (aborted !== undefined) return aborted
       const message = error instanceof Error ? error.message : String(error)
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'resume' })
     }
   } else {
@@ -1638,15 +1648,13 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       ? `exec: cannot verify the working directory of resumed session ${String(sessionId)} against ${profileCwd}`
       : `exec: resumed session ${String(sessionId)} is in ${located}, not ${profileCwd} (session/working-directory/set is unsupported or refused)`
     say(message)
-    detachSignals()
-    await closeQuietly(connection)
+    await closeThenDetach()
     return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode: 'cwd' })
   }
 
   const startSession = async (): Promise<ExecOutcome | undefined> => {
     const failWith = async (message: string, errorCode: string): Promise<ExecOutcome> => {
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode })
     }
     if (resumed) {
@@ -1712,8 +1720,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (aborted !== undefined) return aborted
       const message = `exec: cannot enforce tool filter: ${errorMessage(error)}`
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 2, status: 'error', ...startedFields(), error: message, errorCode: 'tool_filter' })
     }
     const filterAborted = await abortedSetupOutcome()
@@ -1732,8 +1739,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (aborted !== undefined) return aborted
       const message = `exec failed: cannot apply the answer format (${options.answerFormat.kind}): ${errorMessage(error)}`
       say(message)
-      detachSignals()
-      await closeQuietly(connection)
+      await closeThenDetach()
       return baseOutcome({ exitCode: 1, status: 'error', ...startedFields(), error: message, errorCode: 'answer_format' })
     }
     const formatAborted = await abortedSetupOutcome()
@@ -2148,8 +2154,13 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     // Every exit path from here — success, timeout, signal, child exit, denied, incomplete —
     // emits whatever safe delta text the redactors still hold before `final`/`error`.
     flushDeltaRedactors()
-    detachSignals()
-    if (cancelRequest === undefined) await closeQuietly(connection)
+    // Keep the signal handlers armed until the final close settles, so a second Ctrl-C can
+    // still force-exit 130 while `connection.close()` hangs.
+    try {
+      if (cancelRequest === undefined) await closeQuietly(connection)
+    } finally {
+      detachSignals()
+    }
   }
 }
 

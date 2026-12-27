@@ -33,8 +33,10 @@ async function captureRun(run: () => Promise<number>): Promise<{ code: number; o
   const err: string[] = []
   const log = vi.spyOn(console, 'log').mockImplementation((...parts: unknown[]) => { out.push(parts.map(String).join(' ')) })
   const error = vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => { err.push(parts.map(String).join(' ')) })
-  const write = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array, encodingOrCallback?: unknown, maybeCallback?: unknown) => {
     out.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+    const callback = typeof encodingOrCallback === 'function' ? encodingOrCallback : maybeCallback
+    ;(callback as ((error?: Error | null) => void) | undefined)?.(null)
     return true
   }) as unknown as typeof process.stdout.write)
   try {
@@ -2327,14 +2329,28 @@ describe('dst exec hardening bundle', () => {
     expect(callbackError.err).toContain('exec: failed to write stdout')
     expect(callbackError.err).toContain('EPIPE')
 
-    // An error event on the stdout stream itself, with no callback invocation.
-    const streamError = await runWithSpy(() => {
-      setTimeout(() => { process.stdout.emit('error', Object.assign(new Error('write ENOSPC'), { code: 'ENOSPC' })) }, 10)
-      return false
+    // A buffered write (`true`) whose asynchronous `error` event arrives before its callback.
+    const streamError = await runWithSpy((_chunk, callback) => {
+      setTimeout(() => {
+        const error = Object.assign(new Error('write ENOSPC'), { code: 'ENOSPC' })
+        process.stdout.emit('error', error)
+        // The write callback arrives after the error event: the error must settle the write.
+        queueMicrotask(() => { callback(error) })
+      }, 10)
+      return true
     })
     expect(streamError.code).toBe(1)
     expect(streamError.err).toContain('exec: failed to write stdout')
     expect(streamError.err).toContain('ENOSPC')
+
+    // A buffered write whose stream closes before the callback is invoked.
+    const streamClosed = await runWithSpy(() => {
+      setTimeout(() => { process.stdout.emit('close') }, 10)
+      return true
+    })
+    expect(streamClosed.code).toBe(1)
+    expect(streamClosed.err).toContain('exec: failed to write stdout')
+    expect(streamClosed.err).toContain('closed')
 
     // A synchronous throw from write().
     const syncThrow = await runWithSpy(() => {
@@ -2491,5 +2507,37 @@ describe('dst exec hardening bundle', () => {
       exitSpy.mockRestore()
       releaseCancel()
     }
+  })
+
+  it('keeps SIGINT armed while the final connection close hangs and force-exits 130', async () => {
+    let releaseClose!: () => void
+    const closeGate = new Promise<void>(resolve => { releaseClose = resolve })
+    let closeStarted!: () => void
+    const closeStartedPromise = new Promise<void>(resolve => { closeStarted = resolve })
+    const fake = answeringFake('done')
+    const connection = fake.connection as unknown as { close: () => Promise<void> }
+    connection.close = () => {
+      closeStarted()
+      return closeGate
+    }
+    const baseline = new Set(process.listeners('SIGINT'))
+    const exits: number[] = []
+    const run = captureRun(() => runExec({
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      exit: (code: number) => { exits.push(code) },
+    }))
+    await closeStartedPromise
+    const runnerListeners = process.listeners('SIGINT').filter(listener => !baseline.has(listener))
+    expect(runnerListeners.length).toBeGreaterThan(0)
+    // First SIGINT while close() hangs starts graceful teardown but leaves the close pending.
+    ;(runnerListeners[0] as () => void)()
+    expect(exits).toEqual([])
+    // Second SIGINT during the hanging close still force-exits 130.
+    ;(runnerListeners[0] as () => void)()
+    expect(exits).toEqual([130])
+    releaseClose()
+    const result = await run
+    expect(result.code).toBe(0)
+    expect(result.err).toContain('forced exit (SIGINT)')
   })
 })
