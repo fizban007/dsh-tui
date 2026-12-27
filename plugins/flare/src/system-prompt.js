@@ -1,6 +1,8 @@
 /** Flare Code trunk system prompt and repository AGENTS.md composition. */
+import { execFileSync } from 'node:child_process';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { containsGitComponent, isInsideRoot } from './containment.js';
 
 const FLARE_INTRO = 'You are Flare Code, a decisive coding agent and confident coordinator who delegates repository work to autonomous specialists.';
 
@@ -78,6 +80,14 @@ export const DEFAULT_MAIN_SYSTEM_PROMPT = defaultMainSystemPrompt(false);
 export const AGENTS_MD_NAME = 'AGENTS.md';
 export const AGENTS_MD_TOTAL_BYTE_CAP = 32 * 1024;
 const MAX_ANCESTOR_DEPTH = 8;
+const MAX_AGENTS_SYMLINK_HOPS = 40;
+const MAX_AGENTS_PATH_STEPS = 256;
+const GIT_TOPLEVEL_TIMEOUT_MS = 5_000;
+
+/** Flags for safe AGENTS.md reads: non-blocking on a FIFO and never following a final symlink. */
+const AGENTS_READ_FLAGS = fsSync.constants.O_RDONLY
+  | (fsSync.constants.O_NONBLOCK ?? 0)
+  | (fsSync.constants.O_NOFOLLOW ?? 0);
 
 /**
  * Flare's "Progress updates" prompt block: what a progress update means in the two-level
@@ -113,30 +123,324 @@ function truncateUtf8(bytes, cap) {
   return bytes.subarray(0, end);
 }
 
-/** Read AGENTS.md from repo_root and up to 8 ancestors, within one shared byte budget. */
-export function discoverAgentsDocs(repoRoot) {
-  const docs = [];
-  let remaining = AGENTS_MD_TOTAL_BYTE_CAP;
-  let cursor = repoRoot;
+/** Whether any visited directory has an `AGENTS.md` entry (symlink metadata, no follow). */
+function hasDiskGuidanceCandidate(root) {
+  let cursor = root;
   for (let depth = 0; depth <= MAX_ANCESTOR_DEPTH; depth += 1) {
     if (cursor === undefined || cursor === null) break;
-    const candidate = path.join(cursor, AGENTS_MD_NAME);
-    if (remaining > 0) {
+    try {
+      fsSync.lstatSync(path.join(cursor, AGENTS_MD_NAME));
+      return true;
+    } catch {
+      /* keep probing ancestors */
+    }
+    const parent = path.dirname(cursor);
+    cursor = parent === cursor ? null : parent;
+  }
+  return false;
+}
+
+/** Scrubbed environment for the `git rev-parse` worktree probe. */
+function neutralGitEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env };
+  for (const key of [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXTERNAL_DIFF',
+  ]) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_CONFIG')) delete env[key];
+  }
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_NO_REPLACE_OBJECTS = '1';
+  env.GIT_TERMINAL_PROMPT = '0';
+  const config = [
+    ['core.fsmonitor', 'false'],
+    ['diff.external', ''],
+    ['core.pager', 'cat'],
+    ['core.hooksPath', '/dev/null'],
+    ['core.sparseCheckout', 'false'],
+  ];
+  config.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  env.GIT_CONFIG_COUNT = String(config.length);
+  return env;
+}
+
+/**
+ * The Git worktree root containing `root`, only when `git rev-parse --show-toplevel`
+ * agrees with the nearest ancestor holding a `.git` entry. Repository configuration
+ * cannot widen the guidance boundary past that physical marker.
+ */
+function gitTopLevel(root) {
+  let boundary;
+  let cursor = root;
+  for (;;) {
+    try {
+      fsSync.lstatSync(path.join(cursor, '.git'));
+      boundary = cursor;
+      break;
+    } catch {
+      /* keep walking ancestors */
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (boundary === undefined) return undefined;
+  try {
+    const output = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], {
+      env: neutralGitEnv(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: GIT_TOPLEVEL_TIMEOUT_MS,
+    });
+    const raw = String(output).replace(/\n$/u, '');
+    if (raw.length === 0) return undefined;
+    const resolved = fsSync.realpathSync(raw);
+    return resolved === boundary ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function dirIsWorldWritableOrUnreadable(dir) {
+  try {
+    const meta = fsSync.statSync(dir);
+    return (meta.mode & 0o002) !== 0;
+  } catch {
+    return true;
+  }
+}
+
+function trustedAncestorFile(dir, owner) {
+  if (process.platform === 'win32' || typeof process.geteuid !== 'function') return true;
+  const euid = process.geteuid();
+  return owner === 0 || owner === euid || !dirIsWorldWritableOrUnreadable(dir);
+}
+
+/**
+ * Resolve `<dir>/AGENTS.md` outside a Git worktree without letting the link escape `dir`.
+ * Symlinks are expanded component by component with bounded hops/steps; only regular files
+ * inside `dir` survive, and symlinks (or files owned by another user) in a world-writable
+ * directory are rejected.
+ * @param {string} dir
+ * @returns {string | undefined}
+ */
+function resolveAncestorCandidate(dir) {
+  const unix = process.platform !== 'win32' && typeof process.geteuid === 'function';
+  let current = dir;
+  /** @type {string[]} */
+  const pending = [AGENTS_MD_NAME];
+  let links = 0;
+  for (let step = 0; step < MAX_AGENTS_PATH_STEPS; step += 1) {
+    const part = pending.pop();
+    if (part === undefined) return undefined;
+    if (part === '.') continue;
+    if (part === '..') {
+      if (current === dir) return undefined;
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      current = parent;
+      continue;
+    }
+    if (containsGitComponent(part)) return undefined;
+    const parentUntrusted = unix && dirIsWorldWritableOrUnreadable(current);
+    const next = path.join(current, part);
+    let meta;
+    try {
+      meta = fsSync.lstatSync(next);
+    } catch {
+      return undefined;
+    }
+    if (unix && parentUntrusted) {
+      const euid = process.geteuid();
+      const owner = typeof meta.uid === 'number' ? meta.uid : -1;
+      if (meta.isSymbolicLink() || (owner !== 0 && owner !== euid)) return undefined;
+    }
+    if (meta.isSymbolicLink()) {
+      links += 1;
+      if (links > MAX_AGENTS_SYMLINK_HOPS) return undefined;
+      let dest;
       try {
-        const stat = fsSync.statSync(candidate);
-        if (stat.isFile()) {
-          const bytes = fsSync.readFileSync(candidate);
+        dest = fsSync.readlinkSync(next);
+      } catch {
+        return undefined;
+      }
+      if (dest.length === 0
+        || (pending.length === 0 && (dest.endsWith('/') || dest.endsWith('/.') || dest === '.'))) {
+        return undefined;
+      }
+      let parts;
+      if (path.isAbsolute(dest)) {
+        const normalizedDest = path.normalize(dest);
+        if (!isInsideRoot(dir, normalizedDest, true)) return undefined;
+        const rel = path.relative(dir, normalizedDest);
+        current = dir;
+        parts = rel.length === 0 ? [] : rel.split(path.sep);
+      } else {
+        parts = dest.split(path.sep).filter(entry => entry.length > 0);
+      }
+      if (parts.length + pending.length > MAX_AGENTS_PATH_STEPS - step - 1) return undefined;
+      for (let index = parts.length - 1; index >= 0; index -= 1) pending.push(parts[index]);
+      continue;
+    }
+    current = next;
+    if (pending.length === 0) {
+      return meta.isFile() && isInsideRoot(dir, current, true) ? current : undefined;
+    }
+    if (!meta.isDirectory()) return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Open a regular file once with non-blocking/no-follow flags, verify its type on the
+ * descriptor, and read at most `maxBytes + 1` bytes so truncation is detectable without
+ * buffering an arbitrarily large file.
+ * @param {string} target
+ * @param {number} maxBytes
+ * @returns {{ bytes: Buffer, stat: import('node:fs').Stats } | undefined}
+ */
+function readBoundedRegularFile(target, maxBytes) {
+  let fd;
+  try {
+    fd = fsSync.openSync(target, AGENTS_READ_FLAGS);
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fsSync.fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const limit = Math.max(0, maxBytes + 1);
+    const buffer = Buffer.allocUnsafe(limit);
+    let offset = 0;
+    while (offset < limit) {
+      const bytesRead = fsSync.readSync(fd, buffer, offset, limit - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return { bytes: buffer.subarray(0, offset), stat };
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      fsSync.closeSync(fd);
+    } catch {
+      /* descriptor already closed */
+    }
+  }
+}
+
+/**
+ * Read AGENTS.md from repo_root and up to 8 ancestors, within one shared byte budget.
+ *
+ * Disk discovery is hardened like flare-code's `read_agents_md_from_disk`: symlinks must
+ * resolve inside the Git worktree (or the owning ancestor directory outside a worktree),
+ * `.git` metadata (including aliases) is rejected, non-regular files such as FIFOs are
+ * skipped, duplicate resolved files are read once, and each read is capped at the
+ * remaining budget + 1 byte. The discovery runs from the live working tree, so a
+ * `/rewind` that restores the worktree before entering the child session already sees
+ * the restored `AGENTS.md`.
+ */
+export function discoverAgentsDocs(repoRoot) {
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) return [];
+  let root;
+  try {
+    root = fsSync.realpathSync(repoRoot);
+  } catch {
+    return [];
+  }
+  if (!hasDiskGuidanceCandidate(root)) return [];
+  const toplevel = gitTopLevel(root);
+  const displayRoot = path.isAbsolute(repoRoot) && !repoRoot.split(path.sep).some(part => part === '.' || part === '..')
+    ? repoRoot
+    : root;
+  const docs = [];
+  const seen = new Set();
+  let remaining = AGENTS_MD_TOTAL_BYTE_CAP;
+  let cursor = root;
+  for (let depth = 0; depth <= MAX_ANCESTOR_DEPTH; depth += 1) {
+    if (cursor === undefined || cursor === null || remaining === 0) break;
+    const candidate = path.join(cursor, AGENTS_MD_NAME);
+    const worktree = toplevel !== undefined && isInsideRoot(toplevel, cursor, true) ? toplevel : undefined;
+    let target;
+    if (worktree !== undefined) {
+      try {
+        const resolved = fsSync.realpathSync(candidate);
+        const rel = path.relative(worktree, resolved).replace(/\\/gu, '/');
+        if (rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !containsGitComponent(rel)) {
+          target = resolved;
+        }
+      } catch {
+        target = undefined;
+      }
+    } else if (process.platform === 'win32') {
+      try {
+        const resolved = fsSync.realpathSync(candidate);
+        const rel = path.relative(cursor, resolved).replace(/\\/gu, '/');
+        if (rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !containsGitComponent(rel)) {
+          target = resolved;
+        }
+      } catch {
+        target = undefined;
+      }
+    } else {
+      target = resolveAncestorCandidate(cursor);
+      if (target !== undefined) {
+        const rel = path.relative(cursor, target).replace(/\\/gu, '/');
+        if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel) || containsGitComponent(rel)) {
+          target = undefined;
+        }
+      }
+    }
+    if (target !== undefined && !seen.has(target)) {
+      let stat;
+      try {
+        stat = fsSync.lstatSync(target);
+      } catch {
+        stat = undefined;
+      }
+      if (stat?.isFile() === true) {
+        const bounded = readBoundedRegularFile(target, remaining);
+        const trusted = bounded !== undefined
+          && (worktree !== undefined || trustedAncestorFile(cursor, bounded.stat.uid)
+            && trustedAncestorFile(path.dirname(target), bounded.stat.uid));
+        if (bounded !== undefined && trusted) {
+          seen.add(target);
+          const bytes = bounded.bytes;
           const kept = truncateUtf8(bytes, remaining);
-          const truncated = kept.length < bytes.length;
-          remaining -= kept.length;
+          const truncated = bytes.length > remaining;
+          let displayDir = cursor;
+          if (displayRoot !== undefined) {
+            let alias = displayRoot;
+            for (let up = 0; up < depth; up += 1) {
+              const parent = path.dirname(alias);
+              if (parent === alias) {
+                alias = '';
+                break;
+              }
+              alias = parent;
+            }
+            if (alias.length > 0 && (depth === 0 || alias === cursor)) {
+              displayDir = alias;
+            } else if (alias.length > 0) {
+              try {
+                if (fsSync.realpathSync(alias) === cursor) displayDir = alias;
+              } catch {
+                /* fall back to the canonical directory */
+              }
+            }
+          }
           docs.push({
-            path: candidate,
+            path: path.join(displayDir, AGENTS_MD_NAME),
             text: Buffer.from(kept).toString('utf8'),
             truncated,
           });
+          remaining -= kept.length;
         }
-      } catch {
-        /* missing or unreadable guidance is skipped */
       }
     }
     const parent = path.dirname(cursor);

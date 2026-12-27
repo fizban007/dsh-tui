@@ -1,8 +1,65 @@
 /** Flare `/v1/systemone` action screening and DSH approval integration. */
+import { containsGitComponent, isGitSegment } from './containment.js';
 import { isUnsafeAllowed, withApprovalLock } from './state.js';
 
+export { containsGitComponent, isGitSegment };
+
 export const DEFAULT_SAFE_THRESHOLD = 0.85;
+export const MAX_SYSTEMONE_RESPONSE_BYTES = 64 * 1024;
 const SCREEN_TIMEOUT_MS = 30_000;
+
+/**
+ * Read a response body as UTF-8 text, failing closed once it exceeds `maxBytes`.
+ * Streams the web ReadableStream chunk by chunk so an oversized `/v1/systemone`
+ * response is cancelled and rejected without buffering unbounded memory.
+ */
+async function readResponseTextBounded(response, maxBytes) {
+  const declared = Number(response?.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      /* best-effort cancellation */
+    }
+    throw new Error(`response body exceeds ${maxBytes} bytes`);
+  }
+  const body = response?.body;
+  if (body !== null && body !== undefined && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* best-effort cancellation */
+          }
+          throw new Error(`response body exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* lock already released */
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error(`response body exceeds ${maxBytes} bytes`);
+  }
+  return text;
+}
 
 function buildSystemonePrompt(action) {
   if (action.kind === 'shell_command') {
@@ -58,6 +115,14 @@ export class SafetyScreener {
         reason: 'server core lacks explicit-ID logprobs (/v1/systemone unavailable)',
       };
     }
+    const threshold = this.threshold;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+      return {
+        verdict: 'requires_approval',
+        probability: undefined,
+        reason: `invalid SystemOne automatic approval threshold: ${String(threshold)}`,
+      };
+    }
     const model = String(capabilities.model_id ?? '').trim() || 'default';
     const prompt = buildSystemonePrompt(action);
     const payload = {
@@ -84,7 +149,7 @@ export class SafetyScreener {
         body: JSON.stringify(payload),
         signal: combined,
       });
-      const text = await response.text();
+      const text = await readResponseTextBounded(response, MAX_SYSTEMONE_RESPONSE_BYTES);
       if (!response.ok) {
         return {
           verdict: 'requires_approval',
@@ -110,13 +175,13 @@ export class SafetyScreener {
           reason: `SystemOne screening failed closed: missing numeric answers.safe.noul in response`,
         };
       }
-      if (prob >= this.threshold) {
+      if (prob >= threshold) {
         return { verdict: 'safe', probability: prob };
       }
       return {
         verdict: 'requires_approval',
         probability: prob,
-        reason: `SystemOne safety score ${prob.toFixed(2)} is below automatic threshold ${this.threshold.toFixed(2)}`,
+        reason: `SystemOne safety score ${prob.toFixed(2)} is below automatic threshold ${threshold.toFixed(2)}`,
       };
     } catch (error) {
       return {

@@ -99,7 +99,13 @@ self-contained `modify` units and states when `modify` calls run sequentially
 versus in parallel — plus the
 repository `AGENTS.md` composition from
 `flare-code/src/agents_md.rs` (root plus up to 8 ancestors, ordered outermost
-first, 32 KiB shared byte budget). The profile should suppress other DSH prompt
+first, 32 KiB shared byte budget). Each on-disk candidate is confined to the
+Git worktree (or to its owning ancestor directory outside a worktree), rejects
+paths through `.git` metadata (including aliases), skips non-regular files such
+as FIFOs, deduplicates resolved targets, and is read through one descriptor
+capped at the remaining budget + 1 byte. Discovery runs live from the working
+tree on every prompt build, so `/rewind` — which restores the working tree
+before entering the child session — sees the restored `AGENTS.md`. The profile should suppress other DSH prompt
 and tool contributors so message 0 is stable; the `flare` profile patch does
 this with `includeHarnessIdentity: false`, `includeRuntimeContext: false`, and
 disabled `agent-instructions`, `working-directory-context`, skill, plan, and
@@ -356,7 +362,8 @@ thread registers only `scout`, `audit`, and `modify`:
   `.gitignore` pattern matches still counts, with the user's global excludes
   file disabled to match `load_repo_gitignores` (`.git_ignore(true)`,
   `.git_exclude(true)`, `.git_global(false)`); without git it falls back to the
-  always-ignored directory names. Build output and dependency churn therefore
+  always-ignored directory names. `.git` path checks cover trailing dots/spaces,
+  NTFS `:stream` suffixes and the `git~1` short alias. Build output and dependency churn therefore
   stay out of the `Changed files (N, +A -R)` summary, `modified_paths`, and the
   parallel merge. A single accepted modify still applies its upper layer as-is
   (gitignored outputs and build caches included), like flare-code's
@@ -430,6 +437,8 @@ thread registers only `scout`, `audit`, and `modify`:
   and out-of-repo write is screened (threshold 0.85). Flagged actions
   route through DSH's `ctx.approval.request` service and fail closed when no
   answerer exists; `allowUnsafe` behaves like flare-code's `--allow-unsafe`.
+  Invalid thresholds (non-number/NaN/`<= 0`/`> 1`) fail closed before any HTTP
+  request, and the response body is streamed and capped at 64 KiB.
   Read-only actions are exempt by default: an out-of-repo `read` is allowed
   outright without screening or approval (`isReadOnlyAction` in
   `src/safety.js`). `view_image` is repo-confined before it reaches the
@@ -469,8 +478,10 @@ thread registers only `scout`, `audit`, and `modify`:
   text in `message` or `reason`, and the literal `undefined` never reaches the
   wire — a host may still skip a nudge whose message is missing.
 - Loop guards port `loop_guard.rs` and flare-code's worker progress guard:
-  streaming substring, n-gram, low-novelty, and tool-argument repetition
-  detection with up to two restarts/nudges per turn, plus repeated-call,
+  streaming substring, n-gram (at least 4 distinct alphanumeric characters),
+  low-novelty (prefix trimming preserves completed clean sentences and lines),
+  and tool-argument repetition detection with active-word streaming that avoids
+  rescanning long unbroken tokens, with up to two restarts/nudges per turn, plus repeated-call,
   redundant-read, micro-read, no-op-shell, and read-only-write guards in
   workers. Trunk responses are buffered per attempt so a loop-broken attempt
   can restart cleanly without emitting duplicate chunks.

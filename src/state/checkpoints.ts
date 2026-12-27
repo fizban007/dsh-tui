@@ -258,12 +258,15 @@ export interface GitConfigEntry {
 }
 
 // Config entries every neutralised git call carries: `core.fsmonitor=false`, `diff.external=`,
-// `core.pager=cat` and `core.hooksPath=/dev/null`.
+// `core.pager=cat`, `core.hooksPath=/dev/null`, and `core.sparseCheckout=false` so a
+// repository with sparse-checkout enabled never makes private-index snapshot/restore
+// commands skip or mis-handle out-of-cone files.
 export const BASE_NEUTRAL_CONFIG: readonly GitConfigEntry[] = [
   { key: 'core.fsmonitor', value: 'false' },
   { key: 'diff.external', value: '' },
   { key: 'core.pager', value: 'cat' },
   { key: 'core.hooksPath', value: '/dev/null' },
+  { key: 'core.sparseCheckout', value: 'false' },
 ]
 
 export interface CleanGitEnvOptions {
@@ -1232,23 +1235,88 @@ async function restoreHazards(root: string, tree: string, target: readonly strin
   return { ok: false, error: `refusing to restore: the target tree would overwrite or delete ${count} ignored file${count === 1 ? '' : 's'} whose current content is in no checkpoint (${lost.join(', ')}) — move them aside or stop ignoring them, then rewind again` }
 }
 
+// Whether a path component names Git metadata (including `.git.`/`.git:stream`/`git~1` aliases).
+function isGitMarkerName(name: string): boolean {
+  const beforeColon = name.split(':')[0] ?? ''
+  const trimmed = beforeColon.replace(/[. ]+$/u, '').toLowerCase()
+  return trimmed === '.git' || trimmed === 'git~1'
+}
+
+// A directory collision with a top-level `target` or any `.git` component is protected.
+function isProtectedWorkspacePath(rel: string): boolean {
+  const parts = rel.split('/')
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] ?? ''
+    if (isGitMarkerName(part)) return true
+    if (index === 0 && part === 'target') return true
+  }
+  return false
+}
+
+// Recursively classify a directory that a target file would replace: a `.git` entry or a
+// nested `target` directory anywhere below it must block the destructive replacement.
+function dirCollisionBlocker(dir: string): 'git' | 'target' | null {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (isGitMarkerName(entry.name)) return 'git'
+    if (entry.isDirectory()) {
+      if (entry.name === 'target') return 'target'
+      const nested = dirCollisionBlocker(join(dir, entry.name))
+      if (nested !== null) return nested
+    }
+  }
+  return null
+}
+
 // Type conflicts a forced checkout would resolve destructively: an embedded git repository
-// whose `.git` database no checkpoint can recreate, or a gitlink the target tree would replace.
-function restoreObstructions(root: string, target: readonly string[], currentGitlinks: ReadonlySet<string>): { ok: true } | { ok: false; error: string } {
+// whose `.git` database no checkpoint can recreate, a gitlink the target tree would replace,
+// or a directory at a recorded file path holding nested Git metadata or a protected `target`.
+// Also returns the safe colliding directories so the caller can remove them explicitly
+// before checkout (mirroring flare-code #1438) instead of relying on checkout-index cleanup.
+function restoreObstructions(
+  root: string,
+  target: readonly string[],
+  currentGitlinks: ReadonlySet<string>,
+): { ok: true; colliding: string[] } | { ok: false; error: string } {
   for (const link of [...currentGitlinks].sort()) {
     const clash = target.find(rel => rel === link || rel.startsWith(`${link}/`) || link.startsWith(`${rel}/`))
     if (clash === undefined) continue
     return { ok: false, error: `refusing to restore: ${link} is an embedded git repository in the pre-rewind tree (a gitlink cannot recreate its .git database) and the target tree's ${clash} would replace it — move it aside or commit its work, then rewind again` }
   }
+  const colliding: string[] = []
   for (const rel of target) {
+    const parts = rel.split('/')
+    let prefix = root
+    for (let index = 0; index < parts.length - 1; index += 1) {
+      const part = parts[index]
+      if (part === undefined || part.length === 0) break
+      prefix = join(prefix, part)
+      const ancestor = lstatOrUndefined(prefix)
+      if (ancestor === undefined || !ancestor.isDirectory()) break
+      if (lstatOrUndefined(join(prefix, '.git')) !== undefined) {
+        return { ok: false, error: `refusing to restore: restoring ${rel} would modify a nested Git repository (${prefix} holds .git) — move it aside or commit its work, then rewind again` }
+      }
+    }
     const absolute = resolve(root, rel)
     const stat = lstatOrUndefined(absolute)
     if (stat === undefined || !stat.isDirectory()) continue
-    if (lstatOrUndefined(join(absolute, '.git')) !== undefined) {
+    if (isProtectedWorkspacePath(rel)) {
+      return { ok: false, error: `refusing to restore: cannot replace protected directory ${rel} — move it aside or commit its work, then rewind again` }
+    }
+    let blocker: 'git' | 'target' | null
+    try {
+      blocker = dirCollisionBlocker(absolute)
+    } catch (error) {
+      return { ok: false, error: `refusing to restore: could not inspect colliding directory ${rel}: ${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (blocker === 'git') {
       return { ok: false, error: `refusing to restore: ${rel} is an embedded git repository (its .git database is in no checkpoint) and the target tree replaces it with a file — move ${rel} aside or commit its work, then rewind again` }
     }
+    if (blocker === 'target') {
+      return { ok: false, error: `refusing to restore: cannot replace protected directory ${rel} (a nested target directory would be destroyed) — move it aside or commit its work, then rewind again` }
+    }
+    colliding.push(rel)
   }
-  return { ok: true }
+  return { ok: true, colliding }
 }
 
 // Put the working tree at `cwd` back into the state `tree` records.
@@ -1305,6 +1373,18 @@ export async function restoreGitTree(cwd: string, tree: string, options: Restore
     if (!hazard.ok) return fail(hazard.error)
     const obstruction = restoreObstructions(root, target, currentGitlinks)
     if (!obstruction.ok) return fail(obstruction.error)
+    // Every collision was checked above: ignored files are guarded by `restoreHazards`,
+    // nested repositories/protected target directories by `restoreObstructions`. Removing
+    // the safe colliding directories before checkout makes the replacement explicit and
+    // avoids leaving the decision to checkout-index cleanup.
+    for (const rel of obstruction.colliding) {
+      const absolute = resolve(root, rel)
+      try {
+        rmSync(absolute, { recursive: true, force: true })
+      } catch (error) {
+        return fail(`could not replace directory ${rel} with the snapshot file: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     const changed = await changedFromTree(root, tree, env)
     if (!changed.ok) return fail(changed.error)
     const toCheckout = target.filter(rel => changed.paths.has(rel))

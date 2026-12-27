@@ -30,14 +30,51 @@ export function isInsideRoot(root, candidate, allowEqual = false) {
 }
 
 /**
+ * Whether a segment names Git metadata, matching Git's `protectNTFS` rules: strip an NTFS
+ * alternate data stream suffix (`:...`), ignore trailing dots and spaces (`.git.`, `.git `),
+ * and match both `.git` and the 8.3 short alias `git~1` case-insensitively.
+ * Mirrors `flare-code/src/safety.rs` (`is_git_segment`).
+ * @param {string} segment
+ * @returns {boolean}
+ */
+export function isGitSegment(segment) {
+  if (typeof segment !== 'string' || segment.length === 0) return false;
+  const beforeColon = segment.split(':')[0] ?? '';
+  const trimmedEnd = beforeColon.replace(/[. ]+$/u, '');
+  const lower = trimmedEnd.toLowerCase();
+  return lower === '.git' || lower === 'git~1';
+}
+
+/**
+ * Whether any component of `rel` names Git metadata (including aliases).
+ * @param {string} rel
+ * @returns {boolean}
+ */
+export function containsGitComponent(rel) {
+  if (typeof rel !== 'string' || rel.length === 0) return false;
+  return rel.split(/[\\/]+/u).some(isGitSegment);
+}
+
+/** Whether a filesystem error means the path component does not exist yet. */
+function isMissingPathError(error) {
+  if (error === null || typeof error !== 'object') return false;
+  const code = /** @type {{ code?: unknown }} */ (error).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * Only `ENOENT`/`ENOTDIR` mean "does not exist yet"; any other lstat failure
+ * (`ENAMETOOLONG`, `EACCES`, `ELOOP`, …) must fail closed instead of being
+ * mistaken for a missing component.
  * @param {string} target
  * @returns {import('node:fs').Stats | undefined}
  */
 function lstatSyncOrUndefined(target) {
   try {
     return fs.lstatSync(target);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (isMissingPathError(error)) return undefined;
+    throw error;
   }
 }
 
@@ -68,7 +105,17 @@ export function canonicalizeExisting(targetPath, hops = 0, seen = new Set()) {
   const tail = [];
   let current = absolute;
   for (;;) {
-    const stat = lstatSyncOrUndefined(current);
+    let stat;
+    try {
+      stat = lstatSyncOrUndefined(current);
+    } catch (error) {
+      // A symlink loop encountered by the kernel (`ELOOP`) has no real path to name:
+      // report it as unresolvable (callers treat `undefined` as escaping / blocked).
+      if (error !== null && typeof error === 'object' && /** @type {{ code?: unknown }} */ (error).code === 'ELOOP') {
+        return undefined;
+      }
+      throw error;
+    }
     if (stat === undefined) {
       const parent = path.dirname(current);
       if (parent === current) return absolute;
@@ -80,10 +127,13 @@ export function canonicalizeExisting(targetPath, hops = 0, seen = new Set()) {
       let link;
       try {
         link = fs.readlinkSync(current);
-      } catch {
+      } catch (error) {
+        const code = error !== null && typeof error === 'object' ? /** @type {{ code?: unknown }} */ (error).code : undefined;
+        if (code === 'ELOOP') return undefined;
+        if (!isMissingPathError(error)) throw error;
         link = undefined;
       }
-      if (link === undefined) return absolute;
+      if (link === undefined) return undefined;
       const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(current), link);
       const joined = tail.length === 0 ? resolved : path.resolve(resolved, ...tail.slice().reverse());
       // A link that resolves to the very path being resolved points at itself: a loop.
@@ -93,8 +143,11 @@ export function canonicalizeExisting(targetPath, hops = 0, seen = new Set()) {
     let base;
     try {
       base = fs.realpathSync(current);
-    } catch {
-      return absolute;
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' ? /** @type {{ code?: unknown }} */ (error).code : undefined;
+      if (code === 'ELOOP') return undefined;
+      if (!isMissingPathError(error)) throw error;
+      return tail.length === 0 ? current : path.join(current, ...tail.slice().reverse());
     }
     return tail.length === 0 ? base : path.join(base, ...tail.reverse());
   }
@@ -115,7 +168,8 @@ export function followLogicalLink(logical, linkPath, rest) {
   let link;
   try {
     link = fs.readlinkSync(linkPath);
-  } catch {
+  } catch (error) {
+    if (!isMissingPathError(error)) throw error;
     return canonicalizeExisting(logical);
   }
   const resolved = path.isAbsolute(link) ? link : path.resolve(path.dirname(logical), link);
@@ -138,10 +192,16 @@ export function followLogicalLink(logical, linkPath, rest) {
  * @returns {boolean}
  */
 export function writeEscapesRepo(canonicalRoot, rel, includeDestination = true) {
-  const dest = path.join(canonicalRoot, rel);
-  const parent = canonicalizeExisting(path.dirname(dest));
-  if (parent === undefined || !isInsideRoot(canonicalRoot, parent, true)) return true;
-  if (!includeDestination) return false;
-  const resolved = canonicalizeExisting(dest);
-  return resolved === undefined || !isInsideRoot(canonicalRoot, resolved);
+  try {
+    const dest = path.join(canonicalRoot, rel);
+    const parent = canonicalizeExisting(path.dirname(dest));
+    if (parent === undefined || !isInsideRoot(canonicalRoot, parent, true)) return true;
+    if (!includeDestination) return false;
+    const resolved = canonicalizeExisting(dest);
+    return resolved === undefined || !isInsideRoot(canonicalRoot, resolved);
+  } catch {
+    // Fail closed: an unresolvable component (ENAMETOOLONG, EACCES, ELOOP, …) may be a
+    // symlink escape the kernel would still follow, so the write is blocked.
+    return true;
+  }
 }

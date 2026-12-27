@@ -6,7 +6,14 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { canonicalizeExisting, followLogicalLink, isInsideRoot, writeEscapesRepo } from './containment.js';
+import {
+  canonicalizeExisting,
+  containsGitComponent,
+  followLogicalLink,
+  isGitSegment,
+  isInsideRoot,
+  writeEscapesRepo,
+} from './containment.js';
 import {
   atomicReplaceFile, atomicReplaceSymlink, liveEntryChangedFromBase, mergeModifyWorkspaces, writeConflictCandidate,
 } from './merge.js';
@@ -91,9 +98,7 @@ function clampChars(text, max) {
   return first.length > max ? `${first.slice(0, max)}…` : first;
 }
 
-function hasGitComponent(rel) {
-  return rel.split(/[\\/]+/).some(part => part.toLowerCase() === '.git');
-}
+const hasGitComponent = containsGitComponent;
 
 function lstatSyncOrUndefined(target) {
   try {
@@ -223,16 +228,21 @@ async function removeTree(dir) {
 
 /** Whether `rel` lies inside the repository's `.git` directory. */
 function isGitInternal(rel) {
-  return rel === '.git' || rel.startsWith('.git/');
+  return containsGitComponent(rel);
 }
 
 /** Whether `rel` is a loose git object — content-addressed, so its name is its bytes. */
 function isGitObject(rel) {
-  return rel.startsWith('.git/objects/');
+  const parts = rel.split(/[\\/]+/u);
+  return parts.length >= 3 && isGitSegment(parts[0] ?? '') && parts[1] === 'objects';
 }
 
 /** Directory names that are never part of a worker's change set (flare-code's is_always_ignored_dir_name). */
-const ALWAYS_IGNORED_DIRS = new Set(['.git', 'node_modules', 'target', '.venv', '__pycache__']);
+const ALWAYS_IGNORED_DIRS = new Set(['node_modules', 'target', '.venv', '__pycache__']);
+/** Whether a directory name is always ignored, including every `.git` alias form. */
+function isAlwaysIgnoredDirName(name) {
+  return isGitSegment(name) || ALWAYS_IGNORED_DIRS.has(name);
+}
 const CHECK_IGNORE_TIMEOUT_MS = 10_000;
 
 /**
@@ -244,7 +254,7 @@ const CHECK_IGNORE_TIMEOUT_MS = 10_000;
 function hasAlwaysIgnoredAncestor(rel) {
   const parts = rel.split('/');
   parts.pop();
-  return parts.some(part => ALWAYS_IGNORED_DIRS.has(part));
+  return parts.some(part => isAlwaysIgnoredDirName(part));
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,7 +1467,7 @@ async function collectDeletionScope(repoRoot, rel) {
     }
     scope.set(relPath, { kind: 'dir', digest: '', mode });
     const name = relPath.split('/').pop() ?? '';
-    if (ALWAYS_IGNORED_DIRS.has(name)) return;
+    if (isAlwaysIgnoredDirName(name)) return;
     let children;
     try {
       children = await fsp.readdir(absPath);
@@ -1642,7 +1652,7 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
     if (kind === 'dir') {
       snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
       const name = relPath.split('/').pop() ?? '';
-      if (relPath.length > 0 && ALWAYS_IGNORED_DIRS.has(name)) return;
+      if (relPath.length > 0 && isAlwaysIgnoredDirName(name)) return;
       let children;
       try {
         children = await fsp.readdir(absPath);
@@ -2498,7 +2508,7 @@ export class OverlayWorkspace {
       for (const entry of entries) {
         if (entry.name === '.wh..wh..opq' || entry.name.startsWith('.wh.')) continue;
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-        if (rel === '.git' || rel.startsWith('.git/')) continue;
+        if (containsGitComponent(rel)) continue;
         const full = path.join(dir, entry.name);
         const stat = await lstatOrUndefined(full);
         if (stat === undefined || stat.isCharacterDevice()) continue;
@@ -2585,7 +2595,7 @@ export class OverlayWorkspace {
           await this.recordBaseSnapshot(rel, preCommand);
           continue;
         }
-        const ignoredDirectory = stat.isDirectory() && ALWAYS_IGNORED_DIRS.has(entry.name);
+        const ignoredDirectory = stat.isDirectory() && isAlwaysIgnoredDirName(entry.name);
         // Both the ancestors and the entry's own base are recorded for a shell-created path,
         // so a command's leaves take part in the same destination checks a file-tool write
         // does (Round-3 R11, R12). The base is the pre-command snapshot, never the live
@@ -2607,7 +2617,7 @@ export class OverlayWorkspace {
             // ignored directory still records its deletion scope.
             // `.git` changes land through `collectUpperGitMutations`, so its opacity is never
             // consulted and it needs neither a readdir nor an xattr query here.
-            if (needsOpacity && entry.name !== '.git') {
+            if (needsOpacity && !isGitSegment(entry.name)) {
               opaqueCandidates.set(rel, upperPath);
               if (hasOpaqueMarkerEntry(await fsp.readdir(upperPath).catch(() => []))) {
                 markerDirs.add(rel);
@@ -3364,7 +3374,7 @@ export class OverlayWorkspace {
             // An always-ignored directory name (`node_modules`, `target`, …) is pruned like
             // `.git`: it is build or dependency output, never part of a search, and no
             // ignore file is needed to say so.
-            if (hasGitComponent(rel) || ALWAYS_IGNORED_DIRS.has(name)) continue;
+            if (hasGitComponent(rel) || isAlwaysIgnoredDirName(name)) continue;
             if (!isIgnoredByRules(activeRules, rel, true)) await walk(rel, view.opaque);
             continue;
           }
@@ -3894,7 +3904,7 @@ export class OverlayWorkspace {
   async isAlwaysIgnoredDeletion(rel) {
     if (hasAlwaysIgnoredAncestor(rel)) return true;
     const name = rel.split('/').pop() ?? '';
-    if (!ALWAYS_IGNORED_DIRS.has(name)) return false;
+    if (!isAlwaysIgnoredDirName(name)) return false;
     const lower = await lstatOrUndefined(path.join(this.repoRoot, rel));
     return lower?.isDirectory() === true;
   }
@@ -3931,7 +3941,7 @@ export class OverlayWorkspace {
       }
       // An always-ignored directory tree (node_modules, target, …) is not part of the
       // change set whether it was created or deleted.
-      if (lowerStat.isDirectory() && ALWAYS_IGNORED_DIRS.has(rel.split('/').pop() ?? '')) return;
+      if (lowerStat.isDirectory() && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) return;
       if (await this.isAlwaysIgnoredDeletion(rel)) return;
       report({ rel, kind: 'deleted' });
     });
@@ -3972,7 +3982,7 @@ export class OverlayWorkspace {
       // Everything under `rel` was there when the overlay removed it and is unchanged: the
       // whole entry is one deletion, as it always was.
       const stat = await lstatOrUndefined(absPath);
-      if (stat?.isDirectory() === true && ALWAYS_IGNORED_DIRS.has(rel.split('/').pop() ?? '')) return;
+      if (stat?.isDirectory() === true && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) return;
       if (await this.isAlwaysIgnoredDeletion(rel)) return;
       report({ rel, kind: 'deleted' });
       return;
@@ -3980,7 +3990,7 @@ export class OverlayWorkspace {
     // Only part of the subtree is still deletable: name each entry that is, so the merge
     // removes exactly those and leaves the preserved ones (Round-3 R14).
     for (const entry of classified.removals) {
-      if (entry.lowerStat.isDirectory() && ALWAYS_IGNORED_DIRS.has(entry.rel.split('/').pop() ?? '')) continue;
+      if (entry.lowerStat.isDirectory() && isAlwaysIgnoredDirName(entry.rel.split('/').pop() ?? '')) continue;
       if (await this.isAlwaysIgnoredDeletion(entry.rel)) continue;
       report({ rel: entry.rel, kind: 'deleted' });
     }
@@ -4137,7 +4147,7 @@ export class OverlayWorkspace {
           // Always-ignored directory names (node_modules, target, .venv,
           // __pycache__) hold for the whole tree — but only for directories, so a
           // regular file (or link) that happens to share the name still counts.
-          if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
+          if (isAlwaysIgnoredDirName(entry.name)) continue;
           // A staged directory that replaces a tracked leaf — `rm f && mkdir f` over a
           // regular file or a symlink the workspace recorded in its base (Round-5 U22) — is
           // a structural change of its own, and it is named even when the new directory
@@ -4934,7 +4944,7 @@ export class OverlayWorkspace {
       if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) opaqueMarkerDirs.add(relDir);
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-        if (rel === '.git') continue;
+        if (isGitSegment(entry.name)) continue;
         if (entry.name === '.wh..wh..opq') continue;
         const upperPath = path.join(dir, entry.name);
         const dest = path.join(this.repoRoot, rel);
@@ -4959,7 +4969,7 @@ export class OverlayWorkspace {
         }
         if (entry.name.startsWith('.wh.')) {
           const targetRel = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
-          if (targetRel.length === 0 || targetRel === '.git' || targetRel.startsWith('.git/')) continue;
+          if (targetRel.length === 0 || containsGitComponent(targetRel)) continue;
           if (changeRels.has(targetRel)) continue;
           if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
           if (candidatePaths.has(targetRel)) {

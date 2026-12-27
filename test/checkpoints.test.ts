@@ -7,6 +7,7 @@ import {
   captureBaselineCheckpoint,
   captureFailureFor,
   captureTurnCheckpoint,
+  BASE_NEUTRAL_CONFIG,
   CHECKPOINT_PIN_REF_NAMESPACE,
   CHECKPOINT_STORE_VERSION,
   checkpointMetaPath,
@@ -959,6 +960,132 @@ describe('checkpoint tree pins survive git gc (v0.5.3 B11)', () => {
     // Nothing deleted through the link: the symlink's target is intact and no removal ran.
     expect(restored.removed).toBe(0)
     expect(existsSync(join(repo, 'a.txt'))).toBe(true)
+  })
+})
+
+describe('upstream #1438: sparse checkout, collisions and restored guidance', () => {
+  it('carries core.sparseCheckout=false on every neutralised private-index git call', () => {
+    expect(BASE_NEUTRAL_CONFIG).toContainEqual({ key: 'core.sparseCheckout', value: 'false' })
+  })
+
+  it('captures and restores out-of-cone edits when the repository enables sparse checkout', async () => {
+    const repo = tempDir('dsh-tui-checkpoint-sparse-')
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    git(repo, 'config', 'user.name', 'Test')
+    mkdirSync(join(repo, 'in_cone'), { recursive: true })
+    mkdirSync(join(repo, 'out_cone'), { recursive: true })
+    writeFileSync(join(repo, 'in_cone', 'a.txt'), 'in-v1\n', 'utf8')
+    writeFileSync(join(repo, 'out_cone', 'b.txt'), 'old-out\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'init')
+    git(repo, 'sparse-checkout', 'init', '--cone')
+    git(repo, 'sparse-checkout', 'set', 'in_cone')
+    expect(existsSync(join(repo, 'out_cone', 'b.txt'))).toBe(false)
+
+    // An out-of-cone tracked file recreated on disk with local work must still reach snapshots.
+    mkdirSync(join(repo, 'out_cone'), { recursive: true })
+    writeFileSync(join(repo, 'out_cone', 'b.txt'), 'modified-user-edit\n', 'utf8')
+    const indexBefore = readFileSync(join(repo, '.git', 'index'))
+    const before = await snapshotWorkingTree(repo)
+    expect(before.ok).toBe(true)
+    expect(git(repo, 'show', `${before.tree as string}:out_cone/b.txt`)).toBe('modified-user-edit')
+    expect(git(repo, 'show', `${before.tree as string}:in_cone/a.txt`)).toBe('in-v1')
+
+    writeFileSync(join(repo, 'out_cone', 'b.txt'), 'later-edit\n', 'utf8')
+    writeFileSync(join(repo, 'in_cone', 'a.txt'), 'in-v2\n', 'utf8')
+    const after = await snapshotWorkingTree(repo)
+    expect(after.ok).toBe(true)
+    const restored = await restoreGitTree(repo, before.tree as string, { currentTree: after.tree })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'out_cone', 'b.txt'), 'utf8')).toBe('modified-user-edit\n')
+    expect(readFileSync(join(repo, 'in_cone', 'a.txt'), 'utf8')).toBe('in-v1\n')
+    expect(readFileSync(join(repo, '.git', 'index')).equals(indexBefore)).toBe(true)
+  })
+
+  it('replaces a non-empty directory occupying a recorded file path with the snapshot file', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'build'), 'the build script\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'add build file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    expect(await gitTreePaths(repo, turn1.tree as string)).toContain('build')
+
+    rmSync(join(repo, 'build'), { force: true })
+    mkdirSync(join(repo, 'build', 'nested'), { recursive: true })
+    writeFileSync(join(repo, 'build', 'nested', 'data.txt'), 'directory work\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(lstatSync(join(repo, 'build')).isFile()).toBe(true)
+    expect(readFileSync(join(repo, 'build'), 'utf8')).toBe('the build script\n')
+    expect(existsSync(join(repo, 'build', 'nested'))).toBe(false)
+  })
+
+  it('refuses to replace a colliding directory holding a nested Git repository or target directory', async () => {
+    const nestedRepo = gitRepo()
+    writeFileSync(join(nestedRepo, 'bundle'), 'bundle file\n', 'utf8')
+    git(nestedRepo, 'add', '-A')
+    git(nestedRepo, 'commit', '-qm', 'add bundle file')
+    const turn1 = await snapshotWorkingTree(nestedRepo)
+    expect(turn1.ok).toBe(true)
+    rmSync(join(nestedRepo, 'bundle'), { force: true })
+    mkdirSync(join(nestedRepo, 'bundle', 'inner', '.git'), { recursive: true })
+    writeFileSync(join(nestedRepo, 'bundle', 'inner', 'keep.txt'), 'nested work\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(nestedRepo)
+    expect(turn2.ok).toBe(true)
+
+    const refusedNested = await restoreGitTree(nestedRepo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(refusedNested.ok).toBe(false)
+    expect(refusedNested.error).toMatch(/embedded git repository|nested Git repository/)
+    expect(refusedNested.restored).toBe(0)
+    expect(refusedNested.removed).toBe(0)
+    expect(lstatSync(join(nestedRepo, 'bundle')).isDirectory()).toBe(true)
+    expect(readFileSync(join(nestedRepo, 'bundle', 'inner', 'keep.txt'), 'utf8')).toBe('nested work\n')
+
+    const targetRepo = gitRepo()
+    writeFileSync(join(targetRepo, 'pkg'), 'package file\n', 'utf8')
+    git(targetRepo, 'add', '-A')
+    git(targetRepo, 'commit', '-qm', 'add pkg file')
+    const targetTurn1 = await snapshotWorkingTree(targetRepo)
+    expect(targetTurn1.ok).toBe(true)
+    rmSync(join(targetRepo, 'pkg'), { force: true })
+    mkdirSync(join(targetRepo, 'pkg', 'target'), { recursive: true })
+    writeFileSync(join(targetRepo, 'pkg', 'target', 'artifact.bin'), 'keep me\n', 'utf8')
+    const targetTurn2 = await snapshotWorkingTree(targetRepo)
+    expect(targetTurn2.ok).toBe(true)
+
+    const refusedTarget = await restoreGitTree(targetRepo, targetTurn1.tree as string, { currentTree: targetTurn2.tree as string })
+    expect(refusedTarget.ok).toBe(false)
+    expect(refusedTarget.error).toMatch(/protected directory|target/)
+    expect(readFileSync(join(targetRepo, 'pkg', 'target', 'artifact.bin'), 'utf8')).toBe('keep me\n')
+  })
+
+  it('restores AGENTS.md from the snapshot so live guidance discovery sees the rewound tree', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'AGENTS.md'), 'guidance from turn one\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'guidance v1')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+    writeFileSync(join(repo, 'AGENTS.md'), 'guidance from turn two\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    // `/rewind` restores the working tree before entering the child session; system-prompt
+    // discovery runs against that live restored tree (no separate Git-tree reader needed).
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree as string })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'AGENTS.md'), 'utf8')).toBe('guidance from turn one\n')
+    const { composeSystemPrompt } = await import('../plugins/flare/src/system-prompt.js') as {
+      composeSystemPrompt: (base: string, repoRoot: string) => string
+    }
+    const prompt = composeSystemPrompt('base prompt', repo)
+    expect(prompt).toContain('guidance from turn one')
+    expect(prompt).not.toContain('guidance from turn two')
   })
 })
 

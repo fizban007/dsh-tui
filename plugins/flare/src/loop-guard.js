@@ -45,8 +45,8 @@ class StreamTracker {
   constructor() {
     this.buf = '';
     this.words = [];
-    this.tailScanByte = 0;
-    this.hasTrailingPartialWord = false;
+    /** Start offset of an in-progress whitespace-delimited word, if any. */
+    this.activeWordStart = undefined;
     this.lastSubstringScanLen = 0;
     this.completedWords = 0;
     this.lastWordScanAt = 0;
@@ -55,40 +55,34 @@ class StreamTracker {
   clear() {
     this.buf = '';
     this.words = [];
-    this.tailScanByte = 0;
-    this.hasTrailingPartialWord = false;
+    this.activeWordStart = undefined;
     this.lastSubstringScanLen = 0;
     this.completedWords = 0;
     this.lastWordScanAt = 0;
   }
 
   push(delta) {
+    const base = this.buf.length;
     this.buf += delta;
-    if (this.hasTrailingPartialWord) {
-      this.words.pop();
-      this.hasTrailingPartialWord = false;
-    }
-    let i = Math.min(this.tailScanByte, this.buf.length);
+    let i = base;
     const len = this.buf.length;
     while (i < len) {
-      while (i < len && isWhitespaceChar(this.buf[i])) i += 1;
-      if (i >= len) {
-        this.tailScanByte = len;
-        break;
+      if (isWhitespaceChar(this.buf[i])) {
+        if (this.activeWordStart !== undefined) {
+          // Complete a logical word once, even when it spanned many deltas: an unbroken
+          // long token (base64, minified data, a divider) is never rescanned per delta.
+          const token = this.buf.slice(this.activeWordStart, i);
+          const norm = trimWord(token);
+          if (this.words.length >= NGRAM_WINDOW_WORDS) this.words.shift();
+          this.words.push({ startIdx: this.activeWordStart, norm, hash: fnv1a64(norm) });
+          this.completedWords += 1;
+          this.activeWordStart = undefined;
+        }
+        i += 1;
+        continue;
       }
-      const wordStart = i;
-      while (i < len && !isWhitespaceChar(this.buf[i])) i += 1;
-      const token = this.buf.slice(wordStart, i);
-      const norm = trimWord(token);
-      if (this.words.length >= NGRAM_WINDOW_WORDS) this.words.shift();
-      this.words.push({ startIdx: wordStart, norm, hash: fnv1a64(norm) });
-      if (i < len) {
-        this.completedWords += 1;
-        this.tailScanByte = i;
-      } else {
-        this.tailScanByte = wordStart;
-        this.hasTrailingPartialWord = true;
-      }
+      if (this.activeWordStart === undefined) this.activeWordStart = i;
+      i += 1;
     }
     const minShortTotal = MIN_SHORT_REPEAT_SUBSTRING_CHARS * MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS;
     const runSubstringScan = this.buf.length >= minShortTotal
@@ -114,7 +108,11 @@ class ToolArgTracker {
 }
 
 function tailChars(text, maxChars) {
-  const chars = Array.from(text);
+  if (text.length <= maxChars) return Array.from(text);
+  // At most two UTF-16 code units per code point: slicing the last 2*maxChars code units
+  // is enough to recover the last `maxChars` code points without converting the whole
+  // accumulated buffer on every streaming scan.
+  const chars = Array.from(text.slice(Math.max(0, text.length - maxChars * 2)));
   return chars.length <= maxChars ? chars : chars.slice(chars.length - maxChars);
 }
 
@@ -151,13 +149,27 @@ function hasMinDistinctAlnum(slice, minDistinct) {
 function scanConsecutivePeriodRangeZ(chars, z, minPeriod, maxPeriod, minRepeats, minRunChars, minDistinctAlnum) {
   const n = chars.length;
   if (minPeriod > maxPeriod) return undefined;
+  // Distinct alphanumeric counts for every suffix length up to maxPeriod, computed once
+  // per scan: the diversity check is a per-period window ending at the end of `chars`, so
+  // rescanning each period's slice made low-diversity runs quadratic inside every scan.
+  const targetDistinct = Math.min(minDistinctAlnum, MIN_PERIOD_DISTINCT_ALNUM);
+  let suffixDistinct;
+  if (targetDistinct > 0) {
+    suffixDistinct = new Uint8Array(maxPeriod + 1);
+    const seen = new Set();
+    for (let length = 1; length <= maxPeriod; length += 1) {
+      const ch = chars[n - length];
+      if (ch !== undefined && /[\p{L}\p{N}]/u.test(ch)) seen.add(ch.toLowerCase());
+      suffixDistinct[length] = seen.size;
+    }
+  }
   for (let period = minPeriod; period <= maxPeriod; period += 1) {
     const reqRepeats = minRunChars > 0 ? Math.max(minRepeats, Math.ceil(minRunChars / period)) : minRepeats;
     const minRunLen = period * reqRepeats;
     if (minRunLen > n) continue;
     const checkSpan = period * (reqRepeats - 1);
     if (z[period] < checkSpan) continue;
-    if (!hasMinDistinctAlnum(chars.slice(n - period), minDistinctAlnum)) continue;
+    if (targetDistinct > 0 && (suffixDistinct?.[period] ?? 0) < targetDistinct) continue;
     const fullRunLen = period + z[period];
     let runStartIdx = n - fullRunLen;
     while (n - runStartIdx > minRunLen && /[.!?,;:\n\r \t]/.test(chars[runStartIdx] ?? '')) {
@@ -224,6 +236,11 @@ function detectNgramCycle(words) {
     group.count += 1;
     group.lastStart = start;
     if (group.count >= MIN_NGRAM_REPEATS) {
+      // Reject low-diversity fills (`0 0 0 ...`, spaced dashes, Markdown table dividers) even
+      // when 16-token windows repeat: the repeated window itself must contain at least
+      // MIN_PERIOD_DISTINCT_ALNUM distinct alphanumeric characters.
+      const ngramChars = words.slice(start, start + MIN_NGRAM_WORDS).map(word => word.norm).join('');
+      if (!hasMinDistinctAlnum(ngramChars, MIN_PERIOD_DISTINCT_ALNUM)) continue;
       const spanEnd = start + MIN_NGRAM_WORDS;
       const span = words.slice(group.firstStart, spanEnd);
       const unique = new Set(span.map(word => word.norm)).size;
@@ -236,13 +253,154 @@ function detectNgramCycle(words) {
   return undefined;
 }
 
-function detectLowNoveltyReasoning(words, totalChars) {
+function isLineBreakChar(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u0085' || ch === '\u2028' || ch === '\u2029';
+}
+
+function lineBreakCount(gap) {
+  let count = 0;
+  for (let index = 0; index < gap.length; index += 1) {
+    const ch = gap[index];
+    if (ch === '\r') {
+      if (gap[index + 1] === '\n') index += 1;
+      count += 1;
+    } else if (isLineBreakChar(ch)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function tokenIsAtLineStart(buf, tokenStart) {
+  const before = buf.slice(0, tokenStart).replace(/[^\S\n\r\u0085\u2028\u2029]+$/u, '');
+  if (before.length === 0) return true;
+  return isLineBreakChar(before[before.length - 1] ?? '');
+}
+
+function firstAlphaIsLowercase(text) {
+  for (const ch of text) {
+    if (/\p{L}/u.test(ch)) return /\p{Ll}/u.test(ch);
+  }
+  return false;
+}
+
+const DOTTED_ABBREVIATIONS = new Set([
+  'e.g.', 'i.e.', 'etc.', 'vs.', 'fig.', 'dr.', 'mr.', 'mrs.', 'ms.', 'prof.', 'st.', 'no.',
+  'approx.', 'cf.', 'inc.',
+]);
+
+function isDottedAbbreviation(token, atLineStart) {
+  const core = token.replace(/^[([{"'`*_\u201c\u2018\u00ab]+/u, '');
+  if (DOTTED_ABBREVIATIONS.has(core.toLowerCase())) return true;
+  if (!core.endsWith('.')) return false;
+  const stem = core.slice(0, -1);
+  if (stem.length === 0) return true;
+  if (atLineStart && /^[0-9]+$/u.test(stem)) return true;
+  return stem.includes('.') && stem.split('.').every(part => [...part].length === 1 && /^\p{L}$/u.test(part));
+}
+
+function endsSentence(raw, atLineStart) {
+  const core = raw.replace(/[)\]}"'`*_\u201d\u2019\u00bb]+$/u, '');
+  const last = [...core].at(-1);
+  if (last === undefined) return false;
+  if (last === '!' || last === '?' || last === '\u3002' || last === '\uff01' || last === '\uff1f') return true;
+  if (last !== '.') return false;
+  return !core.endsWith('..') && !isDottedAbbreviation(core, atLineStart);
+}
+
+function hasWrappedSentenceEnd(tail) {
+  let atLineStart = false;
+  let seenLineBreak = false;
+  let prevEnd = 0;
+  let taken = 0;
+  for (const match of tail.matchAll(/\S+/gu)) {
+    if (taken >= 64) break;
+    taken += 1;
+    const token = match[0];
+    const tokenStart = match.index ?? 0;
+    const gap = tail.slice(prevEnd, tokenStart);
+    const breaks = lineBreakCount(gap);
+    if (breaks >= 2) return false;
+    if (breaks === 1) {
+      atLineStart = true;
+      seenLineBreak = true;
+    }
+    const tokenAtLineStart = atLineStart;
+    if (atLineStart) {
+      if (!firstAlphaIsLowercase(token)) return false;
+      atLineStart = false;
+    }
+    if (endsSentence(token, tokenAtLineStart)) return seenLineBreak;
+    prevEnd = tokenStart + token.length;
+  }
+  return false;
+}
+
+/**
+ * Excludes contiguous repeated loop vocabulary before the low-novelty detection window while
+ * preserving completed clean sentences and lines (flare-code `extend_low_novelty_start`).
+ */
+function extendLowNoveltyStart(buf, start, words) {
+  const counts = new Map();
+  for (const word of words.slice(words.length - LOW_NOVELTY_WINDOW_WORDS)) {
+    counts.set(word.norm, (counts.get(word.norm) ?? 0) + 1);
+  }
+  const prefixTokens = [];
+  for (const match of buf.slice(0, start).matchAll(/\S+/gu)) {
+    const text = match[0];
+    const tokenStart = match.index ?? 0;
+    prefixTokens.push({ text, start: tokenStart, end: tokenStart + text.length });
+  }
+  const firstTail = /\S+/u.exec(buf.slice(start));
+  let nextTokenStart = start;
+  let nextTokenStartsLowercase = firstTail === null ? false : firstAlphaIsLowercase(firstTail[0]);
+  let boundary = undefined;
+  let boundaryFromSentence = false;
+  let foundClean = false;
+  for (let index = prefixTokens.length - 1; index >= 0; index -= 1) {
+    const token = prefixTokens[index];
+    const tokenStart = token.start;
+    const tokenEnd = token.end;
+    const gapAfter = buf.slice(tokenEnd, nextTokenStart);
+    const atLineStart = tokenIsAtLineStart(buf, tokenStart);
+    const sentenceEnd = endsSentence(token.text, atLineStart);
+    const breaks = lineBreakCount(gapAfter);
+    const lineBreak = breaks > 0;
+    const paragraphBreak = breaks >= 2;
+    const wrappedSentenceBreak = lineBreak
+      && !paragraphBreak
+      && !sentenceEnd
+      && nextTokenStartsLowercase
+      && (boundaryFromSentence || (boundary === undefined && hasWrappedSentenceEnd(buf.slice(tokenEnd))));
+    const isBoundary = sentenceEnd || paragraphBreak || (lineBreak && !wrappedSentenceBreak);
+    if (!foundClean) {
+      if (isBoundary) {
+        boundary = tokenEnd;
+        boundaryFromSentence = sentenceEnd;
+      }
+      const isLoopWord = (counts.get(trimWord(token.text)) ?? 0) >= 2;
+      if (!isLoopWord) {
+        if (boundary !== undefined) return boundary;
+        // The clean word sits inside an incomplete sentence/line straddling `start`:
+        // return the preceding completed boundary instead of a fragment.
+        foundClean = true;
+      }
+    } else if (sentenceEnd || paragraphBreak || (lineBreak && !nextTokenStartsLowercase)) {
+      return tokenEnd;
+    }
+    nextTokenStartsLowercase = firstAlphaIsLowercase(token.text);
+    nextTokenStart = tokenStart;
+  }
+  return 0;
+}
+
+function detectLowNoveltyReasoning(buf, words, totalChars) {
   if (totalChars < LOW_NOVELTY_MIN_CHARS || words.length < LOW_NOVELTY_WINDOW_WORDS) return undefined;
   const startIdx = words.length - LOW_NOVELTY_WINDOW_WORDS;
   const slice = words.slice(startIdx);
   const unique = new Set(slice.map(word => word.norm)).size;
   if (unique / LOW_NOVELTY_WINDOW_WORDS < LOW_NOVELTY_MAX_RATIO) {
-    return words[startIdx].startIdx;
+    return extendLowNoveltyStart(buf, words[startIdx].startIdx, words);
   }
   return undefined;
 }
@@ -270,7 +428,7 @@ function detectLoop(tracker, inReasoning, runSubstringScan, runWordScans) {
       };
     }
     if (inReasoning) {
-      const prefixIdx = detectLowNoveltyReasoning(tracker.words, buf.length);
+      const prefixIdx = detectLowNoveltyReasoning(buf, tracker.words, buf.length);
       if (prefixIdx !== undefined) {
         return {
           inReasoning: true,

@@ -10,6 +10,7 @@ import {
   strictToolsEnabled,
 } from './catalog.js';
 import { OverlayWorkspace, readFileBounded, resolveEffectiveEntry } from './workspaces.js';
+import { containsGitComponent } from './containment.js';
 import { LoopGuard, WorkerProgressGuard } from './loop-guard.js';
 import { addTouchedFiles } from './state.js';
 import { ownerLabel, partitionConflicts } from './conflicts.js';
@@ -405,11 +406,6 @@ export function formatSiblingConflictsBlock(conflicts) {
  */
 export const BATCH_QUEUED_NOTE = "\n\nBatch: this change is merged with the sibling modify workers' changes before your next step; a conflict it causes is listed under \"Sibling conflicts\" in the result of the sibling that finished last.";
 
-/** The path segments of a repository-relative path, on either separator. */
-function pathSegments(rel) {
-  return rel.split(/[\\/]+/).filter(segment => segment.length > 0);
-}
-
 /**
  * Where a pin path lands inside `root`, or undefined when it leaves the root or names a
  * `.git` segment. This is the lexical half only — a symlink is checked again after
@@ -419,7 +415,7 @@ function pinLexicalPath(root, raw) {
   const absolute = path.isAbsolute(raw) ? raw : path.resolve(root, raw);
   const rel = path.relative(root, absolute);
   if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
-  if (pathSegments(rel).includes('.git')) return undefined;
+  if (containsGitComponent(rel)) return undefined;
   return absolute;
 }
 
@@ -453,7 +449,7 @@ async function resolvePinFile(roots, absolute, maxBytes) {
   }
   const contained = allowed.some((root) => {
     const rel = path.relative(root, resolved);
-    return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !pathSegments(rel).includes('.git');
+    return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !containsGitComponent(rel);
   });
   if (!contained) return undefined;
   let st;
@@ -1047,7 +1043,7 @@ async function executeWorkspaceTool(workspace, capabilities, call, signal, onOut
     case 'view_image': {
       const raw = String(args.path ?? '').trim();
       if (raw.length === 0) return { content: 'Error: View: path must not be empty', summary: 'View', isError: true };
-      if (raw.split(/[\\/]+/).includes('.git')) {
+      if (containsGitComponent(raw)) {
         return { content: 'Error: refusing to read image files inside .git/ internals', summary: `View ${raw} (rejected)`, isError: true };
       }
       const maxBytes = capabilities.max_image_bytes ? Number(capabilities.max_image_bytes) : 16 * 1024 * 1024;
