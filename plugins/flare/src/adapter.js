@@ -1067,15 +1067,31 @@ export class FlareAdapter extends LlmAdapter {
   }
 
   /**
-   * Delete a superseded trunk continuation record. This is a plain record delete —
-   * no prefix-cache eviction, because flare-code evicts KV only for worker branches
-   * and the shared trunk prefix is what every fork reuses. A missing record comes
-   * back as NOT_FOUND and is swallowed; an id a fork still names is deleted when
-   * that fork's pin releases.
+   * Delete a superseded continuation record. By default this is a plain record delete
+   * with no prefix-cache eviction: trunk continuations are not ephemeral and the shared
+   * trunk prefix is what every fork reuses. Passing `{ evictPrefixCache: true,
+   * evictStopContinuationId }` deletes an ephemeral branch (a superseded deferred-Lark
+   * draft): Helios evicts its unpinned VRAM checkpoints strictly beyond the stop
+   * boundary, keeping the trunk prefix warm. A missing record comes back as NOT_FOUND
+   * and is swallowed; an id a fork still names is deleted when that fork's pin releases.
+   *
+   * @param {string} continuationId
+   * @param {{ evictPrefixCache?: boolean, evictStopContinuationId?: string }} [options]
    */
-  retireContinuation(continuationId) {
+  retireContinuation(continuationId, options = undefined) {
     retireContinuationState(continuationId, () => {
-      Promise.resolve(this.client.deleteContinuation(continuationId)).catch(() => {});
+      const deleteOptions = options?.evictPrefixCache === true
+        ? {
+            evictPrefixCache: true,
+            ...(typeof options.evictStopContinuationId === 'string'
+              && options.evictStopContinuationId.length > 0
+              ? { evictStopContinuationId: options.evictStopContinuationId }
+              : {}),
+          }
+        : undefined;
+      Promise.resolve(deleteOptions === undefined
+        ? this.client.deleteContinuation(continuationId)
+        : this.client.deleteContinuation(continuationId, undefined, deleteOptions)).catch(() => {});
     });
   }
 
@@ -1345,7 +1361,15 @@ export class FlareAdapter extends LlmAdapter {
       const replacementId = second.completed.continuation?.continuation_id;
       if (replaceable && typeof replacedId === 'string' && replacedId.length > 0
         && replacedId !== turn.parentId && replacedId !== replacementId) {
-        this.retireContinuation(replacedId);
+        // The draft forked from `turn.parentId` and is replaced by the constrained
+        // finalization: evict the draft's own VRAM checkpoints strictly beyond the trunk
+        // parent so the shared prefix stays cached for the next turn.
+        this.retireContinuation(replacedId, {
+          evictPrefixCache: true,
+          ...(typeof turn.parentId === 'string' && turn.parentId.length > 0
+            ? { evictStopContinuationId: turn.parentId }
+            : {}),
+        });
       }
       const totalOutput = Number(first.completed.output_tokens ?? 0) + Number(second.completed.output_tokens ?? 0);
       for (const chunk of finalChunks(second, totalOutput)) yield chunk;

@@ -381,7 +381,13 @@ thread registers only `scout`, `audit`, and `modify`:
   of redoing it; `read`/`write`/`shell` failures and cancellation still roll
   back with nothing written. The fork uses `require_exact_prefix` on the
   first round when anchored to a parent transcript, matching flare-code.
-  Temporary worker continuations are deleted after the worker completes.
+  Temporary worker continuations are deleted after the worker completes (or aborts or
+  fails) with `evict_prefix_cache: true` and an `evict_stop_continuation_id` boundary:
+  intermediate advances stop at the successor continuation that continues the branch,
+  discarded `Append` forks stop at the continuation they forked from, and final teardown
+  stops at the trunk continuation (or rebuilt `/btw` root) the worker forked from. Helios
+  therefore evicts only the worker branch's unpinned VRAM pages while the shared trunk
+  prefix stays cached (flare-code #1358).
 - A `/btw` fork's first delta answers every main-thread call the continuation ends
   on (the recorded result, or an ignore directive while the call is still
   running), then replays whatever the trunk wrote after that continuation — the
@@ -527,19 +533,23 @@ Verification of the migration:
   tools still match; otherwise it rebuilds from the DSH transcript.
 - Retires superseded trunk continuations, matching flare-code's trunk policy:
   the persisted per-turn leaves are kept (only the *replaced* ones go), the
-  delete is a plain record delete with no prefix-cache eviction (flare-code
-  evicts KV only for worker branches, because the shared trunk prefix is what
-  every fork reuses), and it happens only after the replacement continuation
-  exists. Three sites: a rejected anchor's id once the fresh continuation is
-  minted, the parent orphaned by a rebuild retry once the rebuilt one exists,
-  and, only when asked, the session's residual leaf on `agent/disposed`
+  delete is a plain record delete with no prefix-cache eviction (the shared
+  trunk prefix stays cached for every fork), and it happens only after the
+  replacement continuation exists. Three sites: a rejected anchor's id once the
+  fresh continuation is minted, the parent orphaned by a rebuild retry once the
+  rebuilt one exists, and, only when asked, the session's residual leaf on `agent/disposed`
   (`retireTrunkOnSessionClose` defaults to `false` — like flare-code the leaf is
   kept, which saves the re-prefill a resumed session would otherwise pay on its
   first turn; `true` retires it and keeps O(1) live trunk records). A missing record
   (`not_found`) is swallowed, and a fork still naming an id — a worker's first
   round, `/btw`, or compaction — pins it, so the delete waits for the fork's
   last round to finish instead of aborting it. A server restart or LRU eviction
-  is still handled by the same rebuild path.
+  is still handled by the same rebuild path. Ephemeral branches do evict their own
+  VRAM pages with an `evict_stop_continuation_id` boundary: a superseded deferred-Lark
+  draft stops at the trunk parent it forked from, a compaction summary fork stops at the
+  pinned trunk parent, and `/btw` worker leaves stop at the trunk continuation (or the
+  `/btw`-minted temporary root, which is itself retired afterwards as a plain record
+  delete).
 
 ## Requirements and limits
 

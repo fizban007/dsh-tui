@@ -1225,7 +1225,12 @@ export async function runWorker({
     throw new Error('Flare worker requires the parent continuation id from the last assistant replayState');
   }
   let workerContinuation;
-  const trunkContinuationId = currentContinuationId;
+  /**
+   * The trunk continuation this worker's branch hangs off (or the `/btw` root minted
+   * when a missing parent was rebuilt). Ephemeral worker continuations are evicted
+   * strictly beyond this boundary, which preserves the shared trunk prefix.
+   */
+  let workerParentContinuationId = currentContinuationId;
   let workspaceToolsExecuted = 0;
   let disallowedToolHits = 0;
   let prematureFinishRetries = 0;
@@ -1397,12 +1402,25 @@ export async function runWorker({
     }
     if (reasoningTimer === undefined) reasoningTimer = setTimeout(flushReasoning, REASONING_FLUSH_MS);
   };
-  const deleteWorkerContinuation = async (id) => {
-    if (!id || id === trunkContinuationId) return;
+  /**
+   * Delete one ephemeral worker continuation and eagerly evict its unpinned VRAM
+   * checkpoints along the branch, stopping at `stopContinuationId` so the shared prefix
+   * up to that boundary stays cached (Helios delete semantics, matching flare-code):
+   * intermediate advances stop at the successor that continues the branch, a discarded
+   * `Append` stops at the continuation it forked from, and final teardown stops at the
+   * trunk continuation (or rebuilt `/btw` root) the worker's branch hangs off.
+   */
+  const deleteWorkerContinuation = async (id, stopContinuationId = workerParentContinuationId) => {
+    if (!id || id === workerParentContinuationId) return;
     if (deleted.has(id)) return;
     deleted.add(id);
+    const stop = typeof stopContinuationId === 'string' && stopContinuationId.length > 0
+      ? stopContinuationId
+      : workerParentContinuationId;
+    const options = { evictPrefixCache: true };
+    if (stop.length > 0 && stop !== id) options.evictStopContinuationId = stop;
     try {
-      await client.deleteContinuation(id);
+      await client.deleteContinuation(id, undefined, options);
     } catch {
       /* best-effort eviction */
     }
@@ -1501,6 +1519,7 @@ export async function runWorker({
           }
           if (typeof rebuilt?.parentContinuationId === 'string' && rebuilt.parentContinuationId.length > 0) {
             currentContinuationId = rebuilt.parentContinuationId;
+            workerParentContinuationId = rebuilt.parentContinuationId;
             allTurnCalls = Array.isArray(rebuilt.allTurnCalls) ? rebuilt.allTurnCalls : [];
             btwTrailingMessages = Array.isArray(rebuilt.trailing) ? rebuilt.trailing : [];
             // The rebuilt root came from a transcript snapshot that may already declare a
@@ -1520,7 +1539,7 @@ export async function runWorker({
       loopBreakBaseLen = undefined;
       if (done.continuationId.length > 0) {
         if (workerContinuation !== undefined && workerContinuation !== done.continuationId) {
-          await deleteWorkerContinuation(workerContinuation);
+          await deleteWorkerContinuation(workerContinuation, done.continuationId);
         }
         if (done.continuationId !== currentContinuationId) workerContinuation = done.continuationId;
         currentContinuationId = done.continuationId;
@@ -1797,7 +1816,7 @@ export async function runWorker({
           if (appendedId !== undefined && appendedId.length > 0
             && !outcomeIsError && !signal?.aborted && appendedId !== currentContinuationId) {
             if (workerContinuation !== undefined && workerContinuation !== appendedId) {
-              await deleteWorkerContinuation(workerContinuation);
+              await deleteWorkerContinuation(workerContinuation, appendedId);
             }
             workerContinuation = appendedId;
             currentContinuationId = appendedId;
@@ -1805,7 +1824,7 @@ export async function runWorker({
             usedAppended = true;
           } else if (appendedId !== undefined && appendedId.length > 0
             && appendedId !== currentContinuationId) {
-            await deleteWorkerContinuation(appendedId);
+            await deleteWorkerContinuation(appendedId, currentContinuationId);
           }
         }
         let content = outcome.content;
@@ -1832,7 +1851,7 @@ export async function runWorker({
         appendQueue = undefined;
         const appendedId = appendResponse?.continuation?.continuation_id;
         if (typeof appendedId === 'string' && appendedId.length > 0 && appendedId !== currentContinuationId) {
-          await deleteWorkerContinuation(appendedId);
+          await deleteWorkerContinuation(appendedId, currentContinuationId);
         }
       }
       if (signal?.aborted) {

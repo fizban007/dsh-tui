@@ -2113,7 +2113,7 @@ test('a single-shell round that stops before executing deletes the eagerly appen
     return;
   }
   const appended = [];
-  const deleted = [];
+  const deletes = [];
   const starts = [];
   let appends = 0;
   const client = {
@@ -2144,7 +2144,7 @@ test('a single-shell round that stops before executing deletes the eagerly appen
       appended.push({ header, text: texts.join(''), id });
       return { continuation: { continuation_id: id } };
     },
-    async deleteContinuation(id) { deleted.push(id); },
+    async deleteContinuation(id, signal, options) { deletes.push({ id, options }); },
   };
   const progress = [];
   const result = await runWorker({
@@ -2161,6 +2161,7 @@ test('a single-shell round that stops before executing deletes the eagerly appen
   assert.equal(appended.length, 3, 'every single-shell round opened its own continuation');
   assert.match(result, /^success: false\nSummary: read-only scout transaction issued consecutive no-op shell commands/);
   assert.equal(starts[1].parent_continuation_id, 'append-cont-1', 'round 1 continued from its appended continuation');
+  const deleted = deletes.map(entry => entry.id);
   // Rounds 2 and 3 never reached the shell: their eagerly appended continuations are
   // deleted instead of leaking on the server (round 1's is continued from, and the worker's
   // own per-round continuations are cleaned up as it moves on).
@@ -2169,6 +2170,34 @@ test('a single-shell round that stops before executing deletes the eagerly appen
     ['append-cont-1', 'append-cont-2', 'append-cont-3'],
   );
   assert.equal(deleted.includes('trunk-cont'), false);
+  // Every ephemeral branch deletion carries a Helios eviction boundary: intermediate advances
+  // stop at the successor that continues the branch, and discarded appends stop at the
+  // continuation they forked from (flare-code lines 5294/5726/5746).
+  const optionsById = new Map(deletes.map(entry => [entry.id, entry.options]));
+  assert.deepEqual(optionsById.get('worker-1'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'append-cont-1',
+  });
+  assert.deepEqual(optionsById.get('append-cont-1'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'worker-2',
+  });
+  assert.deepEqual(optionsById.get('append-cont-2'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'worker-2',
+  });
+  assert.deepEqual(optionsById.get('worker-2'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'worker-3',
+  });
+  assert.deepEqual(optionsById.get('append-cont-3'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'worker-3',
+  });
+  assert.deepEqual(optionsById.get('worker-3'), {
+    evictPrefixCache: true,
+    evictStopContinuationId: 'trunk-cont',
+  });
   await fs.rm(repo, { recursive: true, force: true });
 });
 
@@ -2176,7 +2205,7 @@ test('an aborted single-shell round deletes the eagerly appended continuation', 
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-append-abort-'));
   await fs.writeFile(path.join(repo, 'hello.txt'), 'hello\n');
   const controller = new AbortController();
-  const deleted = [];
+  const deletes = [];
   const client = {
     async *sessionTurn() {
       const args = JSON.stringify({ command: 'cat hello.txt', cwd: '.' });
@@ -2198,7 +2227,7 @@ test('an aborted single-shell round deletes the eagerly appended continuation', 
       controller.abort();
       return { continuation: { continuation_id: 'append-abort-cont' } };
     },
-    async deleteContinuation(id) { deleted.push(id); },
+    async deleteContinuation(id, signal, options) { deletes.push({ id, options }); },
   };
   const result = await runWorker({
     service: scoutService(client),
@@ -2213,8 +2242,16 @@ test('an aborted single-shell round deletes the eagerly appended continuation', 
   assert.match(result, /^success: false\nSummary: cancelled/);
   // The eagerly appended continuation is cleaned up first (the worker's own is deleted at
   // the end of the run); the trunk continuation is never touched.
-  assert.equal(deleted[0], 'append-abort-cont');
-  assert.equal(deleted.includes('trunk-cont'), false);
+  assert.deepEqual(deletes, [
+    {
+      id: 'append-abort-cont',
+      options: { evictPrefixCache: true, evictStopContinuationId: 'worker-1' },
+    },
+    {
+      id: 'worker-1',
+      options: { evictPrefixCache: true, evictStopContinuationId: 'trunk-cont' },
+    },
+  ]);
   await fs.rm(repo, { recursive: true, force: true });
 });
 

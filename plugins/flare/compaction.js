@@ -562,7 +562,15 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
       throw error;
     } finally {
       if (compactionContinuationId !== undefined && compactionContinuationId !== parentContinuationId) {
-        flare.client.deleteContinuation(compactionContinuationId).catch(() => {});
+        // The summary fork is ephemeral (`ephemeral_prefix_cache: true`): evict its own
+        // VRAM checkpoints strictly beyond the pinned trunk parent, keeping the shared
+        // trunk prefix warm for the continuation that replaces the compacted history.
+        flare.client.deleteContinuation(compactionContinuationId, undefined, {
+          evictPrefixCache: true,
+          ...(typeof parentContinuationId === 'string' && parentContinuationId.length > 0
+            ? { evictStopContinuationId: parentContinuationId }
+            : {}),
+        }).catch(() => {});
       }
       releaseContinuation();
     }
