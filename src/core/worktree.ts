@@ -216,10 +216,25 @@ function runGit(
   })
 }
 
+const GIT_DETAIL_MAX_CHARS = 300
+
 function gitDetail(result: GitResult): string {
   const source = (result.stderr || result.stdout || result.error || '').trim()
-  const line = source.split('\n').find(part => part.trim().length > 0)?.trim() ?? 'git failed'
-  return line.length > 300 ? `${line.slice(0, 297)}...` : line
+  const lines = source
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+  // `git worktree add` prints progress such as `Preparing worktree (new branch ...)` before
+  // the actual failure. Drop that noise and surface error/fatal lines first so the real
+  // cause is never truncated away behind a progress line.
+  const meaningful = lines.filter(line => !/^Preparing worktree\b/i.test(line))
+  const errors = meaningful.filter(line => /^(?:fatal|error):/i.test(line))
+  const ordered = [...new Set([...errors, ...meaningful])]
+  const chosen = ordered.length > 0 ? ordered : lines
+  const detail = (chosen.length > 0 ? chosen : ['git failed']).join('; ')
+  return detail.length > GIT_DETAIL_MAX_CHARS
+    ? `${detail.slice(0, GIT_DETAIL_MAX_CHARS - 3)}...`
+    : detail
 }
 
 function canonicalPath(path: string): string {

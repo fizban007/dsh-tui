@@ -26,6 +26,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm run test:flare
+      - run: pnpm run test:emacs
       - run: pnpm build
       - name: Smoke (real dsh, bridge + stock)
         run: node scripts/ci-smoke.mjs

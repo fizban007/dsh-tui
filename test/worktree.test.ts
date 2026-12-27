@@ -282,29 +282,57 @@ describe('--worktree-ref start point (Piece #7)', () => {
     expect(git(repo, 'branch', '--list', 'dst/evil-wt')).toBe('')
     expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain('evil-wt')
 
-    // Exact stock git-lfs commands (including --skip-smudge) pass the same guard. A tiny
-    // shim supplies the missing git-lfs binary so checkout's approved smudge command runs.
+    // Exact stock git-lfs commands (including the --skip-smudge variants) pass the same
+    // guard. `required = false` lets checkout fall back to the raw blob when git-lfs is
+    // absent (or the host cannot run its long-running filter-process protocol), so the test
+    // succeeds identically whether or not git-lfs is installed on the host/CI runner.
     const lfs = initRepo()
     writeFileSync(join(lfs.repo, '.gitattributes'), 'payload.txt filter=lfs diff=lfs merge=lfs -text\n')
     writeFileSync(join(lfs.repo, 'payload.txt'), 'payload\n')
+    git(lfs.repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(lfs.repo, 'config', 'filter.lfs.required', 'false')
     git(lfs.repo, 'add', '.gitattributes', 'payload.txt')
     git(lfs.repo, 'commit', '-q', '-m', 'lfs attributes and payload')
-    git(lfs.repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
-    git(lfs.repo, 'config', 'filter.lfs.required', 'true')
-    const shimDir = join(root, 'bin')
-    mkdirSync(shimDir)
-    writeFileSync(join(shimDir, 'git-lfs'), '#!/bin/sh\ncat\n', { encoding: 'utf8', mode: 0o755 })
-    chmodSync(join(shimDir, 'git-lfs'), 0o755)
-    const lfsEnv = { ...lfs.env, PATH: `${shimDir}${delimiter}${lfs.env.PATH ?? ''}` }
-    for (const [name, smudge] of [
-      ['lfs-wt', 'git-lfs smudge -- %f'],
-      ['lfs-skip-wt', 'git-lfs smudge --skip -- %f'],
+    for (const [name, smudge, process] of [
+      ['lfs-wt', 'git-lfs smudge -- %f', 'git-lfs filter-process'],
+      ['lfs-skip-wt', 'git-lfs smudge --skip -- %f', 'git-lfs filter-process --skip'],
     ] as const) {
+      git(lfs.repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
       git(lfs.repo, 'config', 'filter.lfs.smudge', smudge)
-      const info = await resolveWorktree(lfs.repo, { name }, { env: lfsEnv })
+      git(lfs.repo, 'config', 'filter.lfs.process', process)
+      git(lfs.repo, 'config', 'filter.lfs.required', 'false')
+      const info = await resolveWorktree(lfs.repo, { name }, { env: lfs.env })
       expect(info).toMatchObject({ name, reused: false, branch: `dst/${name}` })
       expect(existsSync(info.path)).toBe(true)
       expect(git(info.path, 'branch', '--show-current')).toBe(`dst/${name}`)
     }
+  })
+
+  it('reports the failing git error instead of only the worktree progress line', async () => {
+    const { root, repo, env } = initRepo()
+    writeFileSync(join(repo, '.gitattributes'), 'payload.txt filter=lfs diff=lfs merge=lfs -text\n')
+    writeFileSync(join(repo, 'payload.txt'), 'payload\n')
+    git(repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(repo, 'config', 'filter.lfs.required', 'false')
+    git(repo, 'add', '.gitattributes', 'payload.txt')
+    git(repo, 'commit', '-q', '-m', 'lfs attributes and payload')
+    git(repo, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f')
+    git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process')
+    git(repo, 'config', 'filter.lfs.required', 'true')
+    // A single-shot `cat` cannot speak git's long-running filter-process protocol, so
+    // checkout fails after git has already printed `Preparing worktree (...)` to stderr.
+    const shimDir = join(root, 'bin')
+    mkdirSync(shimDir)
+    writeFileSync(join(shimDir, 'git-lfs'), '#!/bin/sh\ncat\n', { encoding: 'utf8', mode: 0o755 })
+    chmodSync(join(shimDir, 'git-lfs'), 0o755)
+    const failingEnv = { ...env, PATH: `${shimDir}${delimiter}${env.PATH ?? ''}` }
+
+    const failure = await resolveWorktree(repo, { name: 'broken-wt' }, { env: failingEnv })
+      .then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(WorktreeError)
+    const message = (failure as Error).message
+    expect(message).toMatch(/git worktree add failed/)
+    expect(message).not.toContain('Preparing worktree')
+    expect(message).toMatch(/filter-process|smudge filter lfs failed|filter 'lfs' failed/i)
   })
 })
