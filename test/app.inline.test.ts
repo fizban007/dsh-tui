@@ -11169,3 +11169,363 @@ describe('session rename command through the mounted App', () => {
     expect(hidden.stdout.text()).not.toContain('/rename')
   })
 })
+
+describe('workspace full-text search in the /sessions and /resume picker (Piece 1)', () => {
+  const SEARCH = 'session/search'
+  const sleep = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms) })
+
+  function screenRows(frame: string): string[] {
+    return frame
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .split('\n')
+      .map(row => row.trimEnd())
+  }
+
+  function lastScreen(stdout: Capture): string {
+    for (const frame of [...stdout.frames()].reverse()) {
+      const plain = screenRows(frame).join('\n')
+      if (plain.trim().length > 0) return plain
+    }
+    return ''
+  }
+
+  function mountScreen(controller: SessionController, columns = 80, rows = 24): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = columns
+    stdout.rows = rows
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+      debug: true,
+    })
+    return { app, stdin, stdout }
+  }
+
+  async function waitFor(
+    condition: () => boolean,
+    timeoutMs = 2000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (condition()) return
+      await sleep(10)
+    }
+    throw new Error('timed out waiting for picker frame')
+  }
+
+  interface MetaSession {
+    sessionId: string
+    cwd?: string
+    createdAt: number
+    updatedAt?: number
+    live?: boolean
+    title?: string
+    preview?: string
+  }
+
+  function sessionController(options: {
+    bridgeMethods?: string[]
+    sessions?: MetaSession[]
+    search?: (query: string, callOptions: { cwd?: string; limit?: number }) => Promise<unknown> | unknown
+  }) {
+    const bridgeMethods = options.bridgeMethods ?? [SEARCH, 'session/list']
+    const { controller, set, notices } = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      cwd: '/work/project',
+      sessionId: 'current-session',
+      bridgeMethods,
+    }))
+    const stub = controller as unknown as Record<string, any>
+    const listCalls: unknown[] = []
+    const searchCalls: Array<{ query: string; options: { cwd?: string; limit?: number } }> = []
+    const resumed: string[] = []
+    stub.listSessions = async (params: any) => {
+      listCalls.push(params)
+      return options.sessions ?? []
+    }
+    stub.searchSessions = async (query: string, callOptions: { cwd?: string; limit?: number }) => {
+      searchCalls.push({ query, options: callOptions })
+      if (options.search === undefined) return { hits: [], indexing: false }
+      return await options.search(query, callOptions)
+    }
+    stub.resumeSession = async (sessionId: string) => {
+      resumed.push(sessionId)
+      return { sessionId, title: 'resumed', turns: 0, hiddenTurns: 0, replayed: false }
+    }
+    return { controller, set, notices, listCalls, searchCalls, resumed }
+  }
+
+  async function openPicker(stdin: PassThrough, command: '/sessions' | '/resume', heading: string, stdout: Capture): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await waitFor(() => lastScreen(stdout).includes(heading))
+  }
+
+  it('debounces >=2-char queries, enriches/merges body hits, keeps local filtering instant, and resumes a body-matched session', async () => {
+    const fixture = sessionController({
+      sessions: [
+        {
+          sessionId: 'meta-alpha', cwd: '/work/project', createdAt: 100, updatedAt: 200,
+          live: false, title: 'Alpha metadata', preview: 'first prompt',
+        },
+        {
+          sessionId: 'meta-beta', cwd: '/work/project', createdAt: 100,
+          live: false, title: 'Beta other', preview: 'other prompt',
+        },
+      ],
+      search: async () => ({
+        hits: [
+          { sessionId: 'meta-alpha', title: 'Alpha metadata', field: 'response', snippet: 'the needle answer lives here', updatedAt: 500 },
+          { sessionId: 'body-only-123', title: 'Older body session', field: 'tool-call', snippet: 'tool ran needle command', updatedAt: 400 },
+        ],
+        indexing: false,
+      }),
+    })
+    const { app, stdin, stdout } = mountScreen(fixture.controller)
+    await tick()
+    await openPicker(stdin, '/sessions', 'Sessions', stdout)
+    expect(lastScreen(stdout)).toContain('Alpha metadata')
+    expect(lastScreen(stdout)).toContain('Beta other')
+
+    // Single-letter filters stay purely local (no search RPC), showing only the local match.
+    stdin.write('b')
+    await tick()
+    expect(lastScreen(stdout)).toContain('Beta other')
+    expect(lastScreen(stdout)).not.toContain('Alpha metadata')
+    await sleep(220)
+    expect(fixture.searchCalls).toEqual([])
+
+    // Clearing and typing a 4-char query: local filter is immediate, debounce waits ~150ms.
+    stdin.write('\x7f')
+    await tick()
+    stdin.write('needle')
+    await tick()
+    expect(fixture.searchCalls).toEqual([])
+    await waitFor(() => fixture.searchCalls.length === 1)
+    expect(fixture.searchCalls).toEqual([
+      { query: 'needle', options: { cwd: '/work/project', limit: 25 } },
+    ])
+    await waitFor(() => lastScreen(stdout).includes('Older body session'))
+    const enriched = lastScreen(stdout)
+    expect(enriched).toContain('Alpha metadata')
+    expect(enriched).toContain('[response] the needle answer lives here')
+    expect(enriched).toContain('[tool] tool ran needle command')
+    expect(enriched).toContain('Older body session')
+    // The body-only session is not on the metadata page but is selectable.
+    expect(enriched.indexOf('❯')).toBeGreaterThan(-1)
+    stdin.write('\x1b[B')
+    await tick()
+    expect(lastScreen(stdout)).toContain('❯ Older body session')
+    stdin.write('\r')
+    await tick()
+    await tick()
+    expect(fixture.resumed).toEqual(['body-only-123'])
+    expect(lastScreen(stdout)).not.toContain('Older body session')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('drops stale responses when a newer query supersedes it, and when the picker closes', async () => {
+    interface Deferred<T> { promise: Promise<T>; resolve: (value: T) => void }
+    const deferred = <T,>(): Deferred<T> => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((res) => { resolve = res })
+      return { promise, resolve }
+    }
+    const first = deferred<unknown>()
+    const second = deferred<unknown>()
+    const pending = [first, second]
+    const fixture = sessionController({
+      sessions: [{
+        sessionId: 'meta-alpha', cwd: '/work/project', createdAt: 100,
+        live: false, title: 'Alpha metadata',
+      }],
+      search: async () => await pending.shift()!.promise,
+    })
+    const { app, stdin, stdout } = mountScreen(fixture.controller)
+    await tick()
+    await openPicker(stdin, '/sessions', 'Sessions', stdout)
+    stdin.write('first')
+    await tick()
+    await waitFor(() => fixture.searchCalls.length === 1)
+    expect(fixture.searchCalls[0]!.query).toBe('first')
+    // A new query immediately fences the in-flight reply and debounces a fresh call.
+    stdin.write('x')
+    await tick()
+    await waitFor(() => fixture.searchCalls.length === 2)
+    expect(fixture.searchCalls[1]!.query).toBe('firstx')
+    second.resolve({
+      hits: [{ sessionId: 'second-hit', title: 'Second query hit', field: 'prompt', snippet: 'second needle result' }],
+      indexing: false,
+    })
+    await waitFor(() => lastScreen(stdout).includes('Second query hit'))
+    first.resolve({
+      hits: [{ sessionId: 'stale-hit', title: 'Stale first hit', field: 'response', snippet: 'stale result' }],
+      indexing: false,
+    })
+    await sleep(60)
+    expect(lastScreen(stdout)).toContain('Second query hit')
+    expect(lastScreen(stdout)).not.toContain('Stale first hit')
+    app.unmount()
+    await tick()
+
+    // Closing the picker while a search is in flight must drop the late reply too.
+    const closingDeferred = deferred<unknown>()
+    const closing = sessionController({
+      sessions: [{
+        sessionId: 'meta-alpha', cwd: '/work/project', createdAt: 100,
+        live: false, title: 'Alpha metadata',
+      }],
+      search: async () => await closingDeferred.promise,
+    })
+    const closedMount = mountScreen(closing.controller)
+    await tick()
+    await openPicker(closedMount.stdin, '/sessions', 'Sessions', closedMount.stdout)
+    closedMount.stdin.write('ghost')
+    await tick()
+    await waitFor(() => closing.searchCalls.length === 1)
+    closedMount.stdin.write('\x1b')
+    await sleep(70)
+    await tick()
+    expect(lastScreen(closedMount.stdout)).not.toContain('type to filter')
+    closingDeferred.resolve({
+      hits: [{ sessionId: 'ghost-hit', title: 'Ghost late hit', field: 'prompt', snippet: 'ghost result' }],
+      indexing: false,
+    })
+    await sleep(60)
+    expect(lastScreen(closedMount.stdout)).not.toContain('Ghost late hit')
+    expect(lastScreen(closedMount.stdout)).not.toContain('type to filter')
+    closedMount.app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('shows a dim indexing hint while keeping local matches, and retries once briefly', async () => {
+    let calls = 0
+    const fixture = sessionController({
+      sessions: [{
+        sessionId: 'meta-alpha', cwd: '/work/project', createdAt: 100, updatedAt: 200,
+        live: false, title: 'Alpha metadata', preview: 'alpha prompt',
+      }],
+      search: async () => {
+        calls += 1
+        if (calls === 1) {
+          return {
+            hits: [{ sessionId: 'partial-body', title: 'Partial body', field: 'response', snippet: 'alpha partial match' }],
+            indexing: true,
+          }
+        }
+        return {
+          hits: [
+            { sessionId: 'partial-body', title: 'Partial body', field: 'response', snippet: 'alpha partial match' },
+            { sessionId: 'complete-body', title: 'Completed body', field: 'prompt', snippet: 'alpha now complete' },
+          ],
+          indexing: false,
+        }
+      },
+    })
+    const { app, stdin, stdout } = mountScreen(fixture.controller)
+    await tick()
+    await openPicker(stdin, '/sessions', 'Sessions', stdout)
+    stdin.write('alpha')
+    await tick()
+    // Local metadata filtering still shows the matching metadata row before the debounce fires.
+    expect(lastScreen(stdout)).toContain('Alpha metadata')
+    expect(lastScreen(stdout)).not.toContain('indexing…')
+    await waitFor(() => lastScreen(stdout).includes('Partial body'))
+    const indexingFrame = lastScreen(stdout)
+    expect(indexingFrame).toContain('indexing…')
+    expect(indexingFrame).toContain('Alpha metadata')
+    expect(indexingFrame).toContain('[response] alpha partial match')
+    await waitFor(() => lastScreen(stdout).includes('Completed body'), 2500)
+    expect(lastScreen(stdout)).not.toContain('indexing…')
+    const finalFrame = lastScreen(stdout)
+    expect(finalFrame).toContain('Alpha metadata')
+    expect(finalFrame).toContain('[prompt] alpha now complete')
+    await sleep(500)
+    expect(fixture.searchCalls).toHaveLength(2)
+    expect(fixture.searchCalls.every(call => call.query === 'alpha')).toBe(true)
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('never sends session/search when unadvertised, and /resume keeps the local metadata filter', async () => {
+    const fixture = sessionController({
+      bridgeMethods: ['session/list'],
+      sessions: [
+        {
+          sessionId: 'local-needle', cwd: '/work/project', createdAt: 100,
+          live: false, title: 'Needle title', preview: 'local preview',
+        },
+        {
+          sessionId: 'local-other', cwd: '/work/project', createdAt: 100,
+          live: false, title: 'Other title', preview: 'other preview',
+        },
+      ],
+      search: async () => ({ hits: [{ sessionId: 'should-not-call', snippet: 'needle' }], indexing: false }),
+    })
+    const { app, stdin, stdout } = mountScreen(fixture.controller)
+    await tick()
+    await openPicker(stdin, '/resume', 'Resume a session', stdout)
+    stdin.write('needle')
+    await tick()
+    const filtered = lastScreen(stdout)
+    expect(filtered).toContain('Needle title')
+    expect(filtered).not.toContain('Other title')
+    await sleep(220)
+    expect(fixture.searchCalls).toEqual([])
+    expect(lastScreen(stdout)).toContain('Needle title')
+    expect(lastScreen(stdout)).toContain('filter: needle')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('keeps the picker inside the frame budget with many body matches and long snippets', async () => {
+    const rows = 12
+    const sessions: MetaSession[] = Array.from({ length: 30 }, (_, index) => ({
+      sessionId: `session-${index}-with-a-long-identifier`,
+      cwd: '/work/project',
+      createdAt: 100 - index,
+      live: false,
+      title: `Metadata session ${index} mention needle`,
+      preview: `preview ${index}`,
+    }))
+    const hits = Array.from({ length: 25 }, (_, index) => ({
+      sessionId: index < 3 ? `session-${index}-with-a-long-identifier` : `body-match-${index}-long-id`,
+      title: `Body match ${index}`,
+      field: index % 2 === 0 ? 'response' : 'tool-call',
+      snippet: `needle ${'long excerpt text '.repeat(12)}${index}`,
+    }))
+    const fixture = sessionController({
+      sessions,
+      search: async () => ({ hits, indexing: false }),
+    })
+    const { app, stdin, stdout } = mountScreen(fixture.controller, 50, rows)
+    await tick()
+    await openPicker(stdin, '/sessions', 'Sessions', stdout)
+    stdin.write('needle')
+    await tick()
+    await waitFor(() => lastScreen(stdout).includes('Body match'))
+    const frame = stdout.frames().at(-1) ?? ''
+    const painted = screenRows(frame)
+    // Debug fullscreen frames paint at most the terminal's rows; the picker windows its
+    // list rather than overflowing.
+    expect(painted.length).toBeLessThanOrEqual(rows)
+    expect(painted.at(-1) ?? '').not.toBe('')
+    expect(lastScreen(stdout)).toContain('Body match')
+    app.unmount()
+    await tick()
+  }, 20_000)
+})

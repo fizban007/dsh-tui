@@ -15,6 +15,18 @@
  */
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { environmentSecretValues, redactSecrets } from '../core/redact.js'
+import {
+  boundSessionSearchLimit,
+  boundSessionSearchQuery,
+  isSessionSearchField,
+  SESSION_SEARCH_MAX_QUERY_CHARS,
+  SESSION_SEARCH_SNIPPET_CHARS,
+  SESSION_SEARCH_TITLE_CHARS,
+  type SessionSearchHit,
+  type SessionSearchResult,
+} from '../core/sessions.js'
+import { sanitizeErrorText } from './context.js'
 
 /** A listed session with the activity time its log reports. */
 export interface ListedSession {
@@ -291,4 +303,238 @@ export function summarizeSessionEvents(
     ...(title === undefined ? {} : { title }),
     ...(preview === undefined ? {} : { preview }),
   }
+}
+
+/** Bounds and shapes for `session/search`; kept module-level so tests can read them. */
+export const MAX_SESSION_SEARCH_QUERY_CHARS = SESSION_SEARCH_MAX_QUERY_CHARS
+export const MAX_SESSION_SEARCH_SNIPPET_CHARS = SESSION_SEARCH_SNIPPET_CHARS
+export const MAX_SESSION_SEARCH_TITLE_CHARS = SESSION_SEARCH_TITLE_CHARS
+
+/** The request parameters `session/search` honours. */
+export interface SessionSearchParams {
+  query?: unknown
+  cwd?: unknown
+  limit?: unknown
+}
+
+/** Host options for {@link searchSessions}. */
+export interface SessionSearchQueryOptions {
+  /** Launch/current-session directory when the request names none. */
+  defaultCwd?: string
+  /** Path normalizer used for workspace scope (defaults to {@link canonicalPath}). */
+  resolvePath?: (value: string) => string
+}
+
+/** Operating-system-command escape sequences, including unterminated tails. */
+const SEARCH_OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
+/** Control-sequence-introducer escapes such as SGR color codes. */
+const SEARCH_CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
+/** Remaining two-byte ESC control sequences. */
+const SEARCH_ESC_SEQUENCE = /\u001B[@-_]/gu
+/** C0/C1 controls, including tabs/newlines, which collapse to spaces in a picker row. */
+const SEARCH_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F]/gu
+/** Directional, zero-width and BOM controls that could make displayed text deceptive. */
+const SEARCH_DIRECTIONAL_CONTROL = /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+/** Controls stripped from a session id without replacing them with visible characters. */
+const SEARCH_SESSION_ID_CONTROL = /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu
+
+/**
+ * Sanitize one untrusted search excerpt/title: strip terminal escape sequences and
+ * control/bidi bytes, collapse whitespace, redact credential shapes and env secrets,
+ * then bound the result (ellipsis included).
+ */
+export function sanitizeSessionSearchText(value: unknown, max: number): string {
+  if (typeof value !== 'string' || value.length === 0) return ''
+  const stripped = value
+    .replace(SEARCH_OSC_SEQUENCE, ' ')
+    .replace(SEARCH_CSI_SEQUENCE, ' ')
+    .replace(SEARCH_ESC_SEQUENCE, ' ')
+    .replace(SEARCH_CONTROL_CHARACTERS, ' ')
+    .replace(SEARCH_DIRECTIONAL_CONTROL, '')
+  if (stripped.trim().length === 0) return ''
+  const redacted = redactSecrets(stripped, environmentSecretValues(process.env))
+  return sanitizeErrorText(redacted, max)
+}
+
+/**
+ * Normalize and bound one `session/search` query: trim, reject empty/non-string/NUL,
+ * and cap length at 200 UTF-16 code units without splitting a surrogate pair.
+ */
+export function normalizeSessionSearchRequestQuery(raw: unknown): string {
+  if (typeof raw !== 'string') throw new TypeError('session/search query must be a string')
+  if (raw.includes('\u0000')) throw new TypeError('session/search query must not contain NUL')
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) throw new TypeError('session/search query must not be empty')
+  return boundSessionSearchQuery(trimmed)
+}
+
+function resolveSessionSearchLimit(rawLimit: unknown, maxLimit: unknown): number {
+  let limit = boundSessionSearchLimit(rawLimit)
+  if (typeof maxLimit === 'number' && Number.isFinite(maxLimit) && maxLimit >= 1) {
+    limit = Math.min(limit, Math.floor(maxLimit))
+  }
+  return Math.max(1, limit)
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+interface RawSessionSearchOutcome {
+  items: unknown[]
+  indexing: boolean
+}
+
+/**
+ * Run one search against a mounted provider: prefer `stream()` so the terminal `done`
+ * frame's coverage/progress state distinguishes active indexing from settled/failed
+ * gaps, falling back to `search()` for providers exposing only the unary collector.
+ */
+async function collectSessionSearch(service: Record<string, any>, query: Record<string, unknown>): Promise<RawSessionSearchOutcome> {
+  if (typeof service.stream === 'function') {
+    const iterator = service.stream(query, { preferContentExcerpt: true })
+    if (iterator !== null && typeof iterator === 'object'
+      && typeof (iterator as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function') {
+      const items: unknown[] = []
+      let indexing = false
+      let sawDone = false
+      for await (const frame of iterator as AsyncIterable<unknown>) {
+        if (frame === null || typeof frame !== 'object') continue
+        const record = frame as Record<string, any>
+        if (record.type === 'matches') {
+          if (Array.isArray(record.items)) items.push(...record.items)
+          continue
+        }
+        if (record.type === 'done') {
+          sawDone = true
+          const progress = record.progress !== null && typeof record.progress === 'object'
+            ? record.progress as Record<string, unknown>
+            : undefined
+          const state = progress?.state
+          indexing = record.complete === false && (state === 'indexing' || state === undefined)
+          break
+        }
+      }
+      if (!sawDone) throw new Error('session search stream ended without a done frame')
+      return { items, indexing }
+    }
+  }
+  if (typeof service.search !== 'function') throw new Error('session search service has no search method')
+  const result = await service.search(query, { preferContentExcerpt: true })
+  const record = result !== null && typeof result === 'object' ? result as Record<string, any> : undefined
+  const items = Array.isArray(record?.items) ? record.items as unknown[] : []
+  return { items, indexing: record?.complete === false }
+}
+
+function searchFieldOf(value: unknown): SessionSearchHit['field'] | undefined {
+  return isSessionSearchField(value) ? value : undefined
+}
+
+function sanitizeSearchHits(rawItems: readonly unknown[], limit: number): SessionSearchHit[] {
+  const hits: SessionSearchHit[] = []
+  const seen = new Set<string>()
+  for (const raw of rawItems) {
+    if (hits.length >= limit) break
+    if (raw === null || typeof raw !== 'object') continue
+    const record = raw as Record<string, any>
+    const rawId = typeof record.sessionId === 'string'
+      ? record.sessionId
+      : typeof record.session_id === 'string' ? record.session_id : undefined
+    if (rawId === undefined) continue
+    const sessionId = rawId.replace(SEARCH_SESSION_ID_CONTROL, '').trim()
+    if (sessionId.length === 0 || seen.has(sessionId)) continue
+    seen.add(sessionId)
+    const match = record.match !== null && typeof record.match === 'object'
+      ? record.match as Record<string, any>
+      : Array.isArray(record.matches) && record.matches[0] !== null && typeof record.matches[0] === 'object'
+        ? record.matches[0] as Record<string, any>
+        : Array.isArray(record.snippets) && record.snippets[0] !== null && typeof record.snippets[0] === 'object'
+          ? record.snippets[0] as Record<string, any>
+          : undefined
+    const field = searchFieldOf(match?.field ?? record.field)
+    let snippetRaw: unknown = match?.snippet ?? match?.text
+    if (typeof snippetRaw !== 'string') snippetRaw = record.snippet
+    if (typeof snippetRaw !== 'string' && Array.isArray(record.snippets)) {
+      const first = record.snippets[0]
+      if (typeof first === 'string') snippetRaw = first
+      else if (first !== null && typeof first === 'object') {
+        const entry = first as Record<string, unknown>
+        snippetRaw = entry.snippet ?? entry.text
+      }
+    }
+    const title = sanitizeSessionSearchText(record.title, MAX_SESSION_SEARCH_TITLE_CHARS)
+    const snippet = sanitizeSessionSearchText(snippetRaw, MAX_SESSION_SEARCH_SNIPPET_CHARS)
+    const updatedAt = finiteNumber(record.updatedAt) ?? finiteNumber(match?.time) ?? finiteNumber(record.createdAt)
+    const score = finiteNumber(record.score) ?? finiteNumber(match?.score)
+    hits.push({
+      sessionId,
+      ...(title.length > 0 ? { title } : {}),
+      ...(field === undefined ? {} : { field }),
+      ...(snippet.length > 0 ? { snippet } : {}),
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+      ...(score === undefined ? {} : { score }),
+    })
+  }
+  return hits
+}
+
+/**
+ * `session/search`: workspace-scoped full-text search through DSH's `ctx.sessionSearch`
+ * (the SQLite provider mounted by `dsh-base` in 0.4.0-rc.1).
+ *
+ * - The query is trimmed, must be non-empty, and is capped at 200 UTF-16 code units.
+ * - `limit` defaults to 25 and is capped at 50 (and by the provider's own `maxLimit`).
+ * - `cwd` selects the workspace (falling back to `options.defaultCwd`, then the process
+ *   launch directory) and is canonicalized like `session/list` so a symlinked checkout
+ *   matches the real path stored on session headers.
+ * - A cold/in-progress index returns its partial hits with `indexing: true` instead of
+ *   throwing; a disabled, missing-persistence or failing provider degrades to an empty
+ *   result. Only the bounded, sanitized `{ sessionId, title?, field?, snippet?,
+ *   updatedAt?, score? }` rows leave the bridge — never raw transcript text.
+ */
+export async function searchSessions(
+  sessionSearch: unknown,
+  params: SessionSearchParams = {},
+  options: SessionSearchQueryOptions = {},
+): Promise<SessionSearchResult> {
+  if (sessionSearch === undefined || sessionSearch === null) {
+    throw new Error('session/search needs the sessionSearch service in this profile')
+  }
+  const service = sessionSearch as Record<string, any>
+  if (typeof service.search !== 'function' && typeof service.stream !== 'function') {
+    throw new Error('session/search needs the sessionSearch service in this profile')
+  }
+  const query = normalizeSessionSearchRequestQuery(params?.query)
+  const resolvePath = options.resolvePath ?? canonicalPath
+  const requestedCwd = typeof params?.cwd === 'string' && params.cwd.trim().length > 0
+    ? params.cwd.trim()
+    : typeof options.defaultCwd === 'string' && options.defaultCwd.trim().length > 0
+      ? options.defaultCwd.trim()
+      : process.cwd()
+  const workspacePath = resolvePath(requestedCwd)
+  let capabilities: Record<string, unknown> | undefined
+  if (typeof service.capabilities === 'function') {
+    try {
+      const value = service.capabilities()
+      if (value !== null && typeof value === 'object') capabilities = value as Record<string, unknown>
+    } catch {
+      return { hits: [], indexing: false }
+    }
+  }
+  if (capabilities !== undefined && typeof capabilities.enabled === 'boolean' && !capabilities.enabled) {
+    return { hits: [], indexing: false }
+  }
+  const limit = resolveSessionSearchLimit(params?.limit, capabilities?.maxLimit)
+  const request = {
+    query,
+    scope: { kind: 'workspace' as const, paths: [workspacePath] },
+    limit,
+  }
+  let outcome: RawSessionSearchOutcome
+  try {
+    outcome = await collectSessionSearch(service, request)
+  } catch {
+    return { hits: [], indexing: false }
+  }
+  return { hits: sanitizeSearchHits(outcome.items, limit), indexing: outcome.indexing }
 }

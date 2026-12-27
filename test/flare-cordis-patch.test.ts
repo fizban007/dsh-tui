@@ -15,4 +15,8 @@ describe('flare profile template', () => {
     expect(PATCH).toMatch(/^- id: flare-agent\n {2}disabled: false$/m)
     expect(PATCH).toMatch(/^- id: flare-compaction\n {2}disabled: false$/m)
   })
+
+  it('disables the 0.4.x session-search-sqlite row so Flare never mounts ctx.sessionSearch', () => {
+    expect(PATCH).toMatch(/^- id: session-search-sqlite\n {2}disabled: true$/m)
+  })
 })

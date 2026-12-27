@@ -13,6 +13,9 @@
  * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
  * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
  * this plugin is still subscribed.
+ * Workspace full-text session search (`session/search`) is served by `./sessions.ts` through
+ * the host's `ctx.sessionSearch` service (0.4.0-rc.1 `dsh-base`), capability-gated so a
+ * profile without that service never advertises it.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -31,7 +34,7 @@ import { resolveSetPermissionRequest, setSessionPermission } from './permission.
 import { renameSessionTitle } from './rename.js'
 import { filterSessionTools } from './tool-filter.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
-import { canonicalPath, createSessionDetailCache, listSessionsFrom } from './sessions.js'
+import { canonicalPath, createSessionDetailCache, listSessionsFrom, searchSessions as searchSessionsRequest } from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
 /**
@@ -206,6 +209,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionRename: return await this.renameSession(params)
       case BRIDGE_METHODS.sessionToolFilter: return await this.toolFilterSession(params)
       case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
+      case BRIDGE_METHODS.sessionSearch: return await this.searchWorkspaceSessions(params)
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
       case BRIDGE_METHODS.permissionCatalog: return this.permissionCatalog()
@@ -347,6 +351,43 @@ class BridgeServer extends BaseServer {
     // `realpathSync(cwd)` in a session header, so a TUI started through a symlinked
     // checkout (`~/s/dsh-tui` -> `/home/user/src/dsh-tui`) would otherwise match nothing.
     return await listSessionsFrom(persistence, this.sessionsMap(), params ?? {}, canonicalPath, sessionDetailCache)
+  }
+
+  /**
+   * `session/search`: workspace-scoped full-text search through `ctx.sessionSearch`.
+   * The workspace defaults to the live session's working directory (or the launch
+   * directory when the request names neither `cwd` nor a live session); the pure
+   * implementation in `./sessions.ts` validates bounds, canonicalizes the workspace,
+   * sanitizes snippets and degrades gracefully when the index is cold or unavailable.
+   */
+  private async searchWorkspaceSessions(params: any): Promise<any> {
+    const sessionSearch = this.service('sessionSearch')
+    if (sessionSearch === undefined || sessionSearch === null) {
+      throw new Error('session/search needs the sessionSearch service in this profile')
+    }
+    return await searchSessionsRequest(sessionSearch, params ?? {}, {
+      defaultCwd: this.searchDefaultCwd(params),
+      resolvePath: canonicalPath,
+    })
+  }
+
+  /** The workspace a `session/search` request defaults to when it omits `cwd`. */
+  private searchDefaultCwd(params: any): string {
+    const sessionId = params?.sessionId
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      const record = this.sessionsMap().get(sessionId)
+      const session = record?.handle?.agent?.session
+      try {
+        const workingDirectory = this.service('workingDirectory')
+        if (workingDirectory !== undefined && typeof workingDirectory.get === 'function' && session !== undefined && session !== null) {
+          const cwd = workingDirectory.get(session)
+          if (typeof cwd === 'string' && cwd.length > 0) return cwd
+        }
+      } catch { /* fall through to the session header cwd */ }
+      const headerCwd = session?.header?.cwd
+      if (typeof headerCwd === 'string' && headerCwd.length > 0) return headerCwd
+    }
+    return process.cwd()
   }
 
   private async setSessionConfig(params: any): Promise<any> {

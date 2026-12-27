@@ -12,6 +12,188 @@
  * candidate as `<short-id>  <title>`.
  */
 
+/** Minimum non-whitespace characters a picker filter needs before asking the bridge. */
+export const SESSION_SEARCH_MIN_QUERY_CHARS = 2
+/** Longest accepted search query (`session/search` caps at this many UTF-16 code units). */
+export const SESSION_SEARCH_MAX_QUERY_CHARS = 200
+/** Default number of workspace search hits a request asks for. */
+export const SESSION_SEARCH_DEFAULT_LIMIT = 25
+/** Largest number of workspace search hits a request may ask for. */
+export const SESSION_SEARCH_MAX_LIMIT = 50
+/** Longest snippet returned by `session/search` (ellipsis included). */
+export const SESSION_SEARCH_SNIPPET_CHARS = 160
+/** Longest title returned by `session/search` (ellipsis included). */
+export const SESSION_SEARCH_TITLE_CHARS = 120
+
+/** Semantic field the host's full-text session index matched. */
+export type SessionSearchField = 'title' | 'prompt' | 'response' | 'thinking' | 'tool-call' | 'tool-result'
+
+const SESSION_SEARCH_FIELDS: ReadonlySet<string> = new Set<SessionSearchField>([
+  'title', 'prompt', 'response', 'thinking', 'tool-call', 'tool-result',
+])
+
+/** Whether `value` is one of the session-search semantic field names. */
+export function isSessionSearchField(value: unknown): value is SessionSearchField {
+  return typeof value === 'string' && SESSION_SEARCH_FIELDS.has(value)
+}
+
+/** One bounded, sanitized `session/search` hit (no raw transcript text ever leaves the bridge). */
+export interface SessionSearchHit {
+  sessionId: string
+  title?: string
+  field?: SessionSearchField
+  snippet?: string
+  updatedAt?: number
+  score?: number
+}
+
+/** The `session/search` response: bounded hits plus whether the index still has work to do. */
+export interface SessionSearchResult {
+  hits: SessionSearchHit[]
+  indexing: boolean
+}
+
+/** The compact picker-facing slice of a session search hit. */
+export interface SessionSearchPickerRow {
+  label: string
+  detail?: string
+  value: string
+  /** Extra metadata local filtering searches but never paints (e.g. the full session id). */
+  keywords?: string
+  /** The query this row matched in the host index; keeps the row visible under that exact filter. */
+  searchMatch?: string
+}
+
+/** Trim and bound a search query to the bridge's accepted length (surrogate-safe). */
+export function boundSessionSearchQuery(query: string): string {
+  const trimmed = query.trim()
+  if (trimmed.length <= SESSION_SEARCH_MAX_QUERY_CHARS) return trimmed
+  let cut = trimmed.slice(0, SESSION_SEARCH_MAX_QUERY_CHARS)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return cut.trimEnd()
+}
+
+/** Normalize a caller query to a non-empty bounded string, or `undefined` when it is empty. */
+export function normalizeSessionSearchQuery(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  const bounded = boundSessionSearchQuery(trimmed)
+  return bounded.length > 0 ? bounded : undefined
+}
+
+/**
+ * The query a picker filter should search for, or `undefined` when it is below the
+ * two-non-whitespace-character threshold (so single letters stay purely local).
+ */
+export function sessionSearchQueryFromFilter(filter: unknown): string | undefined {
+  if (typeof filter !== 'string') return undefined
+  const trimmed = filter.trim()
+  if (trimmed.length === 0) return undefined
+  const nonWhitespace = [...trimmed.replace(/\s+/gu, '')].length
+  if (nonWhitespace < SESSION_SEARCH_MIN_QUERY_CHARS) return undefined
+  return boundSessionSearchQuery(trimmed)
+}
+
+/** Bound a requested hit limit: default 25, clamped to 50. */
+export function boundSessionSearchLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return SESSION_SEARCH_DEFAULT_LIMIT
+  return Math.min(Math.floor(value), SESSION_SEARCH_MAX_LIMIT)
+}
+
+/** Validate and bound a `session/search` response received over the bridge. */
+export function normalizeSessionSearchResult(raw: unknown, limit?: unknown): SessionSearchResult {
+  const record = raw !== null && typeof raw === 'object' ? raw as Record<string, unknown> : {}
+  const rawHits = Array.isArray(record.hits) ? record.hits : []
+  const cap = boundSessionSearchLimit(limit)
+  const hits: SessionSearchHit[] = []
+  const seen = new Set<string>()
+  for (const item of rawHits) {
+    if (hits.length >= cap) break
+    if (item === null || typeof item !== 'object') continue
+    const row = item as Record<string, unknown>
+    if (typeof row.sessionId !== 'string' || row.sessionId.length === 0 || seen.has(row.sessionId)) continue
+    seen.add(row.sessionId)
+    const hit: SessionSearchHit = { sessionId: row.sessionId }
+    if (typeof row.title === 'string' && row.title.length > 0) hit.title = row.title
+    if (isSessionSearchField(row.field)) hit.field = row.field
+    if (typeof row.snippet === 'string' && row.snippet.length > 0) hit.snippet = row.snippet
+    if (typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt)) hit.updatedAt = row.updatedAt
+    if (typeof row.score === 'number' && Number.isFinite(row.score)) hit.score = row.score
+    hits.push(hit)
+  }
+  return { hits, indexing: record.indexing === true }
+}
+
+/** The compact field badge a picker row shows (tool fields collapse to `tool`). */
+export function sessionSearchFieldLabel(field: SessionSearchField): string {
+  return field === 'tool-call' || field === 'tool-result' ? 'tool' : field
+}
+
+/** Render one hit as the picker's compact match line: `[field] sanitized snippet`. */
+export function formatSessionSearchMatch(hit: SessionSearchHit): string | undefined {
+  const snippet = typeof hit.snippet === 'string' ? hit.snippet.trim() : ''
+  const badge = hit.field === undefined ? '' : `[${sessionSearchFieldLabel(hit.field)}]`
+  if (badge.length > 0 && snippet.length > 0) return `${badge} ${snippet}`
+  if (badge.length > 0) return badge
+  return snippet.length > 0 ? snippet : undefined
+}
+
+/**
+ * Merge ranked host search hits into the metadata page rows for the session picker.
+ *
+ * Host hits lead in rank order (enriching a metadata row when present and adding a
+ * row for a session that was not on the initial page); the remaining metadata rows
+ * follow unchanged so local title/preview/id filtering still works instantly.
+ */
+export function mergeSessionSearchRows<T extends SessionSearchPickerRow>(
+  baseRows: readonly T[],
+  hits: readonly SessionSearchHit[],
+  options: { query: string; currentSessionId?: string; limit?: number },
+): SessionSearchPickerRow[] {
+  const matchQuery = options.query.trim()
+  const baseById = new Map<string, T>()
+  for (const row of baseRows) if (!baseById.has(row.value)) baseById.set(row.value, row)
+  const maxHits = boundSessionSearchLimit(options.limit)
+  const seen = new Set<string>()
+  const merged: SessionSearchPickerRow[] = []
+  for (const hit of hits) {
+    if (seen.has(hit.sessionId) || seen.size >= maxHits) continue
+    seen.add(hit.sessionId)
+    const base = baseById.get(hit.sessionId)
+    const matchDetail = formatSessionSearchMatch(hit)
+    const title = typeof hit.title === 'string' ? hit.title.trim() : ''
+    if (base !== undefined) {
+      const replaceUntitled = base.label.startsWith('(untitled)') && title.length > 0
+      const label = replaceUntitled ? `${title}${base.label.includes('(current)') ? '  (current)' : ''}` : base.label
+      const detail = matchDetail ?? base.detail
+      merged.push({
+        ...base,
+        label,
+        ...(detail === undefined ? {} : { detail }),
+        keywords: [base.keywords ?? '', title, hit.sessionId, hit.snippet ?? ''].filter(part => part.length > 0).join(' '),
+        searchMatch: matchQuery,
+      })
+    } else {
+      const isCurrent = options.currentSessionId !== undefined && hit.sessionId === options.currentSessionId
+      const label = `${title.length > 0 ? title : '(untitled)'}${isCurrent ? '  (current)' : ''}`
+      const detail = matchDetail ?? hit.sessionId.slice(0, 8)
+      merged.push({
+        label,
+        detail,
+        value: hit.sessionId,
+        keywords: [title, hit.sessionId, hit.snippet ?? ''].filter(part => part.length > 0).join(' '),
+        searchMatch: matchQuery,
+      })
+    }
+  }
+  for (const base of baseRows) {
+    if (!seen.has(base.value)) merged.push({ ...base })
+  }
+  return merged
+}
+
 /** The fields the resume resolver reads from one listed session. */
 export interface ResumeCandidate {
   sessionId: string

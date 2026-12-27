@@ -6,7 +6,10 @@ import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { buildPromptContentBlocks, formatImageBadge, type PromptImage } from '../core/images.js'
-import { lookupResumeSessionId, RESUME_SCAN_LIMIT } from '../core/sessions.js'
+import {
+  boundSessionSearchLimit, lookupResumeSessionId, normalizeSessionSearchQuery, normalizeSessionSearchResult,
+  RESUME_SCAN_LIMIT, type SessionSearchResult,
+} from '../core/sessions.js'
 import type {
   ApprovalOutcome, Catalog, CatalogModel, ForkInfo, Item, LiveState, LiveTool, ModelDetails,
   PendingApproval, PendingQuestion, PresetInfo, PresetList, QuestionAnswer, QuestionItem,
@@ -2636,6 +2639,35 @@ export class SessionController {
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     }) as { sessions?: SessionSummary[] }
     return Array.isArray(result?.sessions) ? result.sessions : []
+  }
+
+  /**
+   * Workspace-scoped full-text session search through the capability-gated
+   * `session/search` bridge verb. A bridge that does not advertise the verb (DSH 0.3.x,
+   * a profile without `ctx.sessionSearch`, `--stock`) sends no RPC at all and returns an
+   * empty result so the picker degrades to its local metadata filter. A failed or
+   * malformed reply is equally silent; `indexing` is preserved for the picker hint.
+   */
+  async searchSessions(
+    query: string,
+    options: { cwd?: string | null; limit?: number } = {},
+  ): Promise<SessionSearchResult> {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSearch)) return { hits: [], indexing: false }
+    const text = normalizeSessionSearchQuery(query)
+    if (text === undefined) return { hits: [], indexing: false }
+    const limit = boundSessionSearchLimit(options.limit)
+    const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : this.state.cwd
+    let raw: unknown
+    try {
+      raw = await this.connection.client.request(BRIDGE_METHODS.sessionSearch, {
+        query: text,
+        ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
+        limit,
+      })
+    } catch {
+      return { hits: [], indexing: false }
+    }
+    return normalizeSessionSearchResult(raw, limit)
   }
 
   /**

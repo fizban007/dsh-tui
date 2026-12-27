@@ -145,7 +145,7 @@ Key `dst exec` flags:
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
   - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP), and `/rename <new title>` persistent session titles
 - **Sessions, `/fork`, and `/rewind`:**
-  - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, searchable `/resume` picker, and `/fork [name]` branching.
+  - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, `/fork [name]` branching, and `/sessions` / `/resume` pickers that filter metadata locally and — when the profile mounts `ctx.sessionSearch` (DSH 0.4.x `dsh-tui` profile) — debounce workspace full-text search across prompts, responses, thinking and tool activity, showing compact `[field] snippet` badges and body-matched sessions that can be resumed directly (with a dim `indexing…` hint while the cold index builds; profiles without search keep the local filter).
   - Automatic per-turn git working-tree checkpoints (last 50 turns, temporary index so staged changes stay untouched, worktree-isolated, fail-closed git neutralisers) with staged crash-recovery markers (`PendingRewind`) and `/rewind 0` undo/swap.
 - **Flare profile (`-p flare`):**
   - Two-level coordinator with isolated copy-on-write `scout`, `audit`, and `modify` workers (`read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image` and visual `image_pins` on vision-capable servers).

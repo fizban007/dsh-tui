@@ -66,9 +66,18 @@ import { isTuiExiting } from './shutdown.js'
 import { isLeftButton, isMotion, parseMouseChunk, wheelDirection, type SgrMouseEvent } from './mouse.js'
 import { shortSessionId, type ApprovalOutcome, type PendingQuestion, type QuestionAnswer, type QuestionItem, type SessionController, type ThinkingMode } from './controller.js'
 import {
+  mergeSessionSearchRows, sessionSearchQueryFromFilter, SESSION_SEARCH_DEFAULT_LIMIT,
+  type SessionSearchHit, type SessionSearchResult,
+} from '../core/sessions.js'
+import {
   createUiStore, type ApprovalInspect, type BottomPanel, type PickerInstance, type QuestionFlow,
   type RewindChoice, type UiPrefsState, type UiStore,
 } from './ui-store.js'
+
+/** Debounce before a session-picker filter asks the bridge's full-text index. */
+const SESSION_SEARCH_DEBOUNCE_MS = 150
+/** One bounded retry when the host reports an index still building. */
+const SESSION_SEARCH_RETRY_MS = 400
 
 function typeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -826,6 +835,40 @@ export function App({
     return row?.value as ThemePreference | undefined
   }
   /**
+   * Full-text search state for the open `/sessions` / `/resume` picker.
+   *
+   * `baseRef` keeps the metadata page rows so local filtering stays instant and search
+   * results only enrich/add rows; `seqRef` is the stale-response fence: every filter
+   * change or picker close bumps it, so an older RPC reply (or retry) can never overwrite
+   * a newer query or reopen a closed picker. `resultRef` retains the latest hits for the
+   * same query so a failed retry cannot wipe an already-rendered partial page.
+   */
+  const sessionPickerBaseRef = useRef<{ rows: PickerRow[]; subtitle: string } | undefined>(undefined)
+  const sessionSearchSeqRef = useRef(0)
+  const sessionSearchDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const sessionSearchRetryRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const sessionSearchResultRef = useRef<{ query: string; hits: SessionSearchHit[]; indexing: boolean } | undefined>(undefined)
+  const clearSessionSearchTimers = (): void => {
+    if (sessionSearchDebounceRef.current !== undefined) {
+      clearTimeout(sessionSearchDebounceRef.current)
+      sessionSearchDebounceRef.current = undefined
+    }
+    if (sessionSearchRetryRef.current !== undefined) {
+      clearTimeout(sessionSearchRetryRef.current)
+      sessionSearchRetryRef.current = undefined
+    }
+  }
+  const invalidateSessionSearch = (): number => {
+    clearSessionSearchTimers()
+    sessionSearchResultRef.current = undefined
+    sessionSearchSeqRef.current += 1
+    return sessionSearchSeqRef.current
+  }
+  const resetSessionSearchState = (): void => {
+    invalidateSessionSearch()
+    sessionPickerBaseRef.current = undefined
+  }
+  /**
    * Open, replace, move, edit or close the active picker.
    *
    * A plain `Picker` value (no `gen`) is a new instance: the generation advances and the
@@ -841,7 +884,21 @@ export function App({
     // completion no longer owns the token and is ignored.
     cancelPendingPicker()
     const previous = ui.get().picker
-    const resolved = typeof next === 'function' ? next(previous) : next
+    let resolved = typeof next === 'function' ? next(previous) : next
+    if (previous?.action === 'session' && (resolved === undefined || resolved.action !== 'session')) {
+      // Closing or replacing the session picker retires every in-flight search reply and
+      // its debounce/retry timers before the view goes away.
+      resetSessionSearchState()
+    } else if (previous?.action === 'session' && resolved !== undefined && resolved.action === 'session' && resolved.filter !== previous.filter) {
+      // A filter edit restores the metadata page rows synchronously (local title/preview/id
+      // filtering is instant) and debounces a fresh host search for the new query.
+      const base = sessionPickerBaseRef.current
+      if (base !== undefined) {
+        const withBase = { ...resolved, rows: base.rows, subtitle: base.subtitle }
+        resolved = { ...withBase, index: pickerShown(withBase)[0] ?? 0 }
+      }
+      scheduleSessionSearch(resolved.filter)
+    }
     if (resolved === undefined) {
       // Closing a picker ends any press armed on its rows: the release lands on a view that
       // no longer holds that row (Round-4 T03). Which view takes the bottom rows back is
@@ -871,10 +928,11 @@ export function App({
       // The picker owns the bottom rows from this instant, before the frame paints: a mouse
       // event in the same tick must not hit the menu the picker is replacing (Round-4 T04).
       ui.setPanel('picker')
-    } else if (previous.filter !== resolved.filter) {
+    } else if (previous.filter !== resolved.filter || previous.rows !== resolved.rows) {
       // Editing the filter changes which row sits on which line: a press armed on the list
       // before the edit would name another row at its release cell, so it ends here in the
-      // same tick as the edit (Round-5 U02).
+      // same tick as the edit (Round-5 U02). An async search merge replaces the rows the
+      // same way, so a held press cannot confirm a row that moved under it.
       pickerPress.current = undefined
     }
     const instance: PickerInstance = { ...resolved, gen }
@@ -890,6 +948,73 @@ export function App({
       previewTheme: preview,
     }))
   }
+  /**
+   * Re-render the open session picker from its metadata rows plus the latest ranked hits
+   * for `query`, preserving the selected session id across the row reorder when possible.
+   */
+  const applySessionSearchHits = (query: string, result: SessionSearchResult): void => {
+    const base = sessionPickerBaseRef.current
+    const current = ui.get().picker
+    if (base === undefined || current === undefined || current.action !== 'session') return
+    if (sessionSearchQueryFromFilter(current.filter) !== query) return
+    let hits = result.hits
+    const previous = sessionSearchResultRef.current
+    if (hits.length === 0 && previous !== undefined && previous.query === query && previous.hits.length > 0) {
+      hits = previous.hits
+    }
+    const indexing = result.indexing === true
+    sessionSearchResultRef.current = { query, hits, indexing }
+    const rows = mergeSessionSearchRows(base.rows, hits, {
+      query: current.filter.trim(),
+      currentSessionId: state.sessionId,
+      limit: SESSION_SEARCH_DEFAULT_LIMIT,
+    })
+    const subtitle = indexing ? `${base.subtitle} · indexing…` : base.subtitle
+    const selected = pickerShown(current).includes(current.index) ? current.rows[current.index] : undefined
+    const nextPicker: Picker = { ...current, rows, subtitle }
+    let index = selected === undefined ? -1 : rows.findIndex(row => row.value === selected.value)
+    if (index < 0) index = pickerShown(nextPicker)[0] ?? 0
+    setPicker({ ...nextPicker, index })
+  }
+  /** Run one debounced session search; stale replies are dropped by `seq`. */
+  const runSessionSearch = async (query: string, seq: number, attempt: number): Promise<void> => {
+    if (seq !== sessionSearchSeqRef.current) return
+    const picked = ui.get().picker
+    if (picked === undefined || picked.action !== 'session' || sessionSearchQueryFromFilter(picked.filter) !== query) return
+    const liveState = controller.getSnapshot()
+    if (!liveState.bridgeMethods.includes(BRIDGE_METHODS.sessionSearch)) return
+    const search = (controller as Partial<SessionController>).searchSessions
+    if (typeof search !== 'function') return
+    let result: SessionSearchResult
+    try {
+      result = await search.call(controller, query, { cwd: liveState.cwd, limit: SESSION_SEARCH_DEFAULT_LIMIT })
+    } catch {
+      result = { hits: [], indexing: false }
+    }
+    if (seq !== sessionSearchSeqRef.current) return
+    const live = ui.get().picker
+    if (live === undefined || live.action !== 'session' || sessionSearchQueryFromFilter(live.filter) !== query) return
+    applySessionSearchHits(query, result ?? { hits: [], indexing: false })
+    if (result?.indexing === true && attempt === 0) {
+      if (sessionSearchRetryRef.current !== undefined) clearTimeout(sessionSearchRetryRef.current)
+      sessionSearchRetryRef.current = setTimeout(() => {
+        sessionSearchRetryRef.current = undefined
+        void runSessionSearch(query, seq, attempt + 1)
+      }, SESSION_SEARCH_RETRY_MS)
+    }
+  }
+  /** Debounce a search for `filter` (>= 2 non-whitespace chars) and fence older replies. */
+  const scheduleSessionSearch = (filter: string): void => {
+    const seq = invalidateSessionSearch()
+    const query = sessionSearchQueryFromFilter(filter)
+    if (query === undefined) return
+    if (!state.bridgeMethods.includes(BRIDGE_METHODS.sessionSearch)) return
+    sessionSearchDebounceRef.current = setTimeout(() => {
+      sessionSearchDebounceRef.current = undefined
+      void runSessionSearch(query, seq, 0)
+    }, SESSION_SEARCH_DEBOUNCE_MS)
+  }
+  useEffect(() => () => { resetSessionSearchState() }, [])
   /**
    * The open user-question flow (its pending request, the question being answered, the
    * answers already given and the options ticked so far), readable synchronously.
@@ -1937,25 +2062,36 @@ export function App({
   const openSessionsPicker = async (heading: string): Promise<void> => {
     const token = beginAsyncPicker()
     try {
-      const sessions = await controller.listSessions({ cwd: state.cwd, limit: 25 })
+      const sessions = await controller.listSessions({ cwd: state.cwd, limit: SESSION_SEARCH_DEFAULT_LIMIT })
       if (ui.get().pendingPickerToken !== token) return
       const rows: PickerRow[] = sessions.map(session => {
         const current = session.sessionId === state.sessionId
+        const label = `${session.title ?? session.preview ?? '(untitled)'}${current ? '  (current)' : ''}`
+        const keywords = [session.title ?? '', session.preview ?? '', session.sessionId]
+          .filter(part => part.length > 0).join(' ')
         return {
-          label: `${session.title ?? session.preview ?? '(untitled)'}${current ? '  (current)' : ''}`,
+          label,
           detail: `${session.live ? 'live · ' : ''}${session.sessionId.slice(0, 8)} · ${whenLabel(session.updatedAt ?? session.createdAt)}`,
           value: session.sessionId,
+          keywords,
         }
       })
       if (rows.length === 0) {
-        if (!clearPendingPicker(token)) return
-        controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
-        return
+        // A bridge with full-text search still opens the picker: an older session outside
+        // the metadata page (or an empty page) may match once the user types a query.
+        if (!state.bridgeMethods.includes(BRIDGE_METHODS.sessionSearch)) {
+          if (!clearPendingPicker(token)) return
+          controller.addInfo([[{ text: `No earlier sessions in ${state.cwd}.`, dim: true }]])
+          return
+        }
       }
+      resetSessionSearchState()
+      const subtitle = `${state.cwd} · newest first`
+      sessionPickerBaseRef.current = { rows, subtitle }
       const firstOther = rows.findIndex(row => row.value !== state.sessionId)
       setPicker({
         action: 'session', title: heading,
-        subtitle: `${state.cwd} · newest first`,
+        subtitle,
         rows, index: firstOther < 0 ? 0 : firstOther, filter: '', filterable: true,
       })
     } catch (error) {

@@ -760,7 +760,19 @@ export function helpGridLines(
   return { lines: out, page: at, pages }
 }
 
-export interface PickerRow { label: string; detail?: string; value: string }
+export interface PickerRow {
+  label: string
+  detail?: string
+  value: string
+  /** Extra metadata local filtering searches but never paints (e.g. a full session id). */
+  keywords?: string
+  /**
+   * The exact (trimmed) query a host full-text search matched this row for: keeps a
+   * body-matched session row visible even when its label/detail do not literally
+   * contain a folded query.
+   */
+  searchMatch?: string
+}
 
 export interface Picker {
   action: 'model' | 'effort' | 'thinking' | 'approval' | 'question' | 'session' | 'permission' | 'preset' | 'history' | 'rewind' | 'rewind-confirm' | 'theme' | 'config' | 'profile'
@@ -798,11 +810,16 @@ export function effectiveRows(picker: Picker): PickerRow[] {
 
 export function pickerShown(picker: Picker): number[] {
   const rows = effectiveRows(picker)
-  const query = picker.filter.trim().toLowerCase()
+  const rawQuery = picker.filter.trim()
+  const query = rawQuery.toLowerCase()
   const found: number[] = []
   rows.forEach((row, index) => {
     if (picker.allowTyped === true && index === picker.rows.length) { found.push(index); return }
-    if (query.length === 0 || row.label.toLowerCase().includes(query) || (row.detail ?? '').toLowerCase().includes(query)) found.push(index)
+    if (query.length === 0
+      || row.label.toLowerCase().includes(query)
+      || (row.detail ?? '').toLowerCase().includes(query)
+      || (row.keywords ?? '').toLowerCase().includes(query)
+      || (row.searchMatch !== undefined && row.searchMatch === rawQuery)) found.push(index)
   })
   return found
 }

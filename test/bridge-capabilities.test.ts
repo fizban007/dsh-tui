@@ -47,6 +47,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   mcpManager: ['dst/mcp'],
   mcpResources: ['dst/mcp'],
   sessionTitle: ['session/rename'],
+  sessionSearch: ['session/search'],
   tools: ['session/tool-filter'],
 }
 
@@ -66,6 +67,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   mcpManager: [],
   mcpResources: [],
   sessionTitle: [],
+  sessionSearch: [],
   tools: [],
 }
 
@@ -81,6 +83,7 @@ const ALL_METHODS = [
   'session/rename',
   'session/tool-filter',
   'session/fork',
+  'session/search',
   'llm/catalog',
   'llm/model',
   'permission/catalog',
@@ -122,6 +125,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: false,
       mcpResources: false,
       sessionTitle: false,
+      sessionSearch: false,
       tools: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
@@ -165,10 +169,11 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: true,
       mcpResources: true,
       sessionTitle: true,
+      sessionSearch: true,
       tools: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(27)
+    expect(advertisedMethods(all)).toHaveLength(28)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -284,7 +289,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
       subagents: false, agents: false, skills: false, mcpManager: false,
-      sessionTitle: false, tools: false,
+      sessionTitle: false, sessionSearch: false, tools: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -459,6 +464,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: { list() {} },
       mcpResources: {},
       sessionTitle: { rename() {} },
+      sessionSearch: { search() {}, capabilities: () => ({ enabled: true }) },
       tools: { getAll() {} },
     }))
     expect(everything).toEqual({
@@ -476,6 +482,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: true,
       mcpResources: true,
       sessionTitle: true,
+      sessionSearch: true,
       tools: true,
     })
     expect(probeServiceAvailability(lookup({
@@ -488,6 +495,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: {},
       mcpResources: {},
       sessionTitle: {},
+      sessionSearch: {},
       tools: {},
     }))).toEqual({
       sessionData: false,
@@ -504,6 +512,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       mcpManager: false,
       mcpResources: true,
       sessionTitle: false,
+      sessionSearch: false,
       tools: false,
     })
   })
@@ -648,5 +657,57 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(source).toContain("sessions: this.service('sessions')")
     expect(source).toContain('renameSessionTitle(')
     expect(source).toContain('sessionDetailCache.delete(id)')
+  })
+
+  it('gates session/search on the mounted and enabled sessionSearch service', () => {
+    // The verb is served by `ctx.sessionSearch` (the 0.4.0-rc.1 SQLite provider mounted in
+    // dsh-base); a profile without it (0.3.x, Flare without the row) advertises nothing.
+    expect(advertisedMethods({})).not.toContain('session/search')
+    expect(advertisedMethods({ sessionSearch: false })).not.toContain('session/search')
+    const methods = advertisedMethods({ sessionSearch: true })
+    expect(methods).toContain('session/search')
+    expect(methods.filter(method => !ALWAYS_AVAILABLE.includes(method))).toEqual(['session/search'])
+    expect(methods).toHaveLength(ALWAYS_AVAILABLE.length + 1)
+    expect(advertisedNotifications({ sessionSearch: true })).toEqual(['dsh-tui/stream'])
+    // Declaration order keeps session/search beside session/fork, before llm/catalog.
+    expect(methods.indexOf('session/search')).toBeLessThan(methods.indexOf('llm/catalog'))
+    const besideFork = advertisedMethods({ sessionData: true, sessionSearch: true })
+    expect(besideFork.indexOf('session/search')).toBe(besideFork.indexOf('session/fork') + 1)
+    // No other service flag advertises it on its own.
+    expect(advertisedMethods({ sessionData: true })).not.toContain('session/search')
+
+    const lookup = (services: Record<string, unknown>) =>
+      (name: string): unknown => services[name]
+    // Required unary search function; optional synchronous capabilities() must say enabled.
+    expect(probeServiceAvailability(lookup({ sessionSearch: { search() {} } })).sessionSearch).toBe(true)
+    expect(probeServiceAvailability(lookup({
+      sessionSearch: { search() {}, capabilities: () => ({ enabled: true }) },
+    })).sessionSearch).toBe(true)
+    expect(probeServiceAvailability(lookup({
+      sessionSearch: { search() {}, capabilities: () => ({ enabled: false }) },
+    })).sessionSearch).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      sessionSearch: { capabilities: () => ({ enabled: true }) },
+    })).sessionSearch).toBe(false)
+    expect(probeServiceAvailability(lookup({ sessionSearch: { search: 'yes' } })).sessionSearch).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      sessionSearch: { search() {}, capabilities: () => { throw new Error('no binding') } },
+    })).sessionSearch).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      sessionSearch: { search() {}, capabilities: () => Promise.resolve({ enabled: true }) },
+    })).sessionSearch).toBe(true)
+    expect(probeServiceAvailability(lookup({ sessionSearch: { search() {}, capabilities: () => 42 } })).sessionSearch).toBe(false)
+    const absent = probeServiceAvailability(() => undefined)
+    expect(absent.sessionSearch).toBe(false)
+    expect(advertisedMethods(absent)).not.toContain('session/search')
+
+    const probed = probeServiceAvailability(lookup({
+      sessionSearch: { search() {}, stream() {}, capabilities: () => ({ enabled: true, maxLimit: 100 }) },
+    }))
+    expect(probed.sessionSearch).toBe(true)
+    expect(advertisedMethods(probed)).toContain('session/search')
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    expect(source).toContain('case BRIDGE_METHODS.sessionSearch: return await this.searchWorkspaceSessions(params)')
+    expect(source).toContain('searchSessionsRequest(sessionSearch')
   })
 })

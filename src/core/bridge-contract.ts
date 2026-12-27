@@ -47,6 +47,8 @@ export const BRIDGE_METHODS = {
   sessionToolFilter: 'session/tool-filter',
   /** Fork a stored session into a seeded child. */
   sessionFork: 'session/fork',
+  /** Search stored sessions in a workspace through the host's session-search service. */
+  sessionSearch: 'session/search',
   /** List the models the provider offers. */
   llmCatalog: 'llm/catalog',
   /** Report one model's route and options. */

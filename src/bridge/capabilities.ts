@@ -70,6 +70,7 @@ export type BridgeServiceName =
   | 'mcpManager'
   | 'mcpResources'
   | 'sessionTitle'
+  | 'sessionSearch'
   | 'tools'
 
 /** Which optional profile services the attached profile has mounted. */
@@ -120,6 +121,13 @@ export interface BridgeServiceAvailability {
   mcpResources?: boolean
   /** The profile mounts the DSH session-title service (`@deepseek-ai/dsh-session-title` provides `sessionTitle` with `rename`). */
   sessionTitle?: boolean
+  /**
+   * The profile mounts the DSH session-search service (`@deepseek-ai/dsh-session-search-sqlite`
+   * provides `sessionSearch` with `search`/`stream`) and reports it enabled. DSH 0.3.x does not
+   * mount it; the probe requires the unary `search` function and respects a synchronous
+   * `capabilities().enabled`.
+   */
+  sessionSearch?: boolean
   /** The profile mounts the DSH tools service (`@deepseek-ai/dsh-tools` provides `tools` with `getAll`). */
   tools?: boolean
 }
@@ -165,6 +173,11 @@ const METHODS: readonly MethodEntry[] = [
   // child. Unadvertised when the profile does not mount it, so the TUI's capability
   // check refuses `/fork` and `/rewind` before `/rewind` touches the checkpoint store.
   { method: BRIDGE_METHODS.sessionFork, needs: 'sessionData' },
+  // Workspace full-text search through `ctx.sessionSearch` (`@deepseek-ai/dsh-session-search`
+  // abstract contract, backed by the SQLite provider mounted in 0.4.0-rc.1's dsh-base).
+  // Absent in 0.3.x and any profile without that service, so a stock/old profile never
+  // advertises a verb it would only fail.
+  { method: BRIDGE_METHODS.sessionSearch, needs: 'sessionSearch' },
   { method: BRIDGE_METHODS.llmCatalog },
   { method: BRIDGE_METHODS.llmModel },
   { method: BRIDGE_METHODS.permissionCatalog, needs: 'permissionPresets' },
@@ -307,6 +320,27 @@ function hasFunction(service: unknown, name: string): boolean {
 }
 
 /**
+ * Whether `service` is a usable `ctx.sessionSearch`: it must expose the unary `search`
+ * function every provider inherits, and when it reports synchronous `capabilities()` those
+ * must say `enabled: true` (the SQLite provider reports false while its persistence binding
+ * is missing or after it closes). A provider without `capabilities()` is accepted on the
+ * function probe alone; a throwing probe or a non-object result is treated as unusable.
+ */
+function probeSessionSearch(service: unknown): boolean {
+  if (!hasFunction(service, 'search')) return false
+  const capabilities = (service as Record<string, unknown>).capabilities
+  if (typeof capabilities !== 'function') return true
+  try {
+    const result = capabilities.call(service)
+    if (result === null || typeof result !== 'object') return false
+    if (typeof (result as { then?: unknown }).then === 'function') return true
+    return (result as { enabled?: unknown }).enabled === true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Which optional profile services a context mounts, in the shape the capability table
  * reads. Pure — the caller supplies the lookup — so the probes can be tested without
  * loading dsh.
@@ -329,6 +363,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const mcpManager = serviceOf('mcpManager')
   const mcpResources = serviceOf('mcpResources')
   const sessionTitle = serviceOf('sessionTitle')
+  const sessionSearch = serviceOf('sessionSearch')
   const tools = serviceOf('tools')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
@@ -348,6 +383,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     mcpManager: mcpManager !== undefined && hasFunction(mcpManager, 'list'),
     mcpResources: mcpResources !== undefined && mcpResources !== null && mcpResources !== false,
     sessionTitle: sessionTitle !== undefined && hasFunction(sessionTitle, 'rename'),
+    sessionSearch: probeSessionSearch(sessionSearch),
     tools: tools !== undefined && hasFunction(tools, 'getAll'),
   }
 }
