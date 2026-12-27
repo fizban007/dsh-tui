@@ -58,9 +58,17 @@ describe('--resume argument parsing', () => {
     expect(extractResume(['--resume', 'update'])).toEqual({ args: ['update'], resumePicker: true })
     expect(extractResume(['--resume', 'setup', '--only', 'flare'])).toEqual({ args: ['setup', '--only', 'flare'], resumePicker: true })
   })
-  it('treats --resume after an explicit tui subcommand as bare for a positional prompt', () => {
-    expect(extractResume(['tui', '--resume', 'fix', 'it']))
-      .toEqual({ args: ['tui', 'fix', 'it'], resumePicker: true })
+  it('keeps dst tui --resume <id> as a direct resume with no initial prompt', () => {
+    expect(extractResume(['tui', '--resume', 'abc123']))
+      .toEqual({ args: ['tui'], resumeId: 'abc123', resumePicker: false })
+    const parsed = parseCliArgs(['tui', '--resume', 'abc123'])
+    expect(parsed.resume.resumeId).toBe('abc123')
+    expect(parsed.resume.resumePicker).toBe(false)
+    expect(parsed.positionals).toEqual(['tui'])
+    const flagPrompt = typeof parsed.values['initial-prompt'] === 'string'
+      ? parsed.values['initial-prompt']
+      : undefined
+    expect(resolveInitialPrompt('tui', parsed.positionals, flagPrompt)).toBeUndefined()
     expect(extractResume(['tui', '--resume=abc123']))
       .toEqual({ args: ['tui'], resumeId: 'abc123', resumePicker: false })
     expect(extractResume(['--resume', 'abc123', 'tui']))
@@ -884,7 +892,9 @@ describe('interactive initial prompt (Piece #7)', () => {
     const message = '-i/--initial-prompt cannot be combined with bare --resume; pass --resume <id-or-title> -i <prompt>'
     for (const argv of [
       ['--resume', '-i', 'continue'],
-      ['tui', '--resume', 'prompt'],
+      ['tui', '--resume', '--', 'prompt'],
+      ['--resume', 'tui', 'prompt'],
+      ['tui', 'prompt', '--resume'],
     ]) {
       const result = await runCli(argv)
       expect(result.code, argv.join(' ')).toBe(2)
@@ -895,6 +905,10 @@ describe('interactive initial prompt (Piece #7)', () => {
     const direct = await runCli(['--resume', 'abc123', '-i', 'continue'])
     expect(direct.code).toBe(2)
     expect(direct.err).toContain('needs a TTY')
+    const directTui = await runCli(['tui', '--resume', 'abc123'])
+    expect(directTui.code).toBe(2)
+    expect(directTui.err).toContain('needs a TTY')
+    expect(directTui.err).not.toContain('cannot be combined with bare --resume')
   })
 })
 

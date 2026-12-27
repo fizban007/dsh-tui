@@ -363,12 +363,10 @@ function rawPromptStart(args: string[]): number {
 /**
  * `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes
  * directly. A `--resume` value that names a subcommand is not a session id (`--resume raw
- * hi` asks for the picker and leaves `raw hi` alone). After an explicit `tui` subcommand,
- * a bare `--resume` leaves following words as the positional initial prompt (use
- * `--resume=<id>` or put `--resume <id>` before `tui` to name a session). Everything from
- * `--` onward — and everything after a `raw` prompt begins (`raw explain the --resume
- * flag`) — is passed through verbatim: past those points the words belong to the prompt
- * rather than to our flags.
+ * hi` asks for the picker and leaves `raw hi` alone). Everything from `--` onward — and
+ * everything after a `raw` prompt begins (`raw explain the --resume flag`) — is passed
+ * through verbatim: past those points the words belong to the prompt rather than to our
+ * flags.
  */
 export function extractResume(argv: string[]): { args: string[]; resumeId?: string; resumePicker: boolean } {
   const args: string[] = []
@@ -390,13 +388,7 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
     }
     if (arg === '--resume') {
       const next = argv[index + 1]
-      // Once the explicit `tui` subcommand has been seen, a following non-flag word is
-      // ambiguous with the positional initial prompt; leave it for resolveInitialPrompt
-      // so bare `--resume` + `dst tui <prompt>` is rejected instead of resuming a session
-      // named after the prompt. `--resume=<id>` stays unambiguous.
-      if (subcommand === 'tui') {
-        resumePicker = true
-      } else if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
         resumeId = next
         index++
       } else {
