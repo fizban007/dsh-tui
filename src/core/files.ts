@@ -171,6 +171,10 @@ export function listWorkspaceFiles(cwd: string, options: ListWorkspaceFilesOptio
     entries.sort((left, right) => left.name.localeCompare(right.name))
     for (const entry of entries) {
       if (files.length >= maxEntries) break
+      // `.git` can be a regular file in a linked worktree or submodule (and an alias form
+      // may be uppercase): skip it before the directory/file split so it never leaks into
+      // `@` completions.
+      if (entry.name.toLowerCase() === '.git') continue
       const path = current.dir.length === 0 ? entry.name : `${current.dir}/${entry.name}`
       if (entry.isDirectory()) {
         if (SKIP_DIRECTORIES.has(entry.name)) continue

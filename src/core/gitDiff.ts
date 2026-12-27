@@ -19,7 +19,7 @@
  * Zero UI or profile imports — this is a plain node module.
  */
 import { execFile } from 'node:child_process'
-import { cleanGitEnv, neutralGitEnv } from '../state/checkpoints.js'
+import { cleanGitEnv, neutralGitEnv, withGitCeilingForCwd } from '../state/checkpoints.js'
 
 /** Cap on one unified-diff stream (512 KiB), so a giant change cannot flood memory. */
 export const GIT_DIFF_MAX_BYTES = 512 * 1024
@@ -285,7 +285,7 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
   // configured driver, so no diff is produced at all.
   let env: NodeJS.ProcessEnv
   try {
-    env = await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS })
+    env = withGitCeilingForCwd(cwd, await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS }))
   } catch (error) {
     // `neutralGitEnv` already explains the failure as `cannot neutralise git configuration:
     // <detail>`; strip that lead-in so the phrase is not said twice in the final message,

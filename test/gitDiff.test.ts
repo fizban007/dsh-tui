@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -263,6 +263,45 @@ describe('readWorkingTreeDiff', () => {
     expect(res.truncated).toBe(true)
     expect(Buffer.byteLength(res.unstagedDiff, 'utf8')).toBeLessThanOrEqual(GIT_DIFF_MAX_BYTES)
     expect(res.files.some(file => file.path === 'a.txt' && file.unstaged)).toBe(true)
+  })
+
+  it('does not let an accidental $HOME/.git hijack a strict descendant scratch dir', async () => {
+    const home = realpathSync(tempDir('dsh-tui-gitdiff-home-'))
+    git(home, 'init', '-q')
+    git(home, 'config', 'user.email', 'test@example.invalid')
+    git(home, 'config', 'user.name', 'Test')
+    writeFileSync(join(home, 'home.txt'), 'home\n', 'utf8')
+    git(home, 'add', '-A')
+    git(home, 'commit', '-qm', 'home')
+    const myRepo = join(home, 'my-repo')
+    mkdirSync(myRepo)
+    git(myRepo, 'init', '-q')
+    git(myRepo, 'config', 'user.email', 'test@example.invalid')
+    git(myRepo, 'config', 'user.name', 'Test')
+    writeFileSync(join(myRepo, 'repo.txt'), 'repo\n', 'utf8')
+    git(myRepo, 'add', '-A')
+    git(myRepo, 'commit', '-qm', 'repo')
+    const scratchDir = join(home, 'scratch')
+    mkdirSync(scratchDir)
+
+    const previousHome = process.env.HOME
+    const previousCeiling = process.env.GIT_CEILING_DIRECTORIES
+    delete process.env.GIT_CEILING_DIRECTORIES
+    process.env.HOME = home
+    try {
+      expect(await readWorkingTreeDiff(scratchDir)).toEqual({
+        ok: false,
+        notRepo: true,
+        error: 'Not a git repository',
+      })
+      const mine = okDiff(await readWorkingTreeDiff(myRepo))
+      expect(mine.repoRoot).toBe(myRepo)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES
+      else process.env.GIT_CEILING_DIRECTORIES = previousCeiling
+    }
   })
 }, 30_000)
 

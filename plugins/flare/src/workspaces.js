@@ -1175,6 +1175,194 @@ function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
   });
 }
 
+/**
+ * Read `.gitignore` text for directory `relDir` beneath `baseRoot`, optionally preferring
+ * the overlay's upper copy at `upperRoot`. Symlinks are followed only when their canonical
+ * target stays inside `baseRoot`, and a whiteout or non-file upper entry shadows the lower
+ * file.
+ * @param {string} baseRoot canonical root directory for containment
+ * @param {string | undefined} upperRoot overlay upper directory, if any
+ * @param {string} relDir directory relative to `baseRoot` (`''` for the root)
+ * @returns {Promise<string | undefined>}
+ */
+async function readGitignoreText(baseRoot, upperRoot, relDir) {
+  const logicalDir = relDir.length === 0 ? baseRoot : path.join(baseRoot, relDir);
+  const readContained = async (candidate) => {
+    const stat = await lstatOrUndefined(candidate);
+    if (stat === undefined) return undefined;
+    if (stat.isSymbolicLink()) {
+      const canonical = canonicalizeExisting(candidate);
+      if (canonical === undefined || !isInsideRoot(baseRoot, canonical, true)) return undefined;
+      const targetStat = await lstatOrUndefined(canonical);
+      if (targetStat?.isFile() !== true) return undefined;
+      return fsp.readFile(canonical, 'utf8').catch(() => undefined);
+    }
+    if (!stat.isFile()) return undefined;
+    return fsp.readFile(candidate, 'utf8').catch(() => undefined);
+  };
+  if (upperRoot === undefined) return await readContained(path.join(logicalDir, '.gitignore'));
+  const upperDir = relDir.length === 0 ? upperRoot : path.join(upperRoot, relDir);
+  const upperPath = path.join(upperDir, '.gitignore');
+  const upperStat = await lstatOrUndefined(upperPath);
+  if (upperStat !== undefined) {
+    if (upperStat.isCharacterDevice()) return undefined;
+    if (upperStat.isFile()) return fsp.readFile(upperPath, 'utf8').catch(() => undefined);
+    if (upperStat.isSymbolicLink()) {
+      let target;
+      try {
+        target = await fsp.readlink(upperPath);
+      } catch {
+        return undefined;
+      }
+      const logicalTarget = path.isAbsolute(target) ? path.normalize(target) : path.resolve(logicalDir, target);
+      if (!isInsideRoot(baseRoot, logicalTarget, true)) return undefined;
+      const canonical = canonicalizeExisting(logicalTarget);
+      if (canonical !== undefined && isInsideRoot(baseRoot, canonical, true)) {
+        const targetStat = await lstatOrUndefined(canonical);
+        if (targetStat?.isFile() === true) return fsp.readFile(canonical, 'utf8').catch(() => undefined);
+      }
+      // The symlink target may exist only in the overlay's upper layer.
+      const relTarget = path.relative(baseRoot, logicalTarget);
+      if (relTarget.length > 0 && !relTarget.startsWith('..') && !path.isAbsolute(relTarget)) {
+        const upperTarget = path.join(upperRoot, relTarget);
+        const upperTargetStat = await lstatOrUndefined(upperTarget);
+        if (upperTargetStat?.isFile() === true) return fsp.readFile(upperTarget, 'utf8').catch(() => undefined);
+      }
+      return undefined;
+    }
+    return undefined;
+  }
+  if ((await lstatOrUndefined(path.join(upperDir, '.wh..gitignore'))) !== undefined) return undefined;
+  return await readContained(path.join(logicalDir, '.gitignore'));
+}
+
+/**
+ * In-process `.gitignore` evaluator for a plain non-git directory or multi-repo parent:
+ * walks each candidate's ancestor chain from `baseRoot` down, applies parent-directory
+ * ignore rules, and lets deeper `.gitignore` files override earlier rules (negation and
+ * ordering preserved). Parsed rules are cached per directory for one call.
+ * @param {string} baseRoot canonical root directory
+ * @param {string[]} relPaths candidate paths relative to `baseRoot`
+ * @param {{ upperRoot?: string, isDir?: (rel: string) => boolean | Promise<boolean> }} [options]
+ * @returns {Promise<Set<string>>}
+ */
+async function localGitignoreIgnored(baseRoot, relPaths, options = {}) {
+  const { upperRoot } = options;
+  const rulesCache = new Map();
+  const getDirRules = (relDir) => {
+    if (!rulesCache.has(relDir)) {
+      rulesCache.set(relDir, (async () => {
+        const text = await readGitignoreText(baseRoot, upperRoot, relDir);
+        return text === undefined ? [] : parseIgnoreRules(text, relDir);
+      })());
+    }
+    return rulesCache.get(relDir);
+  };
+  const ignored = new Set();
+  for (const rel of relPaths) {
+    const normalized = String(rel ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const segments = normalized.split('/').filter(segment => segment.length > 0);
+    if (segments.length === 0) continue;
+    let activeRules = [...await getDirRules('')];
+    let isIgnored = false;
+    for (let index = 0; index < segments.length; index += 1) {
+      const prefix = segments.slice(0, index + 1).join('/');
+      const isLeaf = index === segments.length - 1;
+      const leafDir = isLeaf && typeof options.isDir === 'function' ? await options.isDir(normalized) : false;
+      if (isIgnoredByRules(activeRules, prefix, !isLeaf || leafDir === true)) {
+        isIgnored = true;
+        break;
+      }
+      if (!isLeaf) {
+        const deeperRules = await getDirRules(prefix);
+        if (deeperRules.length > 0) activeRules = activeRules.concat(deeperRules);
+      }
+    }
+    if (isIgnored) ignored.add(rel);
+  }
+  return ignored;
+}
+
+/**
+ * Which of `relPaths` are ignored relative to `baseRoot`: `git check-ignore` first, with
+ * the in-process `.gitignore` evaluator as the fallback when git cannot answer.
+ * @param {string} baseRoot canonical root directory
+ * @param {string | undefined} upperRoot overlay upper directory, if any
+ * @param {string[]} relPaths candidate paths relative to `baseRoot`
+ * @param {{ noIndex?: boolean, isDir?: (rel: string) => boolean | Promise<boolean> }} [options]
+ * @returns {Promise<Set<string>>}
+ */
+async function ignoredRelPathsAtRoot(baseRoot, upperRoot, relPaths, options = {}) {
+  if (relPaths.length === 0) return new Set();
+  const gitIgnored = await gitIgnoredRelPaths(
+    baseRoot,
+    relPaths,
+    options.noIndex === true ? { noIndex: true } : {},
+  );
+  if (gitIgnored !== undefined) return gitIgnored;
+  return await localGitignoreIgnored(baseRoot, relPaths, {
+    ...(upperRoot === undefined ? {} : { upperRoot }),
+    ...(typeof options.isDir === 'function' ? { isDir: options.isDir } : {}),
+  });
+}
+
+/**
+ * The nearest enclosing directory strictly under `repoRoot` that carries its own `.git`
+ * entry (a nested git repository boundary). `includeSelf` also checks `relPath` itself,
+ * which is what a directory grep root or a directory change needs.
+ * @param {string} repoRoot canonical workspace root
+ * @param {string} relPath repository-relative path
+ * @param {{ includeSelf?: boolean, upperRoot?: string }} [options]
+ * @returns {Promise<string | undefined>} repository-relative nested repo root
+ */
+async function nearestNestedGitRoot(repoRoot, relPath, options = {}) {
+  const parts = String(relPath ?? '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(part => part.length > 0 && part !== '.');
+  if (parts.length === 0) return undefined;
+  const maxLength = options.includeSelf === true ? parts.length : parts.length - 1;
+  for (let length = maxLength; length >= 1; length -= 1) {
+    const prefix = parts.slice(0, length).join('/');
+    if (await lstatOrUndefined(path.join(repoRoot, prefix, '.git')) !== undefined) return prefix;
+    if (typeof options.upperRoot === 'string'
+      && await lstatOrUndefined(path.join(options.upperRoot, prefix, '.git')) !== undefined) return prefix;
+  }
+  return undefined;
+}
+
+/**
+ * Re-evaluate candidates the outer ignore rules marked ignored when they live inside a
+ * nested git repository: each nested repository owns its own `.gitignore` chain, so an
+ * outer `.gitignore` that ignores `sub-ignored/` must not hide edits inside it.
+ * @param {string} repoRoot canonical workspace root
+ * @param {string} upperRoot overlay upper directory
+ * @param {Array<{ rel: string }>} candidates changed paths
+ * @param {Set<string>} ignored ignored paths, mutated in place
+ * @returns {Promise<void>}
+ */
+async function unignoreNestedRepoCandidates(repoRoot, upperRoot, candidates, ignored) {
+  const groups = new Map();
+  for (const change of candidates) {
+    if (!ignored.has(change.rel)) continue;
+    const nestedRoot = await nearestNestedGitRoot(repoRoot, change.rel, { includeSelf: true, upperRoot });
+    if (nestedRoot === undefined) continue;
+    const localRel = change.rel.slice(nestedRoot.length + 1);
+    if (localRel.length === 0) continue;
+    const group = groups.get(nestedRoot) ?? [];
+    group.push({ rel: change.rel, localRel });
+    groups.set(nestedRoot, group);
+  }
+  for (const [nestedRoot, group] of groups) {
+    const nestedBase = path.join(repoRoot, nestedRoot);
+    const nestedUpper = path.join(upperRoot, nestedRoot);
+    const nestedIgnored = await ignoredRelPathsAtRoot(nestedBase, nestedUpper, group.map(entry => entry.localRel));
+    for (const entry of group) {
+      if (!nestedIgnored.has(entry.localRel)) ignored.delete(entry.rel);
+    }
+  }
+}
+
 function normalizeRel(rel, repoRoot) {
   const raw = String(rel ?? '').trim();
   if (raw.length === 0) throw new Error('path must not be empty');
@@ -1688,7 +1876,7 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
   // without keeping the bytes keeps a repository full of ignored binaries cheap (Round-5 U23).
   const ignored = files.length === 0
     ? new Set()
-    : (await gitIgnoredRelPaths(repoRoot, files.map(file => file.rel))) ?? new Set();
+    : await ignoredRelPathsAtRoot(repoRoot, undefined, files.map(file => file.rel));
   for (const file of files) {
     const read = await readFileForSnapshot(file.absPath, file.size, stopped, !ignored.has(file.rel));
     if (read === undefined) return undefined;
@@ -3437,17 +3625,19 @@ export class OverlayWorkspace {
        * later ignore query.
        */
       const overlayNegations = [];
-      const walk = async (relativeDir, inheritedOpaque = false) => {
-        const depth = activeRules.length;
+      /**
+       * Append `.ignore` and `.gitignore` rules for `relativeDir` to the active set.
+       * `.gitignore` is read through the merged view, so a directory rule in the
+       * repository's own file (`node_modules/`, `dist/`, `target/`) prunes the subtree
+       * before descending, an upper file shadows the lower one in the same directory
+       * (including its `!` negations), and a directory that is not a git work tree — or
+       * a host without git — still honours the ignore files it carries.
+       */
+      const pushDirIgnoreRules = async (relativeDir) => {
         const upperDir = relativeDir.length === 0 ? this.upper : path.join(this.upper, relativeDir);
         const lowerDir = relativeDir.length === 0 ? this.repoRoot : path.join(this.repoRoot, relativeDir);
         const ignoreText = await readOverlayTextFile(upperDir, lowerDir, '.ignore');
         if (ignoreText !== undefined) activeRules.push(...parseIgnoreRules(ignoreText, relativeDir));
-        // `.gitignore` is read through the merged view, so a directory rule in the
-        // repository's own file (`node_modules/`, `dist/`, `target/`) prunes the subtree
-        // before descending, an upper file shadows the lower one in the same directory
-        // (including its `!` negations), and a directory that is not a git work tree — or
-        // a host without git — still honours the ignore files it carries.
         const upperGitignore = (await lstatOrUndefined(path.join(upperDir, '.gitignore')))?.isFile() === true;
         const gitignoreText = await readOverlayTextFile(upperDir, lowerDir, '.gitignore');
         if (gitignoreText !== undefined) {
@@ -3457,6 +3647,10 @@ export class OverlayWorkspace {
             for (const rule of gitignoreRules) if (rule.negated) overlayNegations.push(rule);
           }
         }
+      };
+      const walk = async (relativeDir, inheritedOpaque = false) => {
+        const depth = activeRules.length;
+        await pushDirIgnoreRules(relativeDir);
         // An opaque ancestor hides every lower entry at any depth, so the listing of this
         // level (and of every level below it) drops the lower layer too (re-audit M08).
         const view = await readEffectiveDirectoryView(this, relativeDir, inheritedOpaque);
@@ -3487,18 +3681,67 @@ export class OverlayWorkspace {
       // (`srclink -> src`) is walked at its canonical repository-relative path: the link name
       // is not a directory in either layer, so a walk rooted at it would find nothing.
       const walkRoot = canonicalRelative ?? relative;
+      // Preload `.ignore` and `.gitignore` rules for every prefix directory from the root
+      // down to `walkRoot`'s parent so a subdirectory search honours ancestor ignore files.
+      // A nested git repository resets the chain at its own root, so an outer `.gitignore`
+      // ignoring the whole nested repo cannot hide every match inside it.
+      const nestedRoot = await nearestNestedGitRoot(this.repoRoot, walkRoot, {
+        includeSelf: true,
+        upperRoot: this.upper,
+      });
+      const nestedIgnoredByOuter = nestedRoot !== undefined && (
+        await ignoredRelPathsAtRoot(this.repoRoot, this.upper, [nestedRoot], {
+          noIndex: true,
+          isDir: rel => rel === nestedRoot,
+        })
+      ).has(nestedRoot);
+      const walkRootParts = walkRoot.split('/').filter(part => part.length > 0);
+      const ancestorDirs = [];
+      if (walkRootParts.length > 0) {
+        ancestorDirs.push('');
+        for (let length = 1; length < walkRootParts.length; length += 1) {
+          ancestorDirs.push(walkRootParts.slice(0, length).join('/'));
+        }
+      }
+      const preloadDirs = nestedIgnoredByOuter
+        ? ancestorDirs.filter(dir => dir === nestedRoot || dir.startsWith(`${nestedRoot}/`))
+        : ancestorDirs;
+      const preloadDepth = activeRules.length;
+      for (const dir of preloadDirs) await pushDirIgnoreRules(dir);
       await walk(walkRoot, await upperAncestorOpaque(this, walkRoot));
+      activeRules.length = preloadDepth;
       if (candidates.length > 0) {
         // A candidate an overlay-written `.gitignore` explicitly un-ignored is left out of
         // the query: git cannot see the overlay's file and would hide it again.
         const query = candidates.filter(candidate => !matchesNegatedRule(overlayNegations, candidate.rel));
-        const ignored = query.length === 0
-          ? new Set()
-          : await gitIgnoredRelPaths(
-            this.repoRoot,
-            query.map(candidate => candidate.rel),
-            { noIndex: true },
-          );
+        let ignored = new Set();
+        if (query.length > 0) {
+          if (!nestedIgnoredByOuter || nestedRoot === undefined) {
+            ignored = await ignoredRelPathsAtRoot(
+              this.repoRoot,
+              this.upper,
+              query.map(candidate => candidate.rel),
+              { noIndex: true },
+            );
+          } else {
+            const nestedBase = path.join(this.repoRoot, nestedRoot);
+            const nestedUpper = path.join(this.upper, nestedRoot);
+            const localToNested = new Map();
+            for (const candidate of query) {
+              localToNested.set(candidate.rel, candidate.rel.slice(nestedRoot.length + 1));
+            }
+            const nestedIgnored = await ignoredRelPathsAtRoot(
+              nestedBase,
+              nestedUpper,
+              [...localToNested.values()],
+              { noIndex: true },
+            );
+            ignored = new Set();
+            for (const [fullRel, localRel] of localToNested) {
+              if (nestedIgnored.has(localRel)) ignored.add(fullRel);
+            }
+          }
+        }
         if (ignored !== undefined) {
           for (let index = candidates.length - 1; index >= 0; index -= 1) {
             if (ignored.has(candidates[index].rel)) candidates.splice(index, 1);
@@ -4331,8 +4574,18 @@ export class OverlayWorkspace {
     // in a single batch. Only *ancestor* directories count, so a tracked file named
     // `target` keeps its change.
     const candidates = changes.filter(change => !hasAlwaysIgnoredAncestor(change.rel));
-    const ignored = await gitIgnoredRelPaths(this.repoRoot, candidates.map(change => change.rel));
-    const kept = ignored === undefined ? candidates : candidates.filter(change => !ignored.has(change.rel));
+    const candidateRels = candidates.map(change => change.rel);
+    const changeByRel = new Map(candidates.map(change => [change.rel, change]));
+    const isDirFor = async (rel) => {
+      const change = changeByRel.get(rel);
+      if (change?.after !== undefined && (await lstatOrUndefined(change.after))?.isDirectory() === true) return true;
+      if (change?.kind === 'deleted'
+        && (await lstatOrUndefined(path.join(this.repoRoot, rel)))?.isDirectory() === true) return true;
+      return false;
+    };
+    const ignored = await ignoredRelPathsAtRoot(this.repoRoot, this.upper, candidateRels, { isDir: isDirFor });
+    await unignoreNestedRepoCandidates(this.repoRoot, this.upper, candidates, ignored);
+    const kept = candidates.filter(change => !ignored.has(change.rel));
     kept.sort((a, b) => a.rel.localeCompare(b.rel));
     return kept;
   }

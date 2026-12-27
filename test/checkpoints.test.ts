@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -1152,5 +1152,90 @@ describe('store helpers, pins and failure reasons', () => {
     expect(captureFailureFor('s-fail', 3, env)).toMatchObject({ turn: 3, error: 'git exploded' })
     expect(checkpointMissReason('s-fail', 3, env)).toEqual({ reason: 'capture-failed', error: 'git exploded' })
     resetCaptureFailures()
+  })
+})
+
+describe('non-git/multi-repo checkpoint hardening', () => {
+  it('snapshots around an untracked unborn nested git repo and keeps it on rewind', async () => {
+    const repo = gitRepo()
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    mkdirSync(join(repo, 'sub-empty'))
+    git(join(repo, 'sub-empty'), 'init', '-q')
+    writeFileSync(join(repo, 'sub-empty', 'nested.txt'), 'unborn work\n', 'utf8')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+    const paths = await gitTreePaths(repo, turn2.tree as string)
+    expect(paths).toContain('a.txt')
+    expect(paths).not.toContain('sub-empty')
+    expect(paths?.some(path => path.startsWith('sub-empty/')) ?? false).toBe(false)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree })
+    expect(restored.ok).toBe(true)
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(existsSync(join(repo, 'sub-empty', '.git'))).toBe(true)
+    expect(readFileSync(join(repo, 'sub-empty', 'nested.txt'), 'utf8')).toBe('unborn work\n')
+  })
+
+  it('still refuses to replace an unborn nested git repo directory on restore', async () => {
+    const repo = gitRepo()
+    writeFileSync(join(repo, 'bundle'), 'plain file\n', 'utf8')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'add bundle file')
+    const turn1 = await snapshotWorkingTree(repo)
+    expect(turn1.ok).toBe(true)
+
+    rmSync(join(repo, 'bundle'), { force: true })
+    mkdirSync(join(repo, 'bundle'))
+    git(join(repo, 'bundle'), 'init', '-q')
+    writeFileSync(join(repo, 'bundle', 'work.txt'), 'unborn nested work\n', 'utf8')
+    const turn2 = await snapshotWorkingTree(repo)
+    expect(turn2.ok).toBe(true)
+
+    const restored = await restoreGitTree(repo, turn1.tree as string, { currentTree: turn2.tree })
+    expect(restored.ok).toBe(false)
+    expect(restored.error).toMatch(/embedded git repository|nested Git repository/)
+    expect(lstatSync(join(repo, 'bundle')).isDirectory()).toBe(true)
+    expect(existsSync(join(repo, 'bundle', '.git'))).toBe(true)
+    expect(readFileSync(join(repo, 'bundle', 'work.txt'), 'utf8')).toBe('unborn nested work\n')
+  })
+
+  it('does not let an accidental $HOME/.git hijack a strict descendant scratch dir', async () => {
+    const home = realpathSync(tempDir('dsh-tui-checkpoint-home-'))
+    const myRepo = join(home, 'my-repo')
+    const scratchDir = join(home, 'scratch')
+    git(home, 'init', '-q')
+    git(home, 'config', 'user.email', 'test@example.invalid')
+    git(home, 'config', 'user.name', 'Test')
+    writeFileSync(join(home, 'home.txt'), 'home\n', 'utf8')
+    git(home, 'add', '-A')
+    git(home, 'commit', '-qm', 'home')
+    mkdirSync(myRepo)
+    git(myRepo, 'init', '-q')
+    git(myRepo, 'config', 'user.email', 'test@example.invalid')
+    git(myRepo, 'config', 'user.name', 'Test')
+    writeFileSync(join(myRepo, 'repo.txt'), 'repo\n', 'utf8')
+    git(myRepo, 'add', '-A')
+    git(myRepo, 'commit', '-qm', 'repo')
+    mkdirSync(scratchDir)
+
+    const previousHome = process.env.HOME
+    const previousCeiling = process.env.GIT_CEILING_DIRECTORIES
+    delete process.env.GIT_CEILING_DIRECTORIES
+    process.env.HOME = home
+    try {
+      expect(await inspectGitRepoRoot(scratchDir)).toEqual({ kind: 'not-repo' })
+      expect(await inspectGitRepoRoot(myRepo)).toEqual({ kind: 'repo', root: myRepo })
+      expect(await inspectGitRepoRoot(home)).toEqual({ kind: 'repo', root: home })
+      expect(await snapshotWorkingTree(scratchDir)).toMatchObject({ ok: false, notGitWorkTree: true })
+      expect(await isGitWorkTree(scratchDir)).toBe(false)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES
+      else process.env.GIT_CEILING_DIRECTORIES = previousCeiling
+    }
   })
 })

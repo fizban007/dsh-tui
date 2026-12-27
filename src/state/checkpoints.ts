@@ -291,6 +291,48 @@ export function cleanGitEnv(options: CleanGitEnvOptions = {}): NodeJS.ProcessEnv
   return env
 }
 
+/** Whether `ancestor` is a strict ancestor directory of `descendant` (both absolute). */
+function isStrictAncestorPath(ancestor: string, descendant: string): boolean {
+  const rel = relative(ancestor, descendant)
+  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/**
+ * A `GIT_CEILING_DIRECTORIES` value for `cwd` when the home directory is a strict ancestor
+ * of it, or `undefined` when no ceiling is needed / the caller already configured one.
+ *
+ * An accidental `$HOME/.git` would otherwise hijack a non-git scratch directory (or a
+ * multi-repo workspace) beneath `$HOME` into snapshotting/rewinding `$HOME` itself or showing
+ * `$HOME`'s diff. A repository *inside* `$HOME` and launching directly in `$HOME` itself keep
+ * working because Git stops only after checking the working directory itself.
+ */
+function gitCeilingForCwd(cwd: string): string | undefined {
+  if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+  const rawHome = homedir()
+  if (typeof rawHome !== 'string' || rawHome.length === 0) return undefined
+  const rawHomeAbs = resolve(rawHome)
+  const canonicalHome = canonicalRoot(rawHome)
+  const homes = rawHomeAbs === canonicalHome ? [rawHomeAbs] : [rawHomeAbs, canonicalHome]
+  const rawCwd = resolve(cwd)
+  const canonicalCwd = canonicalRoot(cwd)
+  const cwds = rawCwd === canonicalCwd ? [canonicalCwd] : [canonicalCwd, rawCwd]
+  if (!homes.some(home => cwds.some(candidate => isStrictAncestorPath(home, candidate)))) return undefined
+  return homes.join(':')
+}
+
+/**
+ * Attach a home-directory `GIT_CEILING_DIRECTORIES` to `env` for a top-level `rev-parse`
+ * issued from `cwd`, unless the caller already set `GIT_CEILING_DIRECTORIES` in
+ * `process.env` (or in `env` itself).
+ */
+export function withGitCeilingForCwd(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (process.env.GIT_CEILING_DIRECTORIES !== undefined) return env
+  if (env.GIT_CEILING_DIRECTORIES !== undefined) return env
+  const ceiling = gitCeilingForCwd(cwd)
+  if (ceiling === undefined) return env
+  return { ...env, GIT_CEILING_DIRECTORIES: ceiling }
+}
+
 // Carry `entries` through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`.
 export function withNeutralConfig(env: NodeJS.ProcessEnv, entries: readonly GitConfigEntry[]): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env }
@@ -471,7 +513,8 @@ function isTreeId(value: unknown): value is string {
 // Whether `cwd` is inside a git work tree.
 export async function isGitWorkTree(cwd: string, signal?: AbortSignal): Promise<boolean> {
   if (typeof cwd !== 'string' || cwd.length === 0) return false
-  return (await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, cleanGitEnv(), signal)) === 'true'
+  const env = withGitCeilingForCwd(cwd, cleanGitEnv())
+  return (await gitStdout(['rev-parse', '--is-inside-work-tree'], cwd, env, signal)) === 'true'
 }
 
 // What `git rev-parse --show-toplevel` actually said about a directory.
@@ -488,7 +531,8 @@ const NOT_A_REPO_MESSAGES = [/not a git repository/i, /must be run in a work tre
 // (or a plain `rev-parse` failure), an aborted probe, or a real git error.
 export async function inspectGitRepoRoot(cwd: string, signal?: AbortSignal): Promise<GitRepoInspection> {
   if (typeof cwd !== 'string' || cwd.length === 0) return { kind: 'not-repo' }
-  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, cleanGitEnv(), signal === undefined ? {} : { signal })
+  const env = withGitCeilingForCwd(cwd, cleanGitEnv())
+  const result = await gitChecked(['rev-parse', '--show-toplevel'], cwd, env, signal === undefined ? {} : { signal })
   if (result.aborted === true || isAborted(signal)) return { kind: 'aborted' }
   if (result.ok) {
     const root = result.stdout.trim()
@@ -576,6 +620,52 @@ async function seedTemporaryIndex(root: string, indexPath: string, env: NodeJS.P
   await gitChecked(['read-tree', 'HEAD'], root, env, signal === undefined ? {} : { signal })
 }
 
+/**
+ * Untracked nested git repositories under `root` whose HEAD is unborn (no valid commit), so
+ * `git add -A` exits 128 with `does not have a commit checked out`. Only invoked on that
+ * failure path: the happy path pays no extra tree walk.
+ */
+async function unbornNestedRepoPaths(root: string, addFailure: GitRunCode, signal?: AbortSignal): Promise<string[]> {
+  const runOptions = signal === undefined ? {} : { signal }
+  const candidates = new Set<string>()
+  const addCandidate = (raw: string | undefined): void => {
+    if (raw === undefined) return
+    const rel = raw.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (rel.length === 0 || rel.startsWith('/') || rel.split('/').includes('..')) return
+    candidates.add(rel)
+  }
+  // Paths named in the add failure itself (the most precise answer, even when a whole
+  // untracked parent directory would hide the nested repo in `git status`).
+  for (const match of addFailure.stderr.matchAll(/'([^'\n]+)' does not have a commit checked out/g)) {
+    addCandidate(match[1])
+  }
+  for (const match of addFailure.stderr.matchAll(/unable to index file '([^'\n]+)'/g)) {
+    addCandidate(match[1])
+  }
+  // Untracked directories from status cover any failure wording that does not name paths.
+  const status = await gitChecked(
+    ['status', '--porcelain=v1', '-z', '--untracked-files=normal'],
+    root,
+    cleanGitEnv(),
+    runOptions,
+  )
+  if (status.ok) {
+    for (const entry of status.stdout.split('\0')) {
+      if (entry.length < 4 || entry.slice(0, 2) !== '??') continue
+      const rawPath = entry.slice(3)
+      if (rawPath.endsWith('/')) addCandidate(rawPath)
+    }
+  }
+  const out: string[] = []
+  for (const rel of [...candidates].sort()) {
+    const absolute = join(root, rel)
+    if (lstatOrUndefined(join(absolute, '.git')) === undefined) continue
+    const head = await gitChecked(['rev-parse', '--verify', '--quiet', 'HEAD'], absolute, cleanGitEnv(), runOptions)
+    if (!head.ok) out.push(rel)
+  }
+  return out
+}
+
 // Snapshot the working tree at `cwd`: `git add -A` + `git write-tree` through a temporary index,
 // leaving the user's own `.git/index` untouched.
 export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions = {}): Promise<SnapshotResult> {
@@ -599,8 +689,22 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     const env = cleanGitEnv({ indexPath })
     await seedTemporaryIndex(root, indexPath, env, signal)
     if (isAborted(signal)) return abortedSnapshot()
-    const added = await gitChecked(['add', '-A'], root, env, runOptions)
+    let added = await gitChecked(['add', '-A'], root, env, runOptions)
     if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
+    if (!added.ok && /does not have a commit checked out/i.test(added.stderr)) {
+      const unborn = await unbornNestedRepoPaths(root, added, signal)
+      if (isAborted(signal)) return abortedSnapshot()
+      if (unborn.length > 0) {
+        // Re-seed the temporary index from the repository's real index before retrying, so
+        // a partially populated index from the failed add cannot leak into the snapshot.
+        try { rmSync(indexPath, { force: true }) } catch { /* best effort */ }
+        await seedTemporaryIndex(root, indexPath, env, signal)
+        if (isAborted(signal)) return abortedSnapshot()
+        const exclusions = unborn.map(rel => `:(exclude)${rel}`)
+        added = await gitChecked(['add', '-A', '--', ...exclusions], root, env, runOptions)
+        if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
+      }
+    }
     if (!added.ok) return { ok: false, error: gitStepError('git add -A', added) }
     const wrote = await gitChecked(['write-tree'], root, env, runOptions)
     if (wrote.aborted === true || isAborted(signal)) return abortedSnapshot()

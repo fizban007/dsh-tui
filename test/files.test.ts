@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -145,5 +145,27 @@ describe('listWorkspaceFiles (bounded, cached workspace scan)', () => {
     expect(paths(shallow)).not.toContain('src/app.ts')
     // a directory that does not exist yields no files instead of throwing
     expect(listWorkspaceFiles(join(root, 'nope'))).toEqual([])
+  })
+
+  it('skips .git regular files from linked worktrees and submodules', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-files-worktree-'))
+    try {
+      // A linked worktree's `.git` is a regular file, not a directory; a root `.git` file
+      // and an uppercase alias must be skipped before the directory/file split too.
+      writeFileSync(join(root, '.git'), 'gitdir: /tmp/main/.git/worktrees/root\n')
+      mkdirSync(join(root, 'wt-c'))
+      writeFileSync(join(root, 'wt-c', '.git'), 'gitdir: /tmp/main/.git/worktrees/wt-c\n')
+      writeFileSync(join(root, 'wt-c', '.GIT'), 'gitdir: /tmp/main/.git/worktrees/upper\n')
+      writeFileSync(join(root, 'wt-c', 'app.ts'), 'export {}\n')
+      const listed = paths(listWorkspaceFiles(root))
+      expect(listed).toContain('wt-c')
+      expect(listed).toContain('wt-c/app.ts')
+      expect(listed).not.toContain('.git')
+      expect(listed).not.toContain('wt-c/.git')
+      expect(listed).not.toContain('wt-c/.GIT')
+      expect(listed.some(path => path.toLowerCase().endsWith('/.git'))).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
