@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   captureBaselineCheckpoint,
@@ -70,6 +70,16 @@ function gitRepo(): string {
   git(dir, 'add', '-A')
   git(dir, 'commit', '-qm', 'init')
   return dir
+}
+
+/** The real git executable on PATH (before a test prepends a PATH shim). */
+function findRealGit(): string {
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (dir.length === 0) continue
+    const candidate = join(dir, 'git')
+    if (existsSync(candidate)) return candidate
+  }
+  throw new Error('git executable not found on PATH')
 }
 
 /** Create a nested git repository at `dir` with one commit; returns its HEAD SHA. */
@@ -389,15 +399,16 @@ describe('why a turn has no checkpoint (audit B15)', () => {
     expect(loadCheckpoints('s-cap', env)).toHaveLength(MAX_CHECKPOINTS_PER_SESSION)
   })
   it('records a failed capture inside a git work tree and names its error', async () => {
-    // A real failure — the repository's index is unreadable, so the snapshot's
-    // `git add -A` fails — as opposed to a plain directory, which is skipped silently.
+    // A real failure — the repository's index is corrupt, so the snapshot's fail-closed
+    // `git ls-files` pre-check fails — as opposed to a plain directory, which is skipped silently.
     const repo = gitRepo()
     writeFileSync(join(repo, '.git', 'index'), 'not a git index', 'utf8')
     const { env } = stateEnv()
     const failed = await captureTurnCheckpoint({ sessionId: 's-fail', turn: 2, cwd: repo, env })
     expect(failed.ok).toBe(false)
     expect(failed.skipped).toBeUndefined()
-    expect(failed.error).toMatch(/^git add -A: /)
+    expect(failed.error).toMatch(/could not inspect nested gitlink filters: /)
+    expect(failed.error).toMatch(/index/i)
     expect(checkpointMissReason('s-fail', 2, env)).toEqual({ reason: 'capture-failed', error: failed.error })
     expect(captureFailureFor('s-fail', 2, env)).toMatchObject({ turn: 2 })
     // Turn 1 was never attempted: that is the ordinary "not recorded" case.
@@ -679,6 +690,61 @@ describe('nested gitlink and LFS repo-local filters (audit follow-up)', () => {
     expect(withoutIndex.ok).toBe(false)
     expect(withoutIndex.error).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
     expect(existsSync(marker)).toBe(false)
+  })
+
+  it('fails closed on a corrupt nested .git/index without running git add -A or a planted filter', async () => {
+    const repo = gitRepo()
+    const nested = join(repo, 'sub')
+    nestedGitRepo(nested)
+    commitGitlink(repo, 'sub')
+    writeFileSync(join(nested, '.git', 'index'), 'not a git index', 'utf8')
+
+    const filterMarker = join(tempDir('dsh-tui-checkpoint-nested-corrupt-marker-'), 'ran')
+    const gitLog = join(tempDir('dsh-tui-checkpoint-nested-corrupt-log-'), 'git.log')
+    const shimDir = tempDir('dsh-tui-checkpoint-nested-corrupt-shim-')
+    const realGit = findRealGit()
+    // The guard accepts this exact stock git-lfs command; if `git add -A` ever ran with the
+    // matching attribute, the planted filter would execute and touch the marker.
+    git(repo, 'config', 'filter.evil.clean', 'git-lfs clean -- %f')
+    writeFileSync(join(repo, '.gitattributes'), 'a.txt filter=evil\n', 'utf8')
+    writeFileSync(
+      join(shimDir, 'git'),
+      '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$DSH_TEST_GIT_LOG"\nexec "$DSH_TEST_REAL_GIT" "$@"\n',
+      { encoding: 'utf8', mode: 0o755 },
+    )
+    chmodSync(join(shimDir, 'git'), 0o755)
+    writeFileSync(
+      join(shimDir, 'git-lfs'),
+      '#!/bin/sh\ntouch "$DSH_TEST_FILTER_MARKER"\ncat\n',
+      { encoding: 'utf8', mode: 0o755 },
+    )
+    chmodSync(join(shimDir, 'git-lfs'), 0o755)
+
+    const previous = {
+      PATH: process.env.PATH,
+      DSH_TEST_GIT_LOG: process.env.DSH_TEST_GIT_LOG,
+      DSH_TEST_REAL_GIT: process.env.DSH_TEST_REAL_GIT,
+      DSH_TEST_FILTER_MARKER: process.env.DSH_TEST_FILTER_MARKER,
+    }
+    process.env.PATH = `${shimDir}${delimiter}${previous.PATH ?? ''}`
+    process.env.DSH_TEST_GIT_LOG = gitLog
+    process.env.DSH_TEST_REAL_GIT = realGit
+    process.env.DSH_TEST_FILTER_MARKER = filterMarker
+    try {
+      const snap = await snapshotWorkingTree(repo)
+      expect(snap.ok).toBe(false)
+      expect(snap.error).toMatch(/could not inspect nested gitlink filters: /)
+      expect(snap.error).toMatch(/index/i)
+      expect(existsSync(filterMarker)).toBe(false)
+      const invocations = existsSync(gitLog) ? readFileSync(gitLog, 'utf8') : ''
+      expect(invocations).toContain('ls-files')
+      expect(invocations).not.toContain('add -A')
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
   })
 
   it('refuses a repo-local filter in a depth-2 nested gitlink', async () => {

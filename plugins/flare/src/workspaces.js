@@ -2614,6 +2614,9 @@ async function validateFreshRootGitConfig(upperRootGit, repoRoot) {
       }
       extensions.set(name, value);
     }
+    if (extensions.size > 0 && formatVersion !== '1') {
+      return fail('extensions.* requires core.repositoryformatversion = 1 in .git/config');
+    }
   }
   return { ok: true, config: freshRootGitConfig(formatVersion, extensions) };
 }

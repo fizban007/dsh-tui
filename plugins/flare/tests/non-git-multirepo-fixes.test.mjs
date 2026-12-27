@@ -433,6 +433,31 @@ test('fresh git init fails closed on an unrecognized extensions key in upper .gi
   }
 });
 
+test('fresh git init fails closed when extensions are combined with repositoryformatversion 0', async (t) => {
+  const repo = await tempDir('flare-plain-git-extension-version-mismatch-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      `git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init && printf '\\n[extensions]\\n\\tobjectformat = sha1\\n' >> .git/config`,
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(applied.unpreserved, true);
+    assert.deepEqual(applied.modified_paths, [], 'no regular working-tree file lands on a malformed fresh repo config');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/config');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /extensions\.\* requires core\.repositoryformatversion = 1/);
+    await assert.rejects(fs.lstat(path.join(repo, '.git')), { code: 'ENOENT' });
+    await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('fresh git init fails closed on .git/modules and .git/commondir entries', async (t) => {
   for (const scenario of [
     { entry: '.git/modules', create: 'mkdir -p .git/modules' },

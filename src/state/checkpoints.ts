@@ -878,17 +878,7 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     // still caught, and a nested repository's file filters never get to run.
     const filterCheck = await checkRepoLocalGitFilters(root, process.env, { ...runOptions, indexPath })
     if (filterCheck.aborted === true || isAborted(signal)) return abortedSnapshot()
-    if (!filterCheck.ok) {
-      // An index-listing failure (e.g. a corrupt `.git/index` copied into the temporary
-      // index) is still fail-closed; surface `git add -A`'s own error when it fails too, so
-      // the capture names the real index failure rather than an internal pre-check.
-      if (filterCheck.error?.startsWith('could not inspect nested gitlink filters:') === true) {
-        const failedAdd = await gitChecked(['add', '-A'], root, env, runOptions)
-        if (failedAdd.aborted === true || isAborted(signal)) return abortedSnapshot()
-        if (!failedAdd.ok) return { ok: false, error: gitStepError('git add -A', failedAdd) }
-      }
-      return { ok: false, error: filterCheck.error ?? 'untrusted repo-local git filter' }
-    }
+    if (!filterCheck.ok) return { ok: false, error: filterCheck.error ?? 'untrusted repo-local git filter' }
     let added = await gitChecked(['add', '-A'], root, env, runOptions)
     if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!added.ok && /does not have a commit checked out/i.test(added.stderr)) {
@@ -1463,7 +1453,7 @@ function listFilesUnder(dir: string, relDir: string, out: string[]): void {
 
 // Paths of `tree` whose working-tree entry differs from it (against the temporary index).
 async function changedFromTree(root: string, tree: string, env: NodeJS.ProcessEnv): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
-  const result = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree], root, env)
+  const result = await gitChecked(['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--name-only', '-z', tree], root, env)
   if (!result.ok) {
     return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, result, 'git diff failed') }
   }
@@ -1525,7 +1515,7 @@ async function restoreHazards(root: string, tree: string, target: readonly strin
   const overwritten = atRisk.filter(rel => targetSet.has(rel))
   let differing: string[] = []
   if (overwritten.length > 0) {
-    const compared = await gitChecked(['--literal-pathspecs', 'diff', '--name-only', '-z', tree, '--', ...overwritten], root, env)
+    const compared = await gitChecked(['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--name-only', '-z', tree, '--', ...overwritten], root, env)
     if (!compared.ok) return { ok: false, error: gitStepError(`could not compare the working tree with tree ${tree}`, compared, 'git diff failed') }
     differing = compared.stdout.split('\0').filter(entry => entry.length > 0)
   }
