@@ -567,11 +567,15 @@ export interface RepoLocalGitFilterOptions extends GitRunOptions {
 /** Maximum depth of checked-out `160000` gitlinks inspected for repo-local filters. */
 export const MAX_GITLINK_FILTER_DEPTH = 4
 
-/** Exact stock git-lfs commands trusted in repo-local `filter.*` configuration. */
-const STOCK_GIT_LFS_FILTERS = new Map([
-  ['clean', 'git-lfs clean -- %f'],
-  ['smudge', 'git-lfs smudge -- %f'],
-  ['process', 'git-lfs filter-process'],
+/**
+ * Exact stock git-lfs commands trusted in repo-local `filter.*` configuration, including
+ * the `--skip-smudge` variants written by `git lfs install --local --skip-smudge`
+ * (`smudge = git-lfs smudge --skip -- %f`, `process = git-lfs filter-process --skip`).
+ */
+const STOCK_GIT_LFS_FILTERS = new Map<string, readonly string[]>([
+  ['clean', ['git-lfs clean -- %f']],
+  ['smudge', ['git-lfs smudge -- %f', 'git-lfs smudge --skip -- %f']],
+  ['process', ['git-lfs filter-process', 'git-lfs filter-process --skip']],
 ])
 
 /** Whether a lowercase repo-local `lfs.*` config key can execute a command or extension. */
@@ -623,9 +627,10 @@ async function checkRepoLocalFilterConfig(
     const lowerKey = key.toLowerCase()
     if (lowerKey.startsWith('filter.')) {
       const variable = key.slice(key.lastIndexOf('.') + 1).toLowerCase()
-      // `required` is boolean metadata and never executes; stock git-lfs commands are safe.
+      // `required` is boolean metadata and never executes; exact stock git-lfs commands
+      // (including the `--skip-smudge` variants) are safe.
       if (variable === 'required') continue
-      if (STOCK_GIT_LFS_FILTERS.get(variable) === value.trim()) continue
+      if (STOCK_GIT_LFS_FILTERS.get(variable)?.includes(value.trim()) === true) continue
       return { ok: false, error: `untrusted repo-local git filter (${key}) configured in .git/config` }
     }
     if (lowerKey.startsWith('lfs.')) {

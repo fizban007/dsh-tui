@@ -1050,7 +1050,13 @@ export async function runExec(options: ExecOptions): Promise<number> {
   }
 
   if (options.worktree !== undefined) {
-    scope.say(`exec: worktree ${options.worktree.reused ? 'reused' : 'created'} ${options.worktree.path} (branch ${options.worktree.branch})`)
+    const info = options.worktree
+    const details = [
+      `branch ${info.branch}`,
+      ...(info.reused && info.ignoredRef !== undefined ? [`--worktree-ref ${info.ignoredRef} ignored`] : []),
+      ...(!info.reused && info.startPoint !== undefined && info.startPoint !== 'HEAD' ? [`from ${info.startPoint}`] : []),
+    ]
+    scope.say(`exec: worktree ${info.reused ? 'reused' : 'created'} ${info.path} (${details.join('; ')})`)
   }
 
   let outcome: ExecOutcome

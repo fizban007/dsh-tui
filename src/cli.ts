@@ -25,18 +25,21 @@ const USAGE = `dst — a small, terminal-native TUI for the DeepSeek Harness
 
 Usage:
   dst [tui] [-w [name]] [options]      interactive UI
+  dst tui [--] <prompt...> [options]   interactive UI with an initial prompt
+  dst -i <prompt> [options]            interactive UI with an initial prompt
   dst probe [options]                 connect, report route/capabilities/diagnostics, exit
   dst raw [options] <prompt...>       send one prompt and print raw notifications
   dst exec [options] [prompt...]      headless one-shot: final answer on stdout, diagnostics on stderr
   dst doctor [--json]                 offline environment, profile and terminal diagnostics
   dst setup [options]                 install the dsh-tui and flare profiles into DSH_HOME
   dst update [options]                upgrade dsh-tui to the latest release
+  dst completions <bash|zsh|fish>     print a shell completion script for dst and dsh-tui
 
 Options:
   -p, --profile <name>  launch profile (configured [profiles.<name>] or ad-hoc dsh profile; order: this flag, $DSH_TUI_PROFILE, config default, dsh-tui)
   --provider <name>     override provider route
-  --model <name>        override model
-  --effort <name>       override reasoning effort
+  -m, --model <name>    override model
+  -e, --effort <name>   override reasoning effort
   --cwd <dir>           workspace directory (default: current directory)
   --repo <dir>          alias for --cwd (not with dst update, which uses --repo as a URL)
   --add-dir <dir>       grant an extra writable directory to the sandbox (repeatable)
@@ -48,13 +51,18 @@ Options:
   --allow-truncated     raw: exit 0 when the answer was truncated (length/max-tokens)
   --overlay             print the generated overlay
   --inline              use the inline scrollback UI instead of the fullscreen TUI
+  --fullscreen          use the fullscreen TUI (default; cannot be combined with --inline)
   -c, --continue        continue the most recent session in this directory
   --resume [id|title]   resume a session by id or title; with no argument, open the resume picker
   --fork [id|title]     fork a stored session at startup and resume the child (bare forks the newest
                         session in this directory; with --resume [id|title], forks that session)
+  -i, --initial-prompt <prompt>  start the interactive UI with an initial prompt (dispatched after
+                        --resume/-c/--fork startup selection; not with a positional tui prompt)
   -w, --worktree [name] run in a git worktree under $XDG_STATE_HOME/dsh-tui/worktrees/<repo>/<name>
                         (branch dst/<name>; reuses an existing worktree, never deletes it; a
                         name is generated when omitted; use -- before a prompt if omitting it)
+  --worktree-ref <ref>  base ref/start point for a newly created worktree (requires -w/--worktree;
+                        ignored safely when an existing worktree is reused)
   -V, --version         print the version
   --help                show this help
 
@@ -90,6 +98,7 @@ Exec options (dst exec):
   --tools <list>        allow only these tools (comma-separated, repeatable; requires the bridge)
   --disallowed-tools <list>  deny these tools (comma-separated, repeatable; requires the bridge)
   -w, --worktree [name] run in a git worktree (branch dst/<name>; generated when omitted)
+  --worktree-ref <ref>  base ref for a newly created worktree (requires -w/--worktree)
   --timeout <duration>  cancel the turn after 30s / 2m / 5000ms / plain seconds (exit 124)
   --verbose             stream tool and reasoning progress to stderr
   --show-thinking       stream reasoning to stderr
@@ -211,15 +220,16 @@ export function resolveCwdFlag(values: CwdFlagValues, command: string, env: Node
 }
 
 /** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
-const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update', 'doctor'])
+const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update', 'doctor', 'completions'])
 
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
-  '-p', '--profile', '--provider', '--model', '--effort', '--cwd', '--dsh-home',
+  '-p', '--profile', '--provider', '-m', '--model', '-e', '--effort', '--cwd', '--dsh-home',
   '--url', '--flare-url', '--only', '--ref', '--repo',
   '--add-dir', '--max-tokens', '--max-turns', '--tools', '--disallowed-tools',
   '--prompt-file', '--image', '--permission', '--timeout', '--output-format',
   '--output-schema', '--output-lark',
+  '-i', '--initial-prompt', '--worktree-ref',
 ])
 
 /**
@@ -227,7 +237,7 @@ const VALUE_FLAGS = new Set([
  * --yes` is a scripted invocation, not a prompt that mentions `--yes`.
  */
 const BOOLEAN_FLAGS = new Set([
-  '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline',
+  '--stock', '--json', '--yes', '--overlay', '--help', '-V', '--version', '--inline', '--fullscreen',
   '-c', '--continue', '--allow-unsafe', '--no-agents-md', '--force', '--check',
   '--allow-truncated', '--allow-denied', '--verbose', '--show-thinking', '--print-session-id',
   '--include-deltas', '--output-json',
@@ -237,8 +247,8 @@ const BOOLEAN_FLAGS = new Set([
 const CLI_OPTIONS = {
   profile: { type: 'string', short: 'p' },
   provider: { type: 'string' },
-  model: { type: 'string' },
-  effort: { type: 'string' },
+  model: { type: 'string', short: 'm' },
+  effort: { type: 'string', short: 'e' },
   cwd: { type: 'string' },
   'dsh-home': { type: 'string' },
   stock: { type: 'boolean', default: false },
@@ -249,7 +259,10 @@ const CLI_OPTIONS = {
   help: { type: 'boolean', default: false },
   version: { type: 'boolean', short: 'V', default: false },
   inline: { type: 'boolean', default: false },
+  fullscreen: { type: 'boolean', default: false },
   continue: { type: 'boolean', short: 'c', default: false },
+  'initial-prompt': { type: 'string', short: 'i' },
+  'worktree-ref': { type: 'string' },
   'allow-unsafe': { type: 'boolean', default: false },
   'no-agents-md': { type: 'boolean', default: false },
   url: { type: 'string' },
@@ -556,6 +569,13 @@ export function parseCliArgs(argv: string[]) {
     allowPositionals: true,
     options: CLI_OPTIONS,
   })
+  const worktreeRef = typeof parsed.values['worktree-ref'] === 'string' ? parsed.values['worktree-ref'] : undefined
+  const worktreeSelection = worktree.worktree === undefined
+    ? undefined
+    : {
+        ...worktree.worktree,
+        ...(worktreeRef === undefined ? {} : { ref: worktreeRef }),
+      }
   return {
     values: parsed.values,
     positionals: [...parsed.positionals, ...prompt],
@@ -563,8 +583,42 @@ export function parseCliArgs(argv: string[]) {
     ...(fork.forkRequested
       ? { fork: fork.forkTarget === undefined ? {} : { target: fork.forkTarget } }
       : {}),
-    ...(worktree.worktree === undefined ? {} : { worktree: worktree.worktree }),
+    ...(worktreeSelection === undefined ? {} : { worktree: worktreeSelection }),
   }
+}
+
+/**
+ * Resolve the interactive initial prompt from `-i/--initial-prompt` or positional words
+ * after an explicit `tui` subcommand.
+ *
+ * Bare `dst <typo>` stays an unknown-command error: positional words only name a prompt
+ * after the explicit `tui` subcommand (`dst tui fix the tests`, `dst tui -- "fix the tests"`),
+ * joined with single spaces. `-i`/`--initial-prompt` is interactive-UI only and cannot be
+ * combined with a positional `tui` prompt; a blank prompt is rejected.
+ */
+export function resolveInitialPrompt(
+  command: string,
+  positionals: readonly string[],
+  flagValue: string | undefined,
+): string | undefined {
+  if (flagValue !== undefined && command !== 'tui') {
+    throw new Error('-i/--initial-prompt is supported only for the interactive UI (dst -i <prompt> or dst tui <prompt>)')
+  }
+  const tuiWords = command === 'tui' ? positionals.slice(1) : []
+  if (flagValue !== undefined && tuiWords.length > 0) {
+    throw new Error('choose either -i/--initial-prompt or a positional prompt after "dst tui" (not both)')
+  }
+  if (flagValue !== undefined) {
+    const prompt = flagValue.trim()
+    if (prompt.length === 0) throw new Error('-i/--initial-prompt needs a non-empty prompt')
+    return prompt
+  }
+  if (command === 'tui' && tuiWords.length > 0) {
+    const prompt = tuiWords.join(' ').trim()
+    if (prompt.length === 0) throw new Error('dst tui needs a non-empty prompt')
+    return prompt
+  }
+  return undefined
 }
 
 /**
@@ -661,7 +715,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0
   }
   if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
-    && command !== 'setup' && command !== 'update' && command !== 'doctor') {
+    && command !== 'setup' && command !== 'update' && command !== 'doctor' && command !== 'completions') {
     console.error(`unknown command "${redactCliError(command)}"\n\n${USAGE}`)
     return 2
   }
@@ -681,11 +735,42 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
     return 2
   }
-  if (worktreeFlag !== undefined && (command === 'setup' || command === 'update' || command === 'doctor')) {
+  const worktreeRef = typeof values['worktree-ref'] === 'string' ? values['worktree-ref'] : worktreeFlag?.ref
+  if (worktreeRef !== undefined && worktreeFlag === undefined) {
+    return usageFail('--worktree-ref requires -w/--worktree (choose the worktree and its base ref together)')
+  }
+  if (worktreeFlag !== undefined
+    && (command === 'setup' || command === 'update' || command === 'doctor' || command === 'completions')) {
     return usageFail('-w/--worktree is supported only for the interactive UI and profile commands (tui, exec, probe, raw)')
   }
   if (forkRequested && command !== 'tui') {
     return usageFail('--fork is supported only for the interactive UI (dst --fork [id|title])')
+  }
+  let initialPrompt: string | undefined
+  try {
+    initialPrompt = resolveInitialPrompt(
+      command,
+      positionals,
+      typeof values['initial-prompt'] === 'string' ? values['initial-prompt'] : undefined,
+    )
+  } catch (error) {
+    return usageFail(error instanceof Error ? error.message : String(error))
+  }
+  if (values.inline === true && values.fullscreen === true) {
+    return usageFail('choose either --inline or --fullscreen')
+  }
+  if (command === 'completions') {
+    if (positionals.length > 2) {
+      return usageFail('completions takes one shell: dst completions <bash|zsh|fish>')
+    }
+    const { runCompletions } = await import('./commands/completions.js')
+    try {
+      return runCompletions({
+        ...(positionals[1] === undefined ? {} : { shell: positionals[1] }),
+      })
+    } catch (error) {
+      return usageFail(`${error instanceof Error ? error.message : String(error)}\nUsage: dst completions <bash|zsh|fish>`)
+    }
   }
   if (command === 'setup') {
     // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
@@ -770,7 +855,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const { resolveWorktree, WorktreeError } = await import('./core/worktree.js')
     try {
       const baseCwd = resolve(expandHome(cwd ?? process.cwd(), process.env))
-      worktree = await resolveWorktree(baseCwd, worktreeFlag.name === undefined ? {} : { name: worktreeFlag.name })
+      const selection: import('./core/worktree.js').WorktreeSelection = {
+        ...(worktreeFlag.name === undefined ? {} : { name: worktreeFlag.name }),
+        ...(worktreeRef === undefined ? {} : { ref: worktreeRef }),
+      }
+      worktree = await resolveWorktree(baseCwd, selection)
     } catch (error) {
       if (error instanceof WorktreeError) return usageFail(error.message)
       return usageFail(`worktree failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -1048,6 +1137,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(resume.resumePicker ? { resumePicker: true } : {}),
       ...(forkFlag === undefined ? {} : { fork: forkFlag }),
       ...(worktree === undefined ? {} : { worktree }),
+      ...(initialPrompt === undefined ? {} : { initialPrompt }),
     })
   } catch (error) {
     // `import('./tui.js')` (or anything before `runTui` took ownership) failed: abort and

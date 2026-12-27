@@ -1,6 +1,7 @@
 /**
  * Thin, zero-daemon git-worktree wrapper for `dst -w/--worktree [name]` and
- * `dst exec -w/--worktree [name]`.
+ * `dst exec -w/--worktree [name]`, with optional `--worktree-ref <ref>` as the start point
+ * of a newly created worktree.
  *
  * Worktrees live under `$XDG_STATE_HOME/dsh-tui/worktrees/<repoSlug>/<name>` on branch
  * `dst/<name>`. An existing registered worktree is reused; a branch or path collision is
@@ -40,6 +41,10 @@ export class WorktreeError extends Error {
 export interface WorktreeSelection {
   /** Explicit name, or undefined to generate a concise unique slug. */
   name?: string
+  /** Base ref/start point for a newly created worktree (validated; ignored on reuse). */
+  ref?: string
+  /** Alias for {@link ref}: the start point for a newly created worktree. */
+  startPoint?: string
 }
 
 export interface WorktreeInfo {
@@ -49,6 +54,12 @@ export interface WorktreeInfo {
   repoRoot: string
   /** True when an existing registered worktree was reused instead of created. */
   reused: boolean
+  /** Base ref the new branch started from (`HEAD` by default); absent when reused. */
+  startPoint?: string
+  /** Explicit base ref requested for a newly created worktree; absent when default/reused. */
+  ref?: string
+  /** Explicit base ref that was ignored because an existing worktree was reused. */
+  ignoredRef?: string
 }
 
 export interface ResolveWorktreeOptions {
@@ -74,6 +85,33 @@ export function validateWorktreeName(name: unknown): string {
     )
   }
   return name
+}
+
+/**
+ * Validate an explicit `--worktree-ref <ref>` before any `git` call: non-empty, no NUL or
+ * other control characters, and no leading `-` (so a flag-like ref can never be parsed as
+ * an option even before the `--` separator).
+ */
+export function validateWorktreeRef(ref: unknown): string {
+  if (typeof ref !== 'string' || ref.length === 0) {
+    throw new WorktreeError('worktree ref must not be empty')
+  }
+  if (ref.includes('\0')) {
+    throw new WorktreeError(`invalid worktree ref ${JSON.stringify(ref)}: NUL byte is not allowed`)
+  }
+  if (/[\x00-\x1f\x7f]/.test(ref)) {
+    throw new WorktreeError(`invalid worktree ref ${JSON.stringify(ref)}: control characters are not allowed`)
+  }
+  if (ref.trim().length === 0) {
+    throw new WorktreeError('worktree ref must not be empty')
+  }
+  if (/\s/.test(ref)) {
+    throw new WorktreeError(`invalid worktree ref ${JSON.stringify(ref)}: whitespace is not allowed`)
+  }
+  if (ref.startsWith('-')) {
+    throw new WorktreeError(`invalid worktree ref ${JSON.stringify(ref)}: must not start with "-"`)
+  }
+  return ref
 }
 
 function two(n: number): string {
@@ -234,6 +272,7 @@ interface AttemptResult {
 async function tryResolveName(
   repoRoot: string,
   name: string,
+  startPoint: string | undefined,
   env: NodeJS.ProcessEnv,
   options: { signal?: AbortSignal; timeoutMs: number },
 ): Promise<AttemptResult> {
@@ -265,6 +304,7 @@ async function tryResolveName(
         name,
         repoRoot,
         reused: true,
+        ...(startPoint === undefined ? {} : { ignoredRef: startPoint }),
       },
     }
   }
@@ -282,7 +322,10 @@ async function tryResolveName(
   } catch (error) {
     throw new WorktreeError(`cannot create worktree directory ${dirname(worktreePath)}: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const added = await runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD'], env, options)
+  // Place the validated start point after `--` so no ref (even `--foo`) can be parsed as an
+  // option; defaults to the repository's HEAD when `--worktree-ref` was not given.
+  const baseRef = startPoint ?? 'HEAD'
+  const added = await runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, '--', baseRef], env, options)
   if (added.aborted === true) throw new WorktreeError('worktree creation aborted')
   if (!added.ok) {
     throw new WorktreeError(`git worktree add failed for ${worktreePath} (branch ${branch}): ${gitDetail(added)}`)
@@ -291,7 +334,17 @@ async function tryResolveName(
   if (!afterState.exists || !afterState.directory) {
     throw new WorktreeError(`git worktree add reported success but ${worktreePath} is missing`)
   }
-  return { info: { path: worktreePath, branch, name, repoRoot, reused: false } }
+  return {
+    info: {
+      path: worktreePath,
+      branch,
+      name,
+      repoRoot,
+      reused: false,
+      startPoint: baseRef,
+      ...(startPoint === undefined ? {} : { ref: startPoint }),
+    },
+  }
 }
 
 /**
@@ -299,9 +352,12 @@ async function tryResolveName(
  *
  * - Not inside a git work tree: {@link WorktreeError}.
  * - Explicit invalid name: {@link WorktreeError} before touching git.
+ * - Explicit invalid `--worktree-ref` (`ref` / `startPoint`): {@link WorktreeError} before
+ *   touching git; a flag-like ref, NUL, control character or blank ref is rejected.
  * - Existing registered worktree at the state path: reused (`reused: true`).
  * - Branch `dst/<name>` already exists without a registered worktree: clear error/hint.
- * - Otherwise `git worktree add -b dst/<name> <path> HEAD`.
+ * - Otherwise `git worktree add -b dst/<name> <path> -- <ref|HEAD>`; a requested ref only
+ *   applies to creation and is reported as `ignoredRef` (never resetting the branch) on reuse.
  * - A generated name (no explicit name) retries up to five random slugs on collision.
  * - Never removes a worktree.
  */
@@ -315,6 +371,11 @@ export async function resolveWorktree(
   const timeoutMs = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : GIT_TIMEOUT_MS
   const explicitName = selection.name !== undefined
   if (explicitName) validateWorktreeName(selection.name)
+  if (selection.ref !== undefined && selection.startPoint !== undefined && selection.ref !== selection.startPoint) {
+    throw new WorktreeError('choose either ref or startPoint for the worktree base ref (they name the same start point)')
+  }
+  const requestedRef = selection.ref ?? selection.startPoint
+  const startPoint = requestedRef === undefined ? undefined : validateWorktreeRef(requestedRef)
 
   const isAborted = (): boolean => signal?.aborted === true
   if (isAborted()) throw new WorktreeError('worktree resolution aborted')
@@ -327,7 +388,7 @@ export async function resolveWorktree(
   const repoRoot = inspected.root
 
   if (explicitName) {
-    const result = await tryResolveName(repoRoot, selection.name as string, env, { ...(signal === undefined ? {} : { signal }), timeoutMs })
+    const result = await tryResolveName(repoRoot, selection.name as string, startPoint, env, { ...(signal === undefined ? {} : { signal }), timeoutMs })
     if (result.info !== undefined) return result.info
     throw new WorktreeError(`${result.collision ?? `cannot create worktree ${selection.name}`}; choose another name or delete the branch`)
   }
@@ -337,7 +398,7 @@ export async function resolveWorktree(
     const name = generateWorktreeName(options.now, attempt === 0 ? options.randomHex?.() : undefined)
     try {
       validateWorktreeName(name)
-      const result = await tryResolveName(repoRoot, name, env, { ...(signal === undefined ? {} : { signal }), timeoutMs })
+      const result = await tryResolveName(repoRoot, name, startPoint, env, { ...(signal === undefined ? {} : { signal }), timeoutMs })
       if (result.info !== undefined) {
         // A generated slug must be fresh: if its random path already names a registered
         // worktree, pick another slug rather than silently reusing it.

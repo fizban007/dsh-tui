@@ -16,7 +16,8 @@
  * when local `diff.submodule = diff` is configured. A narrow repo-local filter guard (shared
  * with snapshots/restores) rejects `local`/`worktree`-scope `filter.*` commands — including
  * `include.path` entries — outside `filter.<name>.required` and exact stock `git-lfs`
- * clean/smudge/filter-process commands, rejects `lfs.extension.*`/`lfs.customtransfer.*`/
+ * clean/smudge/filter-process commands (including the `--skip-smudge` variants), rejects
+ * `lfs.extension.*`/`lfs.customtransfer.*`/
  * `*.standalonetransferagent`, and recursively inspects checked-out `160000` gitlinks for
  * the same keys, while trusted `global`/`system` `git lfs` config is allowed. The diff calls
  * pass `--ignore-submodules=dirty` and `--submodule=short` so a moved submodule commit is

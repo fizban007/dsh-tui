@@ -910,3 +910,220 @@ describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
     }
   })
 })
+
+/**
+ * Interactive initial prompt (Piece #7): `-i/--initial-prompt` or `dst tui <prompt>`
+ * rides the connecting queue, dispatches only after the startup session selection
+ * (`--resume`/`-c`/`--fork`) completes, and is handed back as a draft (never submitted
+ * into the wrong session) when that selection fails.
+ */
+describe('interactive initial prompt dispatch (Piece #7)', () => {
+  it('dispatches the initial prompt once the connection attaches', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const run = runTui({
+      profile,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      initialPrompt: 'fix the failing tests',
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      expect(controller.getSnapshot().connecting).toBe(true)
+      const queries: Array<Record<string, any>> = []
+      const fake = makeFakeConnection({
+        'session/query': (params: any) => {
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { profile })
+      connection.resolve(fake.connection)
+      await waitFor(() => queries.length === 1)
+      expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'fix the failing tests' })
+      expect(controller.getSnapshot().items.some(item => item.kind === 'user')).toBe(true)
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('resumes --resume <id> before dispatching the initial prompt into that session', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const order: string[] = []
+    const resumes: unknown[] = []
+    const queries: Array<Record<string, any>> = []
+    const run = runTui({
+      profile,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      resumeSessionId: 'stored-session-id',
+      initialPrompt: 'continue the refactor',
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      const fake = makeFakeConnection({
+        'session/resume': (params: any) => {
+          order.push('resume')
+          resumes.push(params)
+          return {}
+        },
+        'session/history': () => ({ sessionId: 'stored-session-id', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+        'session/query': (params: any) => {
+          order.push('query')
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { profile })
+      connection.resolve(fake.connection)
+      await waitFor(() => queries.length === 1)
+      expect(resumes).toEqual([{ sessionId: 'stored-session-id' }])
+      expect(order).toEqual(['resume', 'query'])
+      expect(queries[0]).toMatchObject({ sessionId: 'stored-session-id' })
+      expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'continue the refactor' })
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('continues the latest session (-c) before dispatching the initial prompt', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const resumes: unknown[] = []
+    const queries: Array<Record<string, any>> = []
+    const run = runTui({
+      profile,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      continueSession: true,
+      initialPrompt: 'keep going',
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      const fake = makeFakeConnection({
+        'session/list': () => ({ sessions: [{ sessionId: 'latest-session', cwd: '/tmp', title: 'Latest' }] }),
+        'session/resume': (params: any) => {
+          resumes.push(params)
+          return {}
+        },
+        'session/history': () => ({ sessionId: 'latest-session', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+        'session/query': (params: any) => {
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { profile })
+      connection.resolve(fake.connection)
+      await waitFor(() => queries.length === 1)
+      expect(resumes).toEqual([{ sessionId: 'latest-session' }])
+      expect(queries[0]).toMatchObject({ sessionId: 'latest-session' })
+      expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'keep going' })
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('forks --fork before dispatching the initial prompt into the child session', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const forks: unknown[] = []
+    const resumes: unknown[] = []
+    const queries: Array<Record<string, any>> = []
+    const run = runTui({
+      profile,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      fork: { target: 'source-session' },
+      initialPrompt: 'continue on the child',
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      const fake = makeFakeConnection({
+        'session/fork': (params: any) => {
+          forks.push(params)
+          return { sessionId: 'child-fork-1', at: 12 }
+        },
+        'session/resume': (params: any) => {
+          resumes.push(params)
+          if (params.sessionId === 'child-fork-1') return {}
+          throw new Error('the original session was opened')
+        },
+        'session/history': () => ({ sessionId: 'child-fork-1', header: { cwd: '/tmp' }, total: 0, events: [], nextCursor: null }),
+        'session/query': (params: any) => {
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { profile, methods: ['session/fork', 'session/history', 'session/set-config', 'session/close', 'session/list'] })
+      connection.resolve(fake.connection)
+      await waitFor(() => queries.length === 1)
+      expect(forks).toEqual([{ sessionId: 'source-session' }])
+      expect(resumes).toEqual([{ sessionId: 'child-fork-1' }])
+      expect(queries[0]).toMatchObject({ sessionId: 'child-fork-1' })
+      expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'continue on the child' })
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+
+  it('hands the initial prompt back as a draft without submitting when the startup selection fails', async () => {
+    const restoreTty = stubTty()
+    const connection = deferred<Connection>()
+    const { mounts, renderApp } = fakeRenderApp()
+    const queries: unknown[] = []
+    const run = runTui({
+      profile,
+      mode: 'stock',
+      pendingConnection: connection.promise,
+      probeTheme: async () => 'dark',
+      renderApp,
+      resumeSessionId: 'missing-session',
+      initialPrompt: 'continue',
+    })
+    try {
+      await waitFor(() => mounts.length === 1)
+      const controller = mounts[0]!.controller
+      const fake = makeFakeConnection({
+        'session/resume': () => { throw new Error('missing') },
+        'session/query': (params: any) => {
+          queries.push(params)
+          return { kind: 'prompt', messageId: 'm1' }
+        },
+      }, { profile })
+      connection.resolve(fake.connection)
+      await waitFor(() => controller.getSnapshot().connecting !== true)
+      await tick()
+      expect(queries).toEqual([])
+      const state = controller.getSnapshot()
+      expect(state.restoredDraft).toBe('continue')
+      expect(state.queuedPrompts ?? []).toEqual([])
+      expect(state.items.some(item => item.kind === 'user')).toBe(false)
+      expect(state.items.some(item => item.kind === 'notice' && item.text.includes('resume failed: missing'))).toBe(true)
+      mounts[0]!.handle.unmount?.()
+      await expect(run).resolves.toBe(0)
+    } finally {
+      restoreTty()
+    }
+  })
+})

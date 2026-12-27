@@ -3,11 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { extractWorktree } from '../src/cli.js'
+import { extractWorktree, parseCliArgs } from '../src/cli.js'
 import {
   WorktreeError,
   generateWorktreeName,
   resolveWorktree,
+  validateWorktreeRef,
   validateWorktreeName,
   worktreeRepoSlug,
 } from '../src/core/worktree.js'
@@ -165,5 +166,102 @@ describe('resolveWorktree against real git repositories (Piece #10)', () => {
     expect(info.repoRoot).toBe(realpathSync(repo))
     expect(basename(info.path)).toBe('nested')
     expect(git(info.path, 'branch', '--show-current')).toBe('dst/nested')
+  })
+})
+
+describe('--worktree-ref start point (Piece #7)', () => {
+  it('validates explicit refs strictly before touching git', async () => {
+    for (const ref of ['main', 'v1.0.0', 'origin/feature', 'HEAD~1', '0123abcd']) {
+      expect(validateWorktreeRef(ref)).toBe(ref)
+    }
+    for (const bad of ['', '   ', '--evil', '-bad', 'a b', 'a\0b', 'a\nb', 'tab\tref', undefined, 42]) {
+      expect(() => validateWorktreeRef(bad), JSON.stringify(bad)).toThrow(WorktreeError)
+    }
+    const { root, env } = initRepo()
+    const plain = join(root, 'plain')
+    mkdirSync(plain)
+    // The invalid ref is rejected before `git rev-parse` would report `not inside a work tree`.
+    await expect(resolveWorktree(plain, { name: 'ci', ref: '--evil' }, { env }))
+      .rejects.toThrow(/invalid worktree ref/)
+    await expect(resolveWorktree(plain, { name: 'ci', ref: 'bad\0ref' }, { env }))
+      .rejects.toThrow(/NUL byte is not allowed/)
+    await expect(resolveWorktree(plain, { name: 'ci', ref: '' }, { env }))
+      .rejects.toThrow(/worktree ref must not be empty/)
+  })
+
+  it('parses --worktree-ref with -w/--worktree through parseCliArgs', () => {
+    expect(parseCliArgs(['-w', 'ci', '--worktree-ref', 'main']).worktree).toEqual({ name: 'ci', ref: 'main' })
+    expect(parseCliArgs(['--worktree', 'ci', '--worktree-ref=origin/main']).worktree)
+      .toEqual({ name: 'ci', ref: 'origin/main' })
+    expect(parseCliArgs(['-w', '--worktree-ref', 'main']).worktree).toEqual({ ref: 'main' })
+    const exec = parseCliArgs(['exec', '-w', 'ci', '--worktree-ref', 'main', 'fix', 'it'])
+    expect(exec.positionals).toEqual(['exec', 'fix', 'it'])
+    expect(exec.worktree).toEqual({ name: 'ci', ref: 'main' })
+    expect(extractWorktree(['-w', 'ci', '--worktree-ref', 'main']))
+      .toEqual({ args: ['--worktree-ref', 'main'], worktree: { name: 'ci' } })
+  })
+
+  it('creates a new worktree off a branch, tag or commit ref', async () => {
+    for (const kind of ['branch', 'tag', 'commit'] as const) {
+      const { repo, env } = initRepo()
+      git(repo, 'checkout', '-q', '-b', 'feature')
+      writeFileSync(join(repo, 'feature.txt'), 'feature work\n')
+      git(repo, 'add', 'feature.txt')
+      git(repo, 'commit', '-q', '-m', 'feature commit')
+      const featureSha = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'checkout', '-q', 'main')
+      const mainSha = git(repo, 'rev-parse', 'HEAD')
+      expect(featureSha).not.toBe(mainSha)
+      let ref: string
+      if (kind === 'branch') {
+        ref = 'feature'
+      } else if (kind === 'tag') {
+        git(repo, 'tag', 'v-feature', featureSha)
+        ref = 'v-feature'
+      } else {
+        ref = featureSha
+      }
+      const info = await resolveWorktree(repo, { name: `from-${kind}`, ref }, { env })
+      expect(info).toMatchObject({ reused: false, startPoint: ref, ref })
+      expect(git(info.path, 'rev-parse', 'HEAD')).toBe(featureSha)
+      expect(git(info.path, 'rev-parse', 'HEAD')).not.toBe(mainSha)
+      expect(git(info.path, 'branch', '--show-current')).toBe(`dst/from-${kind}`)
+      expect(readFileSync(join(info.path, 'feature.txt'), 'utf8')).toBe('feature work\n')
+    }
+
+    // `startPoint` is accepted as an alias for `ref`.
+    const { repo, env } = initRepo()
+    git(repo, 'branch', 'feature')
+    const alias = await resolveWorktree(repo, { name: 'alias', startPoint: 'feature' }, { env })
+    expect(alias.startPoint).toBe('feature')
+    expect(git(alias.path, 'branch', '--show-current')).toBe('dst/alias')
+  })
+
+  it('reuses an existing worktree without resetting its branch when --worktree-ref is given', async () => {
+    const { repo, env } = initRepo()
+    git(repo, 'checkout', '-q', '-b', 'feature')
+    writeFileSync(join(repo, 'feature.txt'), 'feature\n')
+    git(repo, 'add', 'feature.txt')
+    git(repo, 'commit', '-q', '-m', 'feature commit')
+    const featureSha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'checkout', '-q', 'main')
+    const mainSha = git(repo, 'rev-parse', 'main')
+    expect(featureSha).not.toBe(mainSha)
+
+    const first = await resolveWorktree(repo, { name: 'keep', ref: 'feature' }, { env })
+    expect(git(first.path, 'rev-parse', 'HEAD')).toBe(featureSha)
+    writeFileSync(join(first.path, 'local.txt'), 'local edit\n')
+    git(first.path, 'add', 'local.txt')
+    git(first.path, 'commit', '-q', '-m', 'local commit')
+    const localSha = git(first.path, 'rev-parse', 'HEAD')
+    expect(localSha).not.toBe(mainSha)
+
+    const again = await resolveWorktree(repo, { name: 'keep', ref: 'main' }, { env })
+    expect(again).toMatchObject({ path: first.path, branch: 'dst/keep', reused: true, ignoredRef: 'main' })
+    expect(again.startPoint).toBeUndefined()
+    // The existing branch and its local commit were not reset to `main`.
+    expect(git(again.path, 'rev-parse', 'HEAD')).toBe(localSha)
+    expect(git(again.path, 'branch', '--show-current')).toBe('dst/keep')
+    expect(readFileSync(join(again.path, 'local.txt'), 'utf8')).toBe('local edit\n')
   })
 })

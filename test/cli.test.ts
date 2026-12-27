@@ -1,10 +1,21 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  MAX_MAX_TOKENS, configOverridesFromFlags, extractFork, extractResume, main, parseCliArgs, parseMaxTokens, resolveCwdFlag,
+  MAX_MAX_TOKENS, configOverridesFromFlags, extractFork, extractResume, main, parseCliArgs, parseMaxTokens,
+  resolveCwdFlag, resolveInitialPrompt,
 } from '../src/cli.js'
+import { completionScript } from '../src/commands/completions.js'
+
+const probeCapture = vi.hoisted(() => ({ calls: [] as Array<Record<string, any>> }))
+vi.mock('../src/commands/probe.js', () => ({
+  runProbe: async (options: Record<string, any>) => {
+    probeCapture.calls.push(options)
+    return 0
+  },
+}))
 
 describe('--resume argument parsing', () => {
   it('treats a bare --resume as a picker request', () => {
@@ -642,5 +653,298 @@ describe('dst exec argument parsing', () => {
     expect(bare.values['output-json']).toBe(false)
     expect(bare.values['output-schema']).toBeUndefined()
     expect(bare.values['output-lark']).toBeUndefined()
+  })
+})
+
+/** Run `main` with console.log/error captured into strings. */
+async function runCli(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const chunks: string[] = []
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+    return true
+  }) as unknown as typeof process.stdout.write)
+  try {
+    const code = await main(argv)
+    return {
+      code,
+      out: [...log.mock.calls.flat().map(String), ...chunks].join('\n'),
+      err: error.mock.calls.flat().join('\n'),
+    }
+  } finally {
+    write.mockRestore()
+    log.mockRestore()
+    error.mockRestore()
+  }
+}
+
+describe('--worktree-ref CLI wiring (Piece #7)', () => {
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  }
+
+  it('rejects --worktree-ref without -w/--worktree and rejects invalid refs before git', async () => {
+    const noWorktree = await runCli(['--worktree-ref', 'main'])
+    expect(noWorktree.code).toBe(2)
+    expect(noWorktree.err).toContain('--worktree-ref requires -w/--worktree')
+    const probeNoWorktree = await runCli(['probe', '--worktree-ref', 'main'])
+    expect(probeNoWorktree.code).toBe(2)
+    expect(probeNoWorktree.err).toContain('--worktree-ref requires -w/--worktree')
+
+    for (const [argv, pattern] of [
+      [['-w', 'ci', '--worktree-ref='], /worktree ref must not be empty/],
+      [['-w', 'ci', '--worktree-ref=--evil'], /invalid worktree ref .*must not start with "-"/],
+      [['-w', 'ci', '--worktree-ref=-bad'], /invalid worktree ref .*must not start with "-"/],
+      [['-w', 'ci', '--worktree-ref=bad\0ref'], /NUL byte is not allowed/],
+    ] as Array<[string[], RegExp]>) {
+      const result = await runCli(argv)
+      expect(result.code, argv.join(' ')).toBe(2)
+      expect(result.err, argv.join(' ')).toMatch(pattern)
+    }
+    const unsupported = await runCli(['setup', '-w', 'ci', '--worktree-ref', 'main'])
+    expect(unsupported.code).toBe(2)
+    expect(unsupported.err).toContain('supported only for the interactive UI')
+  })
+
+  it('creates a worktree off a real branch ref through the CLI and ignores the ref on reuse', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-wtref-'))
+    const keys = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'DSH_HOME', 'DSH_TUI_PROFILE'] as const
+    const saved = keys.map(key => [key, process.env[key]] as const)
+    try {
+      process.env.HOME = root
+      process.env.XDG_CONFIG_HOME = join(root, 'config')
+      process.env.XDG_STATE_HOME = join(root, 'state')
+      process.env.DSH_HOME = join(root, 'dsh')
+      delete process.env.DSH_TUI_PROFILE
+      const repo = join(root, 'repo')
+      mkdirSync(repo, { recursive: true })
+      git(repo, 'init', '-q', '-b', 'main')
+      writeFileSync(join(repo, 'README.md'), 'initial\n')
+      git(repo, 'add', 'README.md')
+      git(repo, 'commit', '-q', '-m', 'initial')
+      git(repo, 'checkout', '-q', '-b', 'feature')
+      writeFileSync(join(repo, 'feature.txt'), 'feature\n')
+      git(repo, 'add', 'feature.txt')
+      git(repo, 'commit', '-q', '-m', 'feature')
+      const featureSha = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'checkout', '-q', 'main')
+      const mainSha = git(repo, 'rev-parse', 'main')
+      expect(featureSha).not.toBe(mainSha)
+
+      probeCapture.calls.length = 0
+      const first = await runCli(['probe', '--repo', repo, '-w', 'ci', '--worktree-ref', 'feature', '--json'])
+      expect(first.code).toBe(0)
+      const expected = join(root, 'state', 'dsh-tui', 'worktrees', 'repo', 'ci')
+      expect(existsSync(expected)).toBe(true)
+      expect(realpathSync(probeCapture.calls.at(-1)!.profile.cwd)).toBe(realpathSync(expected))
+      expect(git(expected, 'rev-parse', 'HEAD')).toBe(featureSha)
+      expect(git(expected, 'branch', '--show-current')).toBe('dst/ci')
+
+      // Local work on the worktree branch survives a reuse that passes a different ref.
+      writeFileSync(join(expected, 'local.txt'), 'local\n')
+      git(expected, 'add', 'local.txt')
+      git(expected, 'commit', '-q', '-m', 'local')
+      const localSha = git(expected, 'rev-parse', 'HEAD')
+      probeCapture.calls.length = 0
+      const second = await runCli(['probe', '--repo', repo, '-w', 'ci', '--worktree-ref', 'main'])
+      expect(second.code).toBe(0)
+      expect(realpathSync(probeCapture.calls.at(-1)!.profile.cwd)).toBe(realpathSync(expected))
+      expect(git(expected, 'rev-parse', 'HEAD')).toBe(localSha)
+      expect(git(expected, 'rev-parse', 'HEAD')).not.toBe(mainSha)
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('creates worktrees off a real tag or commit ref through the CLI', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-wtrefs-'))
+    const keys = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'DSH_HOME', 'DSH_TUI_PROFILE'] as const
+    const saved = keys.map(key => [key, process.env[key]] as const)
+    try {
+      process.env.HOME = root
+      process.env.XDG_CONFIG_HOME = join(root, 'config')
+      process.env.XDG_STATE_HOME = join(root, 'state')
+      process.env.DSH_HOME = join(root, 'dsh')
+      delete process.env.DSH_TUI_PROFILE
+      const repo = join(root, 'repo')
+      mkdirSync(repo, { recursive: true })
+      git(repo, 'init', '-q', '-b', 'main')
+      writeFileSync(join(repo, 'README.md'), 'initial\n')
+      git(repo, 'add', 'README.md')
+      git(repo, 'commit', '-q', '-m', 'initial')
+      writeFileSync(join(repo, 'second.txt'), 'second\n')
+      git(repo, 'add', 'second.txt')
+      git(repo, 'commit', '-q', '-m', 'second')
+      const secondSha = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'tag', 'v-second', secondSha)
+      git(repo, 'checkout', '-q', '-b', 'feature')
+      writeFileSync(join(repo, 'feature.txt'), 'feature\n')
+      git(repo, 'add', 'feature.txt')
+      git(repo, 'commit', '-q', '-m', 'feature')
+      const featureSha = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'checkout', '-q', 'main')
+
+      for (const [name, ref, expectedSha] of [
+        ['from-tag', 'v-second', secondSha],
+        ['from-commit', secondSha.slice(0, 12), secondSha],
+        ['from-feature', 'feature', featureSha],
+      ] as const) {
+        probeCapture.calls.length = 0
+        const result = await runCli(['probe', '--repo', repo, '-w', name, '--worktree-ref', ref])
+        expect(result.code, `${name} ${ref}`).toBe(0)
+        const tree = join(root, 'state', 'dsh-tui', 'worktrees', 'repo', name)
+        expect(git(tree, 'rev-parse', 'HEAD'), `${name} ${ref}`).toBe(expectedSha)
+        expect(git(tree, 'branch', '--show-current'), `${name} ${ref}`).toBe(`dst/${name}`)
+      }
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('interactive initial prompt (Piece #7)', () => {
+  it('resolves -i/--initial-prompt and positional tui prompts, rejecting conflicts and blanks', () => {
+    expect(resolveInitialPrompt('tui', parseCliArgs(['tui', 'fix', 'the', 'failing', 'tests']).positionals, undefined))
+      .toBe('fix the failing tests')
+    expect(resolveInitialPrompt('tui', parseCliArgs(['tui', '--', 'fix', 'the failing tests']).positionals, undefined))
+      .toBe('fix the failing tests')
+    expect(resolveInitialPrompt('tui', [], 'continue the refactor')).toBe('continue the refactor')
+    expect(parseCliArgs(['-i', 'hello', '--resume', 'abc']).values['initial-prompt']).toBe('hello')
+    expect(parseCliArgs(['--initial-prompt', 'hello', '--resume', 'abc']).resume.resumeId).toBe('abc')
+    expect(() => resolveInitialPrompt('tui', ['tui', 'positional'], 'flag prompt'))
+      .toThrow(/choose either -i\/--initial-prompt/)
+    expect(() => resolveInitialPrompt('exec', ['exec'], 'flag prompt'))
+      .toThrow(/supported only for the interactive UI/)
+    expect(() => resolveInitialPrompt('tui', ['tui'], '   ')).toThrow(/needs a non-empty prompt/)
+    expect(() => resolveInitialPrompt('tui', ['tui', '   '], undefined)).toThrow(/needs a non-empty prompt/)
+  })
+
+  it('rejects -i/--initial-prompt on every non-TUI subcommand with exit 2', async () => {
+    for (const argv of [
+      ['exec', '-i', 'hi'],
+      ['exec', '--json', '-i', 'hi'],
+      ['probe', '--initial-prompt', 'hi'],
+      ['raw', '-i', 'hi'],
+      ['setup', '-i', 'hi'],
+      ['update', '-i', 'hi'],
+      ['doctor', '-i', 'hi'],
+      ['completions', '-i', 'hi'],
+    ]) {
+      const result = await runCli(argv)
+      expect(result.code, argv.join(' ')).toBe(2)
+      expect(result.err, argv.join(' ')).toContain('-i/--initial-prompt is supported only for the interactive UI')
+    }
+  })
+
+  it('keeps bare unknown subcommands rejected while accepting tui prompts and rejecting the both form', async () => {
+    const typo = await runCli(['tpo'])
+    expect(typo.code).toBe(2)
+    expect(typo.err).toContain('unknown command "tpo"')
+
+    // A valid initial prompt reaches the TTY check (exit 2 in a non-TTY test environment)
+    // instead of being rejected as an unknown command.
+    const positional = await runCli(['tui', '--', 'fix', 'the failing tests'])
+    expect(positional.code).toBe(2)
+    expect(positional.err).toContain('needs a TTY')
+    expect(positional.err).not.toContain('unknown command')
+    const words = await runCli(['tui', 'fix', 'the', 'failing', 'tests'])
+    expect(words.code).toBe(2)
+    expect(words.err).toContain('needs a TTY')
+    expect(words.err).not.toContain('unknown command')
+
+    const both = await runCli(['tui', '-i', 'flag', 'positional'])
+    expect(both.code).toBe(2)
+    expect(both.err).toContain('choose either -i/--initial-prompt')
+    const bothReversed = await runCli(['-i', 'flag', 'tui', 'positional'])
+    expect(bothReversed.code).toBe(2)
+    expect(bothReversed.err).toContain('choose either -i/--initial-prompt')
+  })
+})
+
+describe('CLI ergonomics aliases (Piece #7)', () => {
+  it('accepts -m/--model, -e/--effort and --fullscreen, rejecting --inline with --fullscreen', async () => {
+    const parsed = parseCliArgs(['-m', 'fast', '-e', 'high', '--fullscreen', 'probe'])
+    expect(parsed.values).toMatchObject({ model: 'fast', effort: 'high', fullscreen: true })
+    expect(parsed.positionals).toEqual(['probe'])
+    // Short value flags before an exec prompt keep their values attached.
+    const exec = parseCliArgs(['exec', '-m', 'fast', '-e', 'high', 'fix', 'it'])
+    expect(exec.positionals).toEqual(['exec', 'fix', 'it'])
+    expect(exec.values).toMatchObject({ model: 'fast', effort: 'high' })
+
+    const conflict = await runCli(['--inline', '--fullscreen'])
+    expect(conflict.code).toBe(2)
+    expect(conflict.err).toContain('choose either --inline or --fullscreen')
+  })
+})
+
+describe('dst completions CLI (Piece #7)', () => {
+  async function runCompletionsCli(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const chunks: string[] = []
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as unknown as typeof process.stdout.write)
+    try {
+      const code = await main(argv)
+      return { code, out: chunks.join(''), err: error.mock.calls.flat().join('\n') }
+    } finally {
+      write.mockRestore()
+      error.mockRestore()
+    }
+  }
+
+  it('emits the bash, zsh and fish scripts for dst completions <shell>', async () => {
+    for (const shell of ['bash', 'zsh', 'fish'] as const) {
+      const result = await runCompletionsCli(['completions', shell])
+      expect(result.code, shell).toBe(0)
+      expect(result.out, shell).toBe(completionScript(shell))
+      expect(result.err, shell).toBe('')
+    }
+    const upper = await runCompletionsCli(['completions', 'BASH'])
+    expect(upper.code).toBe(0)
+    expect(upper.out).toBe(completionScript('bash'))
+  })
+
+  it('exits 2 with usage on a missing, unsupported or extra shell argument', async () => {
+    const missing = await runCompletionsCli(['completions'])
+    expect(missing.code).toBe(2)
+    expect(missing.err).toContain('completions needs a shell')
+    expect(missing.err).toContain('Usage: dst completions <bash|zsh|fish>')
+    const unsupported = await runCompletionsCli(['completions', 'powershell'])
+    expect(unsupported.code).toBe(2)
+    expect(unsupported.err).toContain('unsupported shell')
+    expect(unsupported.err).toContain('Usage: dst completions <bash|zsh|fish>')
+    const extra = await runCompletionsCli(['completions', 'bash', 'zsh'])
+    expect(extra.code).toBe(2)
+    expect(extra.err).toContain('completions takes one shell')
+  })
+
+  it('documents completions and the ergonomics flags in --help', async () => {
+    const help = await runCli(['--help'])
+    expect(help.code).toBe(0)
+    for (const needle of [
+      'dst completions <bash|zsh|fish>',
+      'dst tui [--] <prompt...>',
+      '-i, --initial-prompt <prompt>',
+      '--worktree-ref <ref>',
+      '-m, --model <name>',
+      '-e, --effort <name>',
+      '--fullscreen',
+    ]) {
+      expect(help.out, needle).toContain(needle)
+    }
   })
 })

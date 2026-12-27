@@ -319,6 +319,33 @@ describe('readWorkingTreeDiff', () => {
     expect(res.unstagedDiff).toContain('+two')
   })
 
+  it('allows stock git-lfs --skip-smudge commands when reading a diff and rejects extra flags', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(repo, 'config', 'filter.lfs.smudge', 'git-lfs smudge --skip -- %f')
+    git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process --skip')
+    git(repo, 'config', 'filter.lfs.required', 'false')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(res.unstagedDiff).toContain('+two')
+
+    for (const [key, command] of [
+      ['filter.lfs.smudge', 'git-lfs smudge --skip -- %f; evil'],
+      ['filter.lfs.process', 'git-lfs filter-process --skip --extra'],
+    ] as const) {
+      const badRepo = gitRepo()
+      writeFileSync(join(badRepo, 'a.txt'), 'two\n', 'utf8')
+      git(badRepo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+      git(badRepo, 'config', 'filter.lfs.smudge', 'git-lfs smudge --skip -- %f')
+      git(badRepo, 'config', 'filter.lfs.process', 'git-lfs filter-process --skip')
+      git(badRepo, 'config', key, command)
+      const rejected = await readWorkingTreeDiff(badRepo)
+      expect(rejected.ok, `${key}=${command}`).toBe(false)
+      expect(rejected.ok ? '' : rejected.error, `${key}=${command}`).toContain(`untrusted repo-local git filter (${key}) configured in .git/config`)
+    }
+  })
+
   it('rejects unsafe local lfs.* command keys before reading a diff', async () => {
     for (const key of [
       'lfs.extension.e.clean',

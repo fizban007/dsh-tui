@@ -640,6 +640,37 @@ describe('repository-configured commands (audit S11)', () => {
     const restored = await restoreGitTree(repo, snap.tree as string, { currentTree: snap.tree })
     expect(restored.ok).toBe(true)
   })
+  it('allows stock git-lfs --skip-smudge commands and rejects extra flags or shell syntax', async () => {
+    const repo = gitRepo()
+    git(repo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+    git(repo, 'config', 'filter.lfs.smudge', 'git-lfs smudge --skip -- %f')
+    git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process --skip')
+    git(repo, 'config', 'filter.lfs.required', 'false')
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(true)
+    const restored = await restoreGitTree(repo, snap.tree as string, { currentTree: snap.tree })
+    expect(restored.ok).toBe(true)
+
+    const badConfigs: Array<[string, string]> = [
+      ['filter.lfs.smudge', 'git-lfs smudge --skip -- %f; evil'],
+      ['filter.lfs.smudge', 'git-lfs smudge --skip -- %f --extra'],
+      ['filter.lfs.process', 'git-lfs filter-process --skip --extra'],
+      ['filter.lfs.clean', 'git-lfs clean -- %f; evil'],
+    ]
+    for (const [key, command] of badConfigs) {
+      const badRepo = gitRepo()
+      writeFileSync(join(badRepo, 'a.txt'), 'two\n', 'utf8')
+      git(badRepo, 'config', 'filter.lfs.clean', 'git-lfs clean -- %f')
+      git(badRepo, 'config', 'filter.lfs.smudge', 'git-lfs smudge --skip -- %f')
+      git(badRepo, 'config', 'filter.lfs.process', 'git-lfs filter-process --skip')
+      git(badRepo, 'config', key, command)
+      const rejected = await snapshotWorkingTree(badRepo)
+      expect(rejected.ok, `${key}=${command}`).toBe(false)
+      expect(rejected.error, `${key}=${command}`).toContain(`untrusted repo-local git filter (${key}) configured in .git/config`)
+    }
+  })
   it('ignores refs/replace grafts so a restore reads the tree the checkpoint names (M1)', async () => {
     const repo = gitRepo()
     const authentic = (await snapshotWorkingTree(repo)).tree as string

@@ -46,6 +46,12 @@ export interface TuiOptions {
   /** Resolved `-w/--worktree` selection; shown as a startup notice (cwd is already the worktree). */
   worktree?: WorktreeInfo
   /**
+   * `-i/--initial-prompt <prompt>` or a prompt after an explicit `tui` subcommand: queued on
+   * the connecting shell and dispatched once startup selection (`--fork`/`--resume`/`-c`)
+   * completes; a failed startup selection hands it back as a draft instead of sending it.
+   */
+  initialPrompt?: string
+  /**
    * The connection promise `cli.ts` already started in parallel with `import('./tui.js')`
    * (v0.6.2 Pass 2 P2). When absent, `runTui` starts `connect()` itself, before the theme
    * probe, so the dsh boot overlaps the OSC 11 round-trip.
@@ -345,8 +351,14 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // `[ui]` value) surface once as startup notices instead of being swallowed silently.
   for (const warning of themeConfig.warnings) controller.addNotice(warning, 'warn')
   if (options.worktree !== undefined) {
+    const info = options.worktree
+    const details = [
+      `branch ${info.branch}`,
+      ...(info.reused && info.ignoredRef !== undefined ? [`--worktree-ref ${info.ignoredRef} ignored`] : []),
+      ...(!info.reused && info.startPoint !== undefined && info.startPoint !== 'HEAD' ? [`from ${info.startPoint}`] : []),
+    ]
     controller.addNotice(
-      `Worktree ${options.worktree.reused ? 'reused' : 'created'}: ${options.worktree.path} (branch ${options.worktree.branch})`,
+      `Worktree ${info.reused ? 'reused' : 'created'}: ${info.path} (${details.join('; ')})`,
       'dim',
     )
   }
@@ -404,6 +416,14 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
     return true
   })
+  // An initial prompt rides the connecting queue: on a successful startup selection
+  // (`--fork`/`--resume`/`-c`) it dispatches into the selected session, and if that
+  // selection fails `failStartupSelection` restores it as a draft instead of submitting it
+  // onto the wrong session.
+  const initialPrompt = options.initialPrompt?.trim()
+  if (initialPrompt !== undefined && initialPrompt.length > 0) {
+    void controller.submit(initialPrompt)
+  }
   const programStatus = new ProgramStatusReporter({
     enabled: process.stdout.isTTY === true && process.env.DSH_TUI_PROGRAM_STATUS !== '0',
     write: sequence => { process.stdout.write(sequence) },
