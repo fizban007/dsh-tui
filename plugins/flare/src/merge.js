@@ -797,6 +797,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     modifiedOwners.set(rel, owner);
   };
   const conflicts = [];
+  /**
+   * Set explicitly whenever conflict content existed but no candidate file could be
+   * written for it: the workspace's overlay upper layer is then the only copy left, so
+   * the batch must retain it for recovery. Never inferred from the conflict reason text.
+   */
+  let hasUnpreserved = false;
   // A path the editor added or changed under a tree a sibling removed or re-created is not
   // part of that deletion: the workspace's deletion scope left it out of its change set, so
   // the merge never removes it — and says so, attributed to the sibling whose removal it
@@ -880,6 +886,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const written = await allocateCandidate(`${change.rel}.${suffix}`, bytes);
         if (written !== undefined && !candidates.includes(written)) candidates.push(written);
       }
+      if (candidates.length === 0 && (incoming !== undefined || base.get(change.rel) !== undefined)) {
+        hasUnpreserved = true;
+      }
       const known = ancestorCandidates.get(change.rel);
       if (known === undefined) ancestorCandidates.set(change.rel, [...candidates]);
       else for (const candidate of candidates) if (!known.includes(candidate)) known.push(candidate);
@@ -917,7 +926,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
      * two proposals the `.conflict` copy and `.conflict.1` copy belong to different
      * siblings, so attributing both to the file's owner lost the link's attribution.
      */
+    let hadContent = false;
     const preserve = async (bytes, sourceOwner) => {
+      if (bytes !== undefined) hadContent = true;
       const written = await allocateCandidate(`${rel}.conflict`, bytes);
       if (written === undefined) return;
       if (!candidates.includes(written)) candidates.push(written);
@@ -932,6 +943,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       if (bytes !== undefined) targetTexts.push(bytes.toString('utf8'));
       await preserve(bytes, ownerAt(entry.index));
     }
+    if (candidates.length === 0 && hadContent) hasUnpreserved = true;
     const targetLabel = targetTexts.map(text => `-> ${text}`).join(', ');
     for (const entry of symlinkChanges) {
       const owner = ownerAt(entry.index);
@@ -983,6 +995,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       const owned = owner === undefined || owner === null ? {} : { owner };
       const written = await allocateCandidate(`${rel}.conflict`, Buffer.from(loser.target, 'utf8'));
       if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+      if (written === undefined) hasUnpreserved = true;
       blockedTypeClashes.add(`${loser.index}\u0000${rel}`);
       conflicts.push({
         rel,
@@ -1071,6 +1084,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const candidates = [];
           const written = await allocateCandidate(`${change.rel}.conflict`, lateTarget);
           if (written !== undefined) candidates.push(written);
+          if (candidates.length === 0 && lateTarget !== undefined) hasUnpreserved = true;
           const landedOwner = landedHere.owner;
           conflicts.push({
             rel: change.rel,
@@ -1109,6 +1123,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
               'the regular file',
             );
             if (preserved === undefined) {
+              hasUnpreserved = true;
               conflicts.push({
                 rel: change.rel,
                 kind: 'structural',
@@ -1135,8 +1150,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           }
           // A landed regular file owns the path: keep it and preserve the link's target.
           const candidates = [];
-          const written = await allocateCandidate(`${change.rel}.conflict`, await incomingCandidateBytes(change));
+          const linkBytes = await incomingCandidateBytes(change);
+          const written = await allocateCandidate(`${change.rel}.conflict`, linkBytes);
           if (written !== undefined) candidates.push(written);
+          if (candidates.length === 0 && linkBytes !== undefined) hasUnpreserved = true;
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
@@ -1160,10 +1177,14 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           // This change wants to be a leaf where an earlier settlement already landed a
           // path beneath it: the landed directory form owns the path, and this change can
           // never land at its own path — keep its bytes as candidates.
+          const incoming = await incomingCandidateBytes(change);
           const candidates = [];
-          for (const [suffix, bytes] of [['conflict', await incomingCandidateBytes(change)], ['base', base.get(change.rel)]]) {
+          for (const [suffix, bytes] of [['conflict', incoming], ['base', base.get(change.rel)]]) {
             const written = await allocateCandidate(`${change.rel}.${suffix}`, bytes);
             if (written !== undefined && !candidates.includes(written)) candidates.push(written);
+          }
+          if (candidates.length === 0 && (incoming !== undefined || base.get(change.rel) !== undefined)) {
+            hasUnpreserved = true;
           }
           conflicts.push({
             rel: change.rel,
@@ -1201,6 +1222,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             preserved = await convertLandedLeaf(ancestor, `${change.rel} needs ${ancestor} to be a directory`);
             if (preserved === undefined) {
               // Nothing preserved the landed entry, so it is not replaced: the change stops.
+              hasUnpreserved = true;
               conflicts.push({
                 rel: change.rel,
                 kind: 'structural',
@@ -1305,6 +1327,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const ancestorPaths = descendantAncestors.get(`${index}\u0000${change.rel}`);
         if (ancestorPaths !== undefined) {
           const candidates = ancestorPaths.flatMap(ancestor => ancestorCandidates.get(ancestor) ?? []);
+          if (candidates.length === 0) hasUnpreserved = true;
           const labels = [...new Set(ancestorPaths.map(ancestor => ancestorLabels.get(ancestor) ?? 'file'))];
           conflicts.push({
             rel: change.rel,
@@ -1352,11 +1375,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       );
       if (ancestorChange !== undefined) {
         const candidates = [];
-        const written = await allocateCandidate(
-          flattenedConflictCandidate(change.rel),
-          await incomingCandidateBytes(change),
-        );
+        const incoming = await incomingCandidateBytes(change);
+        const written = await allocateCandidate(flattenedConflictCandidate(change.rel), incoming);
         if (written !== undefined) candidates.push(written);
+        if (candidates.length === 0 && incoming !== undefined) hasUnpreserved = true;
         const label = (kind) => ENTRY_KIND_LABEL[kind] ?? kind;
         conflicts.push({
           rel: change.rel,
@@ -1412,6 +1434,9 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
           const writtenBase = await allocateCandidate(`${change.rel}.base`, Buffer.from(recordedLink, 'utf8'));
           if (writtenBase !== undefined && !candidates.includes(writtenBase)) candidates.push(writtenBase);
         }
+        // Only real incoming bytes (file content or link target) count: a staged directory
+        // over a special file has no bytes to preserve and must not flag the settlement.
+        if (candidates.length === 0 && theirsBytes !== undefined) hasUnpreserved = true;
         conflicts.push({ rel: change.rel, kind, reason: describe(candidates), candidates, ...owned });
         for (const candidate of candidates) addModified(candidate, owner);
       };
@@ -1441,6 +1466,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             if (written !== undefined) candidates.push(written);
           }
           const subject = theirsLink !== undefined ? 'this symlink' : 'this file';
+          if (theirsBytes !== undefined && candidates.length === 0) hasUnpreserved = true;
           conflicts.push({
             rel: change.rel,
             kind: 'structural',
@@ -1820,6 +1846,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         if (theirsStat?.isFile() === true && modeChanged(theirsStat.mode, baseMode)) {
           await fs.chmod(dest, permissionBits(theirsStat.mode)).catch(() => {});
         }
+        if (candidates.length === 0 && (baseBytes !== undefined || theirs !== undefined)) hasUnpreserved = true;
         conflicts.push({
           rel: change.rel,
           kind: 'binary',
@@ -1845,6 +1872,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
         const candidates = [];
         const written = await allocateCandidate(`${change.rel}.conflict`, theirs);
         if (written !== undefined) candidates.push(written);
+        if (candidates.length === 0 && theirs !== undefined) hasUnpreserved = true;
         conflicts.push({
           rel: change.rel,
           kind: 'text',
@@ -1887,16 +1915,15 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
     ownerMap[rel] = owner;
     hasOwner = true;
   }
-  // A conflict that could not preserve its content at all leaves the workspace's overlay
-  // upper layer as the only copy of it: the settlement is flagged so the batch keeps that
-  // workspace alive for recovery instead of disposing it (Round-4 T16/T20).
-  const unpreserved = conflicts.some(conflict =>
-    Array.isArray(conflict.candidates) && conflict.candidates.length === 0
-    && typeof conflict.reason === 'string' && conflict.reason.includes('could not preserve'));
+  // A conflict whose real content could not be written to a candidate leaves the
+  // workspace's overlay upper layer as the only copy of it: the settlement is flagged so
+  // the batch keeps that workspace alive for recovery instead of disposing it
+  // (Round-4 T16/T20). Each preservation failure sets `hasUnpreserved` explicitly —
+  // never inferred from prose, which missed wording like "could not be preserved".
   return {
     modified_paths: landedPaths,
     conflicts,
     ...(hasOwner ? { modified_path_owners: ownerMap } : {}),
-    ...(unpreserved ? { unpreserved: true } : {}),
+    ...(hasUnpreserved ? { unpreserved: true } : {}),
   };
 }

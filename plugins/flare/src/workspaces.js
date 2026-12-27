@@ -890,15 +890,6 @@ async function entryKindAt(target) {
   return stat === undefined ? 'absent' : entryKindOf(stat);
 }
 
-/** How an entry kind reads in a conflict reason. */
-const ENTRY_KIND_LABEL = {
-  absent: 'absent',
-  dir: 'a directory',
-  file: 'a regular file',
-  symlink: 'a symlink',
-  other: 'a special file',
-};
-
 /**
  * The directory entries the overlay's live view shows for `relative`, and whether the
  * directory is opaque — the upper layer shows no lower entry beneath it.
@@ -1504,25 +1495,6 @@ async function isOverlayOpaqueDirectory(dir) {
 /** Whether a `readdir` result holds the hand-made opaque marker entry. */
 function hasOpaqueMarkerEntry(entries) {
   return entries.some(entry => (typeof entry === 'string' ? entry : entry?.name) === '.wh..wh..opq');
-}
-
-/**
- * Whether an upper-layer directory is opaque: the overlay shows no lower entry beneath it.
- *
- * Overlayfs records that state as an xattr (`trusted.overlay.opaque` / `user.overlay.opaque`),
- * and an overlay materialised by hand names the same state with a `.wh..wh..opq` marker
- * inside the upper directory. `rm -rf d && mkdir d` is what produces it in a worker. A
- * directory walk should pass the `entries` it already read so the marker check needs no
- * second `readdir`; single-path callers get one `getfattr` invocation instead of two.
- *
- * @param {string} dir
- * @param {Array<string | { name: string }>} [entries] already-read directory listing
- * @returns {Promise<boolean>}
- */
-async function isOpaqueUpperDirectory(dir, entries = undefined) {
-  const names = entries === undefined ? await fsp.readdir(dir).catch(() => []) : entries;
-  if (hasOpaqueMarkerEntry(names)) return true;
-  return isOverlayOpaqueDirectory(dir);
 }
 
 /**

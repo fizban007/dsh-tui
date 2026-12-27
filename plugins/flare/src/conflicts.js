@@ -15,14 +15,6 @@
 const OWNER_TASK_CHARS = 40;
 
 /**
- * How many numbered suffixes a conflict candidate tries before it switches to a bounded
- * unique name (`<name>.conflict.u<hex>`, Round-3 R17). Exhausting this many `.conflict.<n>`
- * names must not lose the preserved content, so it is a step in the allocation, not the
- * end of it.
- */
-export const CANDIDATE_SUFFIX_LIMIT = 100;
-
-/**
  * Where a change that cannot land at its own path is preserved when no directory along the
  * way may be created or removed: `<rel>` with every `/` turned into `~`, plus a `.conflict`
  * suffix, at the repository root.

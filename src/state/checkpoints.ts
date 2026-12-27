@@ -1010,10 +1010,6 @@ export function saveCheckpoint(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEn
   }
 }
 
-// The async spelling of {@link saveCheckpoint} (kept so background callers stay unchanged).
-export async function saveCheckpointAsync(checkpoint: TurnCheckpoint, env: NodeJS.ProcessEnv = process.env): Promise<SaveResult> {
-  return saveCheckpoint(checkpoint, env)
-}
 
 // Record the working tree a `/rewind` left behind on the checkpoint for `turn` (its `rewind` field),
 // creating the checkpoint entry when the turn has none yet.

@@ -23,15 +23,6 @@ const SUBSTRING_SCAN_STRIDE_BYTES = 16;
 const FILE_SUBSTRING_SCAN_STRIDE_BYTES = 64;
 const WORD_SCAN_STRIDE = 4;
 
-function fnv1a64(text) {
-  let hash = 0xcbf29ce484222325n;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= BigInt(text.charCodeAt(i));
-    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
-  }
-  return hash;
-}
-
 function isWhitespaceChar(ch) {
   return /\s/u.test(ch);
 }
@@ -74,7 +65,7 @@ class StreamTracker {
           const token = this.buf.slice(this.activeWordStart, i);
           const norm = trimWord(token);
           if (this.words.length >= NGRAM_WINDOW_WORDS) this.words.shift();
-          this.words.push({ startIdx: this.activeWordStart, norm, hash: fnv1a64(norm) });
+          this.words.push({ startIdx: this.activeWordStart, norm });
           this.completedWords += 1;
           this.activeWordStart = undefined;
         }

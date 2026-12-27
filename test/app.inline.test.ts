@@ -15,7 +15,9 @@ import { runLocalShell, type LocalShellResult } from '../src/core/shell.js'
 import { editInExternalEditor } from '../src/core/editor.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../src/core/gitDiff.js'
 import { writeSessionExport } from '../src/core/export.js'
-import type { TuiPreferences } from '../src/state/preferences.js'
+import { loadPreferences, preferencesPath, updatePreferences, type TuiPreferences } from '../src/state/preferences.js'
+import { loadThemeConfig } from '../src/ui/custom-themes.js'
+import { resolveStartupPreferences } from '../src/tui.js'
 import { BUILTIN_THEMES, type ThemeMeta, type ThemeName } from '../src/ui/theme.js'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import { dstProfile } from '../src/profiles/dst/index.js'
@@ -3059,10 +3061,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     // `auto` follows the background the probe reported before Ink took over stdin.
     expect(themes).toEqual(['light'])
     await runCommand(stdin, '/theme dark')
-    expect(saved).toEqual([{
-      theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    }])
+    expect(saved).toEqual([{ theme: 'dark' }])
     // The exit-time transcript palette follows the theme that was live, not the probe.
     expect(themes).toEqual(['light', 'dark'])
     app.unmount()
@@ -3206,10 +3205,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     stdin.write('\r')
     await tick()
-    expect(saved.at(-1)).toEqual({
-      theme: 'dark', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    expect(saved.at(-1)).toEqual({ theme: 'dark' })
     app.unmount()
     await tick()
     const frame = stdout.lastFrame()
@@ -3238,20 +3234,14 @@ describe('Wave 1A: /theme and /config preferences', () => {
     stdin.write('\r')
     await tick()
     expect(thinking).toEqual(['full'])
-    expect(saved.at(-1)).toEqual({
-      theme: 'dark', thinking: 'full', mouse: true, expanded: false,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    expect(saved.at(-1)).toEqual({ thinking: 'full' })
 
     // Row 8 — Tool output toggles compact -> expanded in the same panel.
     stdin.write('\x1b[B')
     await tick()
     stdin.write('\r')
     await tick()
-    expect(saved.at(-1)).toEqual({
-      theme: 'dark', thinking: 'full', mouse: true, expanded: true,
-      rail: 'freehand', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    expect(saved.at(-1)).toEqual({ expanded: true })
 
     app.unmount()
     await tick()
@@ -3375,12 +3365,8 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     app.unmount()
     await tick()
-    // Both saves were attempted; the live state still moved on.
-    expect(saved.length).toBe(2)
-    expect(saved.at(-1)).toEqual({
-      theme: 'auto', thinking: 'full', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    // Both saves were attempted with only the changed key; the live state still moved on.
+    expect(saved).toEqual([{ rail: 'spineless' }, { thinking: 'full' }])
     expect(thinking).toEqual(['full'])
     expect(notices.filter(([text]) => text.startsWith('preferences not saved:')))
       .toEqual([['preferences not saved: EACCES: permission denied', 'warn']])
@@ -3435,12 +3421,10 @@ describe('Wave 1A: /theme and /config preferences', () => {
     await tick()
     app.unmount()
     await tick()
-    // Three saves (thinking, expanded, mouse); none of them carries the env's `light`.
-    expect(saved).toHaveLength(3)
+    // Three saves (thinking, expanded, mouse), each carrying only its own changed key and
+    // none of them the env's `light` theme.
+    expect(saved).toEqual([{ thinking: 'full' }, { expanded: true }, { mouse: false }])
     for (const entry of saved) expect('theme' in entry).toBe(false)
-    expect(saved[0]).toMatchObject({ thinking: 'full', expanded: false, mouse: true })
-    expect(saved[1]).toMatchObject({ thinking: 'full', expanded: true, mouse: true })
-    expect(saved[2]).toMatchObject({ thinking: 'full', expanded: true, mouse: false })
     expect(thinking).toEqual(['full'])
   }, 20_000)
 
@@ -3611,6 +3595,91 @@ describe('Wave 1A: /theme and /config preferences', () => {
     expect(saved.at(-1)?.theme).toBe('my-theme')
     second.app.unmount()
     await tick()
+  }, 20_000)
+
+  it('persists only the changed /config key beside config.toml [ui] defaults and an active Ctrl+O toggle', async () => {
+    // A real preferences.json write from `/config`: the startup-resolved defaults from
+    // `config.toml [ui]` and the session-ephemeral Ctrl+O `expanded` toggle must never be
+    // copied into the file, or they would shadow `[ui]` and persist the toggle.
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-prefs-config-ui-'))
+    const configDir = join(home, '.config', 'dsh-tui')
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(join(configDir, 'config.toml'), '[ui]\ndensity = "compact"\nnotify = "bel"\n', 'utf8')
+    const env: NodeJS.ProcessEnv = {
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_STATE_HOME: join(home, 'state'),
+    }
+    try {
+      const themeConfig = loadThemeConfig(env)
+      expect(themeConfig.warnings).toEqual([])
+      expect(themeConfig.ui).toMatchObject({ density: 'compact', notify: 'bel' })
+      const startup = resolveStartupPreferences(loadPreferences(env).prefs, themeConfig.ui, env, themeConfig.registry)
+      expect(startup).toMatchObject({ density: 'compact', notify: 'bel' })
+
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const { app, stdin } = mountWith(controller, {
+        initialPreferences: startup,
+        persistPreferences: overrides => updatePreferences(overrides, env),
+      })
+      await tick()
+      // Ctrl+O flips the session-ephemeral tool-output state; it is not a saved preference.
+      stdin.write('\x0f')
+      await tick()
+      await runCommand(stdin, '/config')
+      // Row 4 — Density: compact (from config.toml [ui]) -> comfortable.
+      for (let i = 0; i < 4; i += 1) {
+        stdin.write('\x1b[B')
+        await tick()
+      }
+      stdin.write('\r')
+      await tick()
+      app.unmount()
+      await tick()
+
+      const stored = JSON.parse(readFileSync(preferencesPath(env), 'utf8')) as Record<string, unknown>
+      expect(stored).toEqual({ version: 1, density: 'comfortable' })
+      expect(stored).not.toHaveProperty('expanded')
+      expect(stored).not.toHaveProperty('notify')
+      expect(stored).not.toHaveProperty('theme')
+      // The untouched config.toml [ui] defaults still apply on the next start.
+      const nextStart = resolveStartupPreferences(loadPreferences(env).prefs, themeConfig.ui, env, themeConfig.registry)
+      expect(nextStart).toMatchObject({ density: 'comfortable', notify: 'bel' })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it('persists both changed keys for coalesced rapid /config toggles through real updatePreferences (L01)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-prefs-l01-'))
+    const env: NodeJS.ProcessEnv = { HOME: home, XDG_STATE_HOME: join(home, 'state') }
+    try {
+      const patches: TuiPreferences[] = []
+      const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+      const { app, stdin } = mountWith(controller, {
+        initialPreferences: { theme: 'auto', thinking: 'titles', mouse: true, expanded: false },
+        persistPreferences: overrides => {
+          patches.push(overrides)
+          return updatePreferences(overrides, env)
+        },
+      })
+      await tick()
+      await runCommand(stdin, '/config')
+      // One stdin write: Down to Turn rail, Enter (spineless), Down to Timeline rail, Enter
+      // (off). Each coalesced callback must persist its own changed key.
+      stdin.write('\x1b[B\r\x1b[B\r')
+      await tick()
+      await tick()
+      app.unmount()
+      await tick()
+
+      expect(patches).toEqual([{ rail: 'spineless' }, { timelineRail: 'off' }])
+      expect(loadPreferences(env).prefs).toEqual({ rail: 'spineless', timelineRail: 'off' })
+      const stored = JSON.parse(readFileSync(preferencesPath(env), 'utf8')) as Record<string, unknown>
+      expect(stored).toEqual({ version: 1, rail: 'spineless', timelineRail: 'off' })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   }, 20_000)
 })
 
@@ -7750,10 +7819,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     // Row 1 — Turn rail: freehand -> spineless -> freehand.
     await down(stdin)
     await press(stdin, '\r')
-    expect(saved.at(-1)).toEqual({
-      theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'auto', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    expect(saved.at(-1)).toEqual({ rail: 'spineless' })
     await press(stdin, '\r')
     expect(saved.at(-1)?.rail).toBe('freehand')
 
@@ -7787,10 +7853,14 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     await press(stdin, '\r')
     expect(saved.at(-1)?.footer).toBe('full')
 
-    // Each of the eleven clicks wrote one complete preference set and touched no other knob.
+    // Each of the eleven clicks persisted only the one knob it changed.
     expect(saved).toHaveLength(11)
     for (const entry of saved) {
-      expect(entry).toMatchObject({ theme: 'auto', thinking: 'titles', mouse: true, expanded: false })
+      expect(Object.keys(entry)).toHaveLength(1)
+      expect(entry).not.toHaveProperty('theme')
+      expect(entry).not.toHaveProperty('thinking')
+      expect(entry).not.toHaveProperty('mouse')
+      expect(entry).not.toHaveProperty('expanded')
     }
     app.unmount()
     await tick()
@@ -8473,13 +8543,7 @@ describe('v0.6.4 Piece 1: synchronous approval inspect, panel and preference ref
     await tick()
     app.unmount()
     await tick()
-    expect(saved.length).toBe(2)
-    expect(saved[0]).toMatchObject({ rail: 'spineless', timelineRail: 'auto' })
-    expect(saved[1]).toMatchObject({ rail: 'spineless', timelineRail: 'off' })
-    expect(saved.at(-1)).toMatchObject({
-      theme: 'auto', thinking: 'titles', mouse: true, expanded: false,
-      rail: 'spineless', timelineRail: 'off', banner: 'full', density: 'comfortable', footer: 'full', notify: 'auto',
-    })
+    expect(saved).toEqual([{ rail: 'spineless' }, { timelineRail: 'off' }])
   }, 20_000)
 
   it('cycles twice for two Enters on the same /config row in one stdin write (L01)', async () => {

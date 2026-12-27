@@ -446,18 +446,6 @@ const CODE_FENCE_OPEN = /^(?:`{3,}|~{3,})[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\r?\n?/;
 const CODE_FENCE_CLOSE = /(?:`{3,}|~{3,})[ \t]*$/;
 
 /**
- * The language tag of a leading Markdown code fence, lowercased (`json` for ```` ```JSON ````),
- * or `''` when the text does not open with a fence.
- *
- * @param {unknown} raw
- * @returns {string}
- */
-export function codeFenceLanguage(raw) {
-  const open = CODE_FENCE_OPEN.exec(String(raw ?? '').trim());
-  return open === null ? '' : String(open[1] ?? '').toLowerCase();
-}
-
-/**
  * The text with one surrounding Markdown code fence removed.
  *
  * The fence language is matched in any case (Round-4 T08: a ```` ```JSON ```` fence used to

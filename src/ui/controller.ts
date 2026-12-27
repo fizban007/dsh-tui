@@ -2238,6 +2238,9 @@ export class SessionController {
       // A brand-new session starts at turn 0 with nothing before it: the count is exact.
       this.turnCountAuthoritative = true
       this.turnCountUnknownReason = undefined
+      // The skipped-checkpoint notice and step timer belonged to the session that closed.
+      this.checkpointSkipNotice = undefined
+      this.stepStartedAt = undefined
       const sessionId = randomUUID()
       this.set({
         sessionId, title: '', cwd: this.connection.profile.cwd, status: 'idle', inFlight: false, items: [],
@@ -2615,7 +2618,10 @@ export class SessionController {
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
       usage: undefined, sessionUsage: replayed.sessionUsage, pendingQuestion: undefined, permissionPreset,
-      ...(preset === undefined ? {} : { preset }), stopping: false,
+      // Pass the replayed selection unconditionally: a session with no
+      // `agent-preset/selected` event clears the previous session's preset badge instead
+      // of inheriting it.
+      preset, stopping: false,
       hint: '', runStartedAt: undefined, streamStartedAt: undefined, stepChars: 0, streamChars: 0, tokensPerSec: undefined,
       // Queued follow-ups belong to the session being left, never to the new one — except
       // the startup follow-ups in flight above.

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createModifyBatcher } from '../src/batch.js';
 import { conflictNotice, ownerLabel, partitionConflicts } from '../src/conflicts.js';
 import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 import { captureBaseSnapshot, mergeModifyWorkspaces } from '../src/merge.js';
@@ -2136,6 +2137,97 @@ test('a conflict whose candidates cannot be written reports unpreserved and clai
     assert.deepEqual(merged.modified_paths, ['blob.bin']);
   } finally {
     fs.writeFile = originalWriteFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a late sibling blocked by a landed file reports unpreserved when its candidates cannot be written (H08)', async () => {
+  // An earlier settlement landed the file `f`; a late sibling adds `f/child`. Preserving
+  // the landed file as `f.conflict`/`f.base` fails (EACCES), so the late subtree exists
+  // only in its overlay. The conflict wording is "could not be preserved", which the old
+  // prose substring match missed: the settlement must still flag `unpreserved` and the
+  // batch must retain the overlay for recovery.
+  const repo = await makeRepo('flare-landed-candidate-refused-');
+  const originalWriteFile = fs.writeFile;
+  const disposed = [];
+  try {
+    const landedWorkspace = makeWorkspace(repo);
+    const lateWorkspace = makeWorkspace(repo);
+    const realDispose = lateWorkspace.dispose.bind(lateWorkspace);
+    lateWorkspace.dispose = async () => { disposed.push(lateWorkspace.root); return await realDispose(); };
+    assert.equal((await landedWorkspace.write('f', 'landed file bytes\n')).isError, false);
+    assert.equal((await lateWorkspace.write('f/child', 'late child bytes\n')).isError, false);
+
+    const batcher = createModifyBatcher({
+      apply: async (workspace) => await workspace.applyToRepo(),
+      merge: async (workspaces, _context, meta) => await mergeModifyWorkspaces(repo, workspaces, meta),
+    });
+    const context = { repoRoot: repo, sessionId: 's-landed-unpreserved' };
+    const key = 's-landed-unpreserved:c';
+    // A two-sibling parallel batch: the accepted workspace lands `f` when the failed
+    // sibling completes the batch, and the batch records `f` as already landed.
+    assert.equal(await batcher.join({
+      key, expected: 2, workspace: landedWorkspace, context,
+      owner: { callId: 'call-landed', task: 'Land f' },
+    }), undefined);
+    const landed = await batcher.join({
+      key, expected: 2, workspace: undefined, success: false, callId: 'call-failed', context,
+    });
+    assert.deepEqual(landed.modified_paths, ['f']);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'landed file bytes\n');
+
+    fs.writeFile = async (target, data, options) => {
+      const name = String(target);
+      if (path.dirname(name) === repo && /^f\.(?:conflict|base)/.test(path.basename(name))) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${name}'`), { code: 'EACCES' });
+      }
+      return await originalWriteFile.call(fs, target, data, options);
+    };
+    const applied = await batcher.join({
+      key, expected: 1, workspace: lateWorkspace, callId: 'call-late', context,
+      owner: { callId: 'call-late', task: 'Add f/child' },
+    });
+    fs.writeFile = originalWriteFile;
+
+    assert.equal(applied.unpreserved, true, 'the unpreserved late change is flagged explicitly');
+    assert.deepEqual(applied.retained_overlays, [lateWorkspace.root], 'the batch keeps the overlay');
+    assert.deepEqual(disposed, [], 'the retained overlay is not disposed');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f/child');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /could not be preserved/);
+    assert.deepEqual(conflict.candidates, []);
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'landed file bytes\n');
+    assert.equal(await fs.readFile(path.join(lateWorkspace.upper, 'f', 'child'), 'utf8'), 'late child bytes\n',
+      'the late subtree survives in the retained overlay');
+  } finally {
+    fs.writeFile = originalWriteFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a staged empty directory over a special file keeps the live entry without flagging unpreserved', async () => {
+  // A staged directory has no file bytes to preserve: keeping the live FIFO and reporting
+  // `could not preserve this change (no conflict candidate could be written)` must not
+  // flag the settlement unpreserved and retain the overlay for nothing (merge.js:1740).
+  const repo = await makeRepo('flare-special-dir-');
+  try {
+    execFileSync('mkfifo', [path.join(repo, 'f')]);
+    const workspace = makeWorkspace(repo);
+    const stagedDir = path.join(workspace.upper, 'f');
+    await fs.mkdir(stagedDir, { recursive: true });
+
+    const merged = await mergeModifyWorkspaces(repo, [workspace], {
+      changes: [{ rel: 'f', kind: 'modified', after: stagedDir }],
+    });
+    const conflict = merged.conflicts.find(entry => entry.rel === 'f');
+    assert.ok(conflict !== undefined, JSON.stringify(merged.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, []);
+    assert.match(conflict.reason, /could not preserve this change/);
+    assert.equal(merged.unpreserved, undefined, 'nothing had file bytes to preserve');
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isFIFO(), true, 'the live special file stays');
+  } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
 });

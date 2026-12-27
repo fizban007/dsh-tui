@@ -5,12 +5,13 @@
  *
  * The module is defensive in three directions. Every `git` call runs through the shared
  * neutraliser (`src/state/checkpoints.ts`): the environment drops inherited repository
- * pointers, `GIT_CONFIG*` and `GIT_EXTERNAL_DIFF` and sets `GIT_NO_LAZY_FETCH=1` /
- * `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor`, `diff.external`, `core.pager`,
- * `core.hooksPath`, every configured `filter.<driver>.*` and
- * `diff.<driver>.(textconv|command)` are nulled — and
- * the diff calls add `--no-ext-diff` and `--no-textconv` on top, so a repository the
- * agent can write cannot run a command through `.git/config` or `.gitattributes`.
+ * pointers, `GIT_CONFIG*` and `GIT_EXTERNAL_DIFF`, sets `GIT_NO_LAZY_FETCH=1`,
+ * `GIT_NO_REPLACE_OBJECTS=1` and `GIT_TERMINAL_PROMPT=0`, and applies the fixed
+ * `BASE_NEUTRAL_CONFIG` overrides (`core.fsmonitor=false`, `diff.external=`,
+ * `core.pager=cat`, `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) through
+ * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff` and `--no-textconv` on top,
+ * so a repository the agent can write cannot run a command through `.git/config` or
+ * `.gitattributes`.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
  * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
  * missing `git`, a directory that is not a repository, or a failing command all come
@@ -278,25 +279,12 @@ function firstLine(text: string): string {
  */
 export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff> {
   // One neutralised environment for the whole read: inherited repository pointers and
-  // command-scope config are scrubbed, and every `filter.<driver>.(clean|smudge|process)`
-  // plus `diff.<driver>.(textconv|command)` this repository configures is nulled through
-  // `GIT_CONFIG_COUNT` (so `.gitattributes` drivers can never run during the diff).
-  // Fail closed: if the driver listing itself overflowed or failed, git might still run a
-  // configured driver, so no diff is produced at all.
-  let env: NodeJS.ProcessEnv
-  try {
-    env = withGitCeilingForCwd(cwd, await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS }))
-  } catch (error) {
-    // `neutralGitEnv` already explains the failure as `cannot neutralise git configuration:
-    // <detail>`; strip that lead-in so the phrase is not said twice in the final message,
-    // and keep only the first line so a multi-line git error (a corrupt `.git/config`
-    // prints the offending line and a caret) stays one readable report line.
-    const detail = firstLine(
-      (error instanceof Error ? error.message : String(error))
-        .replace(/^cannot neutralise git configuration:\s*/, ''),
-    )
-    return { ok: false, error: `could not neutralise git configuration: ${detail}` }
-  }
+  // command-scope config are scrubbed, and the fixed `BASE_NEUTRAL_CONFIG` overrides
+  // (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`,
+  // `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) are carried through
+  // `GIT_CONFIG_COUNT`. The diff calls below add `--no-ext-diff --no-textconv`, so
+  // neither `.git/config` external drivers nor `.gitattributes` textconv commands run.
+  const env = withGitCeilingForCwd(cwd, await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS }))
   const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES, env)
   if (!root.ok) {
     if (/not a git repository/i.test(root.stderr)) {
@@ -312,9 +300,10 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
 
   const branch = await readBranch(repoRoot, env)
 
-  // `--no-textconv` is what actually stops a `.gitattributes` `diff=<driver>` textconv
-  // command from running for this diff; `diff.<driver>.textconv`/`.command` are nulled in
-  // the environment as well, so both the attribute and the config are covered.
+  // `--no-ext-diff` disables an external diff driver from `.git/config` or
+  // `GIT_EXTERNAL_DIFF` (`diff.external=` in `BASE_NEUTRAL_CONFIG` also clears the
+  // configured value), and `--no-textconv` stops a `.gitattributes` `diff=<driver>`
+  // textconv command from running for this diff.
   const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!staged.ok) return { ok: false, error: firstLine(staged.stderr) || 'git diff --cached failed' }
   const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)

@@ -595,11 +595,10 @@ export function App({
   // preferences file never breaks startup).
   const registry = themeRegistry ?? DEFAULT_THEME_REGISTRY
   /**
-   * Whether the theme choice came from `DSH_TUI_THEME` rather than the user: an env
-   * override is a per-invocation choice, not a preference, so toggling another field in
-   * `/config` must not copy it into the saved file behind the user's back.
+   * The initial theme: `DSH_TUI_THEME` overrides the saved preference for this invocation
+   * only. `persistPrefs` writes only explicit overrides, so toggling another `/config` row
+   * never copies the env theme into the saved file behind the user's back.
    */
-  const themeFromEnv = useRef(envThemeOverride(process.env, registry) !== undefined).current
   const initialThemePref: ThemePreference =
     envThemeOverride(process.env, registry) ?? initialPreferences?.theme ?? 'auto'
   /**
@@ -1611,41 +1610,20 @@ export function App({
   // ---- preferences (`/theme`, `/config`, `/thinking`, `/mouse`) ----------------------------------------------- //
   /** Warned once per mount when the preferences file could not be written. */
   const prefsWarned = useRef(false)
-  /** Persist the live values plus one change; a write failure warns once and never interrupts. */
+  /**
+   * Apply one preference change to the live store and persist only that changed key.
+   *
+   * The synchronous snapshot update keeps coalesced stdin chunks building on the change
+   * the previous key just made (v0.6.4 L01). Only `overrides` reaches
+   * `persistPreferences`: a changed row never dumps the other startup-resolved values
+   * into `preferences.json` (which would shadow `config.toml [ui]` defaults) and never
+   * persists the session-ephemeral `Ctrl+O` `expanded` state. `theme` is written only
+   * when the user changes it, so no `DSH_TUI_THEME` guard is needed here. A write failure
+   * warns once and never interrupts.
+   */
   const persistPrefs = (overrides: Partial<TuiPreferences>): { ok: boolean; error?: string } => {
-    // Merge against the synchronous snapshot, not the render closure's state: two keys in
-    // one stdin write (a coalesced `/config` chunk) must build on the change the previous
-    // key just made, or the second write reverted the first to the value it had before the
-    // chunk (v0.6.4 L01).
-    const current = ui.get().prefs
-    const next: UiPrefsState = {
-      theme: overrides.theme ?? current.theme,
-      thinking: overrides.thinking ?? current.thinking,
-      mouse: overrides.mouse ?? current.mouse,
-      expanded: overrides.expanded ?? current.expanded,
-      rail: overrides.rail ?? current.rail,
-      timelineRail: overrides.timelineRail ?? current.timelineRail,
-      banner: overrides.banner ?? current.banner,
-      density: overrides.density ?? current.density,
-      footer: overrides.footer ?? current.footer,
-      notify: overrides.notify ?? current.notify,
-    }
-    setPrefs(next)
-    const result = persistPreferences({
-      // An env-pinned theme is only written when the user changes the theme itself
-      // (`/theme`, the `/config` Theme row): `overrides` then carries the new value.
-      ...(themeFromEnv && overrides.theme === undefined ? {} : { theme: next.theme }),
-      thinking: next.thinking,
-      mouse: next.mouse,
-      expanded: next.expanded,
-      rail: next.rail,
-      timelineRail: next.timelineRail,
-      banner: next.banner,
-      density: next.density,
-      footer: next.footer,
-      notify: next.notify,
-      ...overrides,
-    })
+    setPrefs(overrides)
+    const result = persistPreferences(overrides)
     if (result?.ok !== true && !prefsWarned.current) {
       prefsWarned.current = true
       controller.addNotice(`preferences not saved: ${result?.error ?? 'unknown error'}`, 'warn')
@@ -1738,6 +1716,60 @@ export function App({
       subtitle: 'select a row to change it · esc closes',
       rows: configRows(), index: 0, filter: '', filterable: false,
     })
+  }
+
+  /**
+   * Cycle one fixed-enum `/config` row from the synchronous snapshot (`ui.get().prefs`):
+   * two Enters in one stdin write step twice instead of re-applying the painted value
+   * (v0.6.4 L01), and only the changed key is persisted.
+   */
+  const cycleConfigPref = <V extends string>(
+    key: 'rail' | 'timelineRail' | 'banner' | 'density' | 'footer' | 'notify',
+    values: readonly V[],
+    label: string,
+    apply?: (next: V) => void,
+  ): void => {
+    const next = cycleValue(values, ui.get().prefs[key] as V)
+    apply?.(next)
+    persistPrefs({ [key]: next } as Partial<TuiPreferences>)
+    showFlash(`${label}: ${next}`, 2)
+  }
+
+  /** The `/config` panel's Enter actions keyed by row value. */
+  const configActions: Record<string, () => void> = {
+    theme: openThemePicker,
+    rail: () => cycleConfigPref('rail', TURN_RAIL_STYLES, 'Turn rail', setRailStyle),
+    timelineRail: () => cycleConfigPref('timelineRail', TIMELINE_RAIL_MODES, 'Timeline rail', setTimelineRailMode),
+    banner: () => cycleConfigPref('banner', BANNER_STYLES, 'Header banner', setBannerStyle),
+    density: () => cycleConfigPref('density', DENSITY_STYLES, 'Density', setDensity),
+    footer: () => cycleConfigPref('footer', FOOTER_STYLES, 'Footer', setFooterStyle),
+    thinking: () => {
+      const modes: ThinkingMode[] = ['titles', 'full', 'off']
+      const next = modes[(modes.indexOf(ui.get().prefs.thinking) + 1) % modes.length] ?? 'titles'
+      controller.setThinking(next)
+      persistPrefs({ thinking: next })
+      showFlash(`Reasoning summaries: ${next}`, 2)
+    },
+    expanded: () => {
+      const next = !ui.get().prefs.expanded
+      setExpanded(next)
+      persistPrefs({ expanded: next })
+      showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
+    },
+    mouse: () => {
+      if (!fullscreen) {
+        showFlash('Mouse capture is only available in fullscreen mode', 2)
+        return
+      }
+      const next = !ui.get().prefs.mouse
+      setMousePref(next)
+      mouseTracking.current = next
+      process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
+      if (!next) { setSelection(undefined); selectionGesture.current = undefined }
+      persistPrefs({ mouse: next })
+      showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
+    },
+    notify: () => cycleConfigPref('notify', NOTIFY_MODES, 'Notifications'),
   }
 
   const openPresetPicker = async (): Promise<void> => {
@@ -2136,67 +2168,8 @@ export function App({
     if (current.action === 'config') {
       // The panel stays open: every row toggles its value live, shows the new value in its
       // detail and persists, so the next row can be changed without reopening `/config`.
-      if (row.value === 'theme') {
-        // The Theme row replaces the panel with the live-preview `/theme` picker: choosing a
-        // palette from a list of 14+ beats cycling blind through the old three-value ring.
-        openThemePicker()
-      } else if (row.value === 'rail') {
-        // Cycle from the synchronous snapshot (`ui.get().prefs`): two Enters on this row in one
-        // stdin write must step freehand -> spineless -> freehand, not write spineless twice
-        // (v0.6.4 L01).
-        const next = cycleValue(TURN_RAIL_STYLES, ui.get().prefs.rail)
-        setRailStyle(next)
-        persistPrefs({ rail: next })
-        showFlash(`Turn rail: ${next}`, 2)
-      } else if (row.value === 'timelineRail') {
-        const next = cycleValue(TIMELINE_RAIL_MODES, ui.get().prefs.timelineRail)
-        setTimelineRailMode(next)
-        persistPrefs({ timelineRail: next })
-        showFlash(`Timeline rail: ${next}`, 2)
-      } else if (row.value === 'banner') {
-        const next = cycleValue(BANNER_STYLES, ui.get().prefs.banner)
-        setBannerStyle(next)
-        persistPrefs({ banner: next })
-        showFlash(`Header banner: ${next}`, 2)
-      } else if (row.value === 'density') {
-        const next = cycleValue(DENSITY_STYLES, ui.get().prefs.density)
-        setDensity(next)
-        persistPrefs({ density: next })
-        showFlash(`Density: ${next}`, 2)
-      } else if (row.value === 'footer') {
-        const next = cycleValue(FOOTER_STYLES, ui.get().prefs.footer)
-        setFooterStyle(next)
-        persistPrefs({ footer: next })
-        showFlash(`Footer: ${next}`, 2)
-      } else if (row.value === 'thinking') {
-        const modes: ThinkingMode[] = ['titles', 'full', 'off']
-        const next = modes[(modes.indexOf(ui.get().prefs.thinking) + 1) % modes.length] ?? 'titles'
-        controller.setThinking(next)
-        persistPrefs({ thinking: next })
-        showFlash(`Reasoning summaries: ${next}`, 2)
-      } else if (row.value === 'expanded') {
-        const next = !ui.get().prefs.expanded
-        setExpanded(next)
-        persistPrefs({ expanded: next })
-        showFlash(next ? 'Tool output: expanded' : 'Tool output: compact', 2)
-      } else if (row.value === 'mouse') {
-        if (!fullscreen) {
-          showFlash('Mouse capture is only available in fullscreen mode', 2)
-        } else {
-          const next = !ui.get().prefs.mouse
-          setMousePref(next)
-          mouseTracking.current = next
-          process.stdout.write(next ? MOUSE_TRACKING_ON : MOUSE_TRACKING_OFF)
-          if (!next) { setSelection(undefined); selectionGesture.current = undefined }
-          persistPrefs({ mouse: next })
-          showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
-        }
-      } else if (row.value === 'notify') {
-        // Cycle from the live snapshot so coalesced Enters step through the modes in order.
-        const next = cycleValue(NOTIFY_MODES, ui.get().prefs.notify)
-        persistPrefs({ notify: next })
-        showFlash(`Notifications: ${next}`, 2)
-      }
+      const action = configActions[row.value]
+      if (action !== undefined) action()
       return
     }
     setPicker(undefined)

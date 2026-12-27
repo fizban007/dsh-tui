@@ -722,9 +722,9 @@ describe('App/controller notification integration', () => {
     }
     expect(saved.at(-1)?.notify).toBe('auto')
     expect(saved.map(entry => entry.notify)).toEqual(['off', 'bel', 'osc9', 'osc777', 'auto'])
-    // Every save still carries the untouched preferences beside the new notify value.
+    // Every save carries only the changed notify key, never a full preference dump.
     for (const entry of saved) {
-      expect(entry).toMatchObject({ theme: 'auto', thinking: 'titles', mouse: true, expanded: false })
+      expect(entry).toEqual({ notify: entry.notify })
     }
     app.unmount()
     await tick()

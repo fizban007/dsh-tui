@@ -1491,6 +1491,28 @@ describe('SessionController', () => {
     expect(controller.getSnapshot().preset).toBe('other')
   })
 
+  it('clears a stale agent preset when switching to a session with no preset selection', async () => {
+    // Session A's log selects a preset; session B's log has no `agent-preset/selected`
+    // event. Entering B must reset `state.preset` instead of keeping A's badge.
+    const { connection } = fakeConnection({
+      'session/history': (params: { sessionId: string }) => ({
+        sessionId: params.sessionId,
+        header: { cwd: '/work' },
+        total: params.sessionId === 'with-preset' ? 1 : 0,
+        events: params.sessionId === 'with-preset'
+          ? [{ type: 'agent-preset/selected', time: 1, data: { agentPreset: 'flare-preset' } }]
+          : [],
+        nextCursor: null,
+      }),
+      'session/working-directory/get': () => ({ cwd: '/work' }),
+    })
+    const controller = new SessionController(connection)
+    await controller.resumeSession('with-preset')
+    expect(controller.getSnapshot().preset).toBe('flare-preset')
+    await controller.resumeSession('without-preset')
+    expect(controller.getSnapshot().preset).toBeUndefined()
+  })
+
   it('collects user-question answers as structured questions and answers', async () => {
     const { connection, request } = fakeConnection()
     const controller = new SessionController(connection)

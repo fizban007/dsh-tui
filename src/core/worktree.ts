@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
+import { mkdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import {
   BASE_NEUTRAL_CONFIG,
@@ -353,9 +353,4 @@ export async function resolveWorktree(
     }
   }
   throw new WorktreeError(`could not generate a unique worktree name after ${GENERATE_ATTEMPTS} attempts (${lastCollision})`)
-}
-
-/** Whether a resolved path still exists (used by tests/callers to confirm non-deletion). */
-export function worktreeExists(info: Pick<WorktreeInfo, 'path'>): boolean {
-  return existsSync(info.path)
 }

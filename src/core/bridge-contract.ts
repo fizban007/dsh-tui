@@ -63,23 +63,3 @@ export const BRIDGE_METHODS = {
 
 /** One core bridge verb name. */
 export type BridgeMethod = (typeof BRIDGE_METHODS)[keyof typeof BRIDGE_METHODS]
-
-/** Every core verb, in the order the bridge advertises them. */
-export const CORE_BRIDGE_METHODS: readonly BridgeMethod[] = [
-  BRIDGE_METHODS.sessionCancel,
-  BRIDGE_METHODS.sessionClose,
-  BRIDGE_METHODS.sessionSteer,
-  BRIDGE_METHODS.sessionList,
-  BRIDGE_METHODS.sessionSetConfig,
-  BRIDGE_METHODS.sessionHistory,
-  BRIDGE_METHODS.sessionContext,
-  BRIDGE_METHODS.sessionRename,
-  BRIDGE_METHODS.sessionToolFilter,
-  BRIDGE_METHODS.sessionFork,
-  BRIDGE_METHODS.llmCatalog,
-  BRIDGE_METHODS.llmModel,
-  BRIDGE_METHODS.permissionCatalog,
-  BRIDGE_METHODS.sessionSetPermission,
-  BRIDGE_METHODS.presetList,
-  BRIDGE_METHODS.presetSelect,
-]
