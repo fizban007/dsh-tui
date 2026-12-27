@@ -184,4 +184,43 @@ describe('pure request dispatch', () => {
       { ok: false, code: 'internal-error', error: 'boom', id: 9 },
     )
   })
+
+  it('forwards the optional folded flag from tuiControl insert responses', async () => {
+    for (const folded of [true, false]) {
+      const { control } = fakeTuiControl({
+        async insert(request) {
+          return {
+            ok: true,
+            applied: 'inserted',
+            submitted: false,
+            queued: false,
+            draftLength: request.text.length,
+            folded,
+          }
+        },
+      })
+      assert.deepEqual(
+        await dispatchRequest(
+          { id: `fold-${folded}`, op: 'insert', text: 'x' },
+          { tuiControl: control, instance: {} },
+        ),
+        {
+          ok: true,
+          applied: 'inserted',
+          submitted: false,
+          queued: false,
+          draftLength: 1,
+          folded,
+          id: `fold-${folded}`,
+        },
+      )
+    }
+    const { control } = fakeTuiControl({
+      async insert() {
+        return { ok: true, applied: 'inserted', submitted: false, queued: false, draftLength: 1 }
+      },
+    })
+    const reply = await dispatchRequest({ op: 'insert', text: 'x' }, { tuiControl: control, instance: {} })
+    assert.equal('folded' in reply, false)
+  })
 })

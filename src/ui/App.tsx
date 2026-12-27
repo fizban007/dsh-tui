@@ -3536,6 +3536,30 @@ export function App({
   }
 
   /**
+   * Stage inserted text through the smart-paste filter: blocks past the fold threshold
+   * become a fresh `[Pasted #N · M lines]` pill backed by `pasteStore`, anything shorter
+   * stays inline. Shared by bracketed paste and external `dsh-tui/ui-control` inserts so
+   * both use one threshold, allocator and store.
+   */
+  const stagePastedText = (
+    pasted: string,
+  ): { text: string; folded: boolean; lines: number; idExhausted: boolean } => {
+    const lines = countPasteLines(pasted)
+    if (!shouldFoldPaste(pasted)) return { text: pasted, folded: false, lines, idExhausted: false }
+    // Never hand out an id whose token the draft already contains as typed text (the pill
+    // would be born indistinguishable from the literal copy sitting beside it) nor one the
+    // store already tracks (that would overwrite a live paste). The search is bounded and
+    // every candidate is a safe, bounded id — an absurd id in a history-derived draft can
+    // therefore never spin the allocator.
+    const picked = allocatePasteId(nextPasteId.current, id =>
+      pasteStore.current.has(id) || ui.get().input.includes(formatPastePill(id, lines)))
+    if (picked === undefined) return { text: pasted, folded: false, lines, idExhausted: true }
+    nextPasteId.current = picked.next
+    pasteStore.current.set(picked.id, pasted)
+    return { text: formatPastePill(picked.id, lines), folded: true, lines, idExhausted: false }
+  }
+
+  /**
    * `dsh-tui/ui-control` reverse-RPC handler (generic external client seam).
    *
    * Reads the controller snapshot, synchronous UI store and modal refs per call so a
@@ -3585,25 +3609,17 @@ export function App({
       const queued = enqueue.call(controller, text)
       if (!queued) return { ok: false, reason: 'ui-not-ready', detail: 'prompt queue refused the insert' }
       showFlash('Queued from external client', 3)
-      return { ok: true, applied: 'queued', submitted: false, queued: true, draftLength: ui.get().input.length }
+      return {
+        ok: true, applied: 'queued', submitted: false, queued: true, folded: false,
+        draftLength: ui.get().input.length,
+      }
     }
     const draft = ui.get().input
-    const cursor = Math.max(0, Math.min(ui.get().cursor, draft.length))
-    let nextDraft: string
-    let nextCursor: number
-    if (mode === 'replace') {
-      if (draft.length > 0 && insert.force !== true) {
-        return { ok: false, reason: 'draft-non-empty', detail: 'composer already contains draft text' }
-      }
-      nextDraft = text
-      nextCursor = text.length
-    } else if (mode === 'append') {
-      nextDraft = draft.length === 0 ? text : `${draft}\n${text}`
-      nextCursor = nextDraft.length
-    } else {
-      nextDraft = `${draft.slice(0, cursor)}${text}${draft.slice(cursor)}`
-      nextCursor = cursor + text.length
+    if (mode === 'replace' && draft.length > 0 && insert.force !== true) {
+      return { ok: false, reason: 'draft-non-empty', detail: 'composer already contains draft text' }
     }
+    // Record the pre-insert snapshot BEFORE staging the paste pill and mutating the draft:
+    // Ctrl+Z must restore the prior draft (and its live pills) exactly as it was.
     undoStack.current.record(draftSnapshot())
     draftPills.current = undefined
     draftImages.current = undefined
@@ -3612,7 +3628,17 @@ export function App({
     setMenuDismissed(false)
     setMentionDismissed(false)
     lastEsc.current = undefined
-    setDraft(nextDraft, nextCursor)
+    const staged = stagePastedText(text)
+    // Reuse the composer edit path (reconciliation + undo/prune ordering + synchronous draft
+    // write) so existing `[Pasted #N]` / `[Image #N]` pills stay live alongside a new pill.
+    const nextDraft = edit((value, position) => {
+      if (mode === 'replace') return { value: staged.text, position: staged.text.length }
+      if (mode === 'append') {
+        const next = value.length === 0 ? staged.text : `${value}\n${staged.text}`
+        return { value: next, position: next.length }
+      }
+      return insertText(value, position, staged.text)
+    }, 'none')
     prunePasteStore(nextDraft)
     pruneImageStore(nextDraft)
     const applied = mode === 'append' ? 'appended' : mode === 'replace' ? 'replaced' : 'inserted'
@@ -3620,16 +3646,22 @@ export function App({
       if (!busy) {
         submitText(nextDraft)
         showFlash('Submitted from external client', 3)
-        return { ok: true, applied: 'submitted', submitted: true, queued: false, draftLength: ui.get().input.length }
+        return {
+          ok: true, applied: 'submitted', submitted: true, queued: false, folded: staged.folded,
+          draftLength: ui.get().input.length,
+        }
       }
       showFlash('Inserted into composer (busy)', 3)
       return {
         ok: true, applied, submitted: false, queued: false,
-        reason: 'busy', draftLength: nextDraft.length,
+        reason: 'busy', folded: staged.folded, draftLength: ui.get().input.length,
       }
     }
     showFlash('Inserted from external client', 2)
-    return { ok: true, applied, submitted: false, queued: false, draftLength: nextDraft.length }
+    return {
+      ok: true, applied, submitted: false, queued: false, folded: staged.folded,
+      draftLength: ui.get().input.length,
+    }
   }
 
   const uiControlHandlerRef = useRef<UiControlHandler | undefined>(undefined)
@@ -3810,26 +3842,17 @@ export function App({
       attachImage(loaded.image)
       return
     }
-    if (shouldFoldPaste(pasted)) {
-      const lines = countPasteLines(pasted)
-      // Never hand out an id whose token the draft already contains as typed text (the pill
-      // would be born indistinguishable from the literal copy sitting beside it) nor one the
-      // store already tracks (that would overwrite a live paste). The search is bounded and
-      // every candidate is a safe, bounded id — an absurd id in a history-derived draft can
-      // therefore never spin the allocator.
-      const picked = allocatePasteId(nextPasteId.current, id =>
-        pasteStore.current.has(id) || ui.get().input.includes(formatPastePill(id, lines)))
-      if (picked === undefined) {
-        // Every id in the allocation window is taken by a literal token in the draft: keep
-        // the paste inline rather than minting an indistinguishable pill or clobbering one.
-        edit((value, position) => insertText(value, position, pasted))
-        showFlash('Pasted inline (no free pill id)', 3)
-        return
-      }
-      nextPasteId.current = picked.next
-      pasteStore.current.set(picked.id, pasted)
-      edit((value, position) => insertText(value, position, formatPastePill(picked.id, lines)))
-      showFlash(`Folded ${lines} pasted lines (Ctrl+G to edit)`, 3)
+    const staged = stagePastedText(pasted)
+    if (staged.folded) {
+      edit((value, position) => insertText(value, position, staged.text))
+      showFlash(`Folded ${staged.lines} pasted lines (Ctrl+G to edit)`, 3)
+      return
+    }
+    if (staged.idExhausted) {
+      // Every id in the allocation window is taken by a literal token in the draft: keep
+      // the paste inline rather than minting an indistinguishable pill or clobbering one.
+      edit((value, position) => insertText(value, position, pasted))
+      showFlash('Pasted inline (no free pill id)', 3)
       return
     }
     edit((value, position) => insertText(value, position, pasted))

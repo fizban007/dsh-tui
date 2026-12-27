@@ -153,13 +153,18 @@ Success:
   "applied": "inserted",
   "submitted": false,
   "queued": false,
-  "draftLength": 15
+  "draftLength": 15,
+  "folded": false
 }
 ```
 
 `applied` is `inserted`, `appended`, `replaced`, `submitted` or `queued`.
 When the TUI is busy and the insert is queued/deferred, `reason: "busy"` is
-included.
+included. `folded` is an optional boolean the TUI includes on success to report
+whether smart-paste folding stored the inserted text as a `[Pasted #N]` pill
+(`true`) or inserted it inline (`false`); older TUIs may omit it. When a large
+or multi-line insert is folded, `draftLength` reflects the pill token left in
+the composer (or `0` once an idle `submit: true` expands and submits it).
 
 ## Error replies
 

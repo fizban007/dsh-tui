@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -528,7 +528,7 @@ describe('mounted App ui-control handler', () => {
         ok: true, state: 'busy', busy: true, draftLength: 0,
       })
       expect(await reverseRpc(fake, { action: 'insert', text: 'draft' })).toEqual({
-        ok: true, applied: 'inserted', submitted: false, queued: false, draftLength: 5,
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 5,
       })
       expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 5 })
     } finally {
@@ -620,12 +620,12 @@ describe('mounted App ui-control handler', () => {
       stdin.write('\x1b[D\x1b[D')
       await tick()
       expect(await reverseRpc(fake, { action: 'insert', text: 'X' })).toEqual({
-        ok: true, applied: 'inserted', submitted: false, queued: false, draftLength: 6,
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 6,
       })
       await tick()
       expect(frameContaining(stdout, 'helXlo')).toContain('helXlo')
       expect(await reverseRpc(fake, { action: 'insert', text: 'world', mode: 'append' })).toEqual({
-        ok: true, applied: 'appended', submitted: false, queued: false, draftLength: 12,
+        ok: true, applied: 'appended', submitted: false, queued: false, folded: false, draftLength: 12,
       })
       await tick()
       expect(frameContaining(stdout, 'world')).toContain('world')
@@ -634,7 +634,7 @@ describe('mounted App ui-control handler', () => {
       })
       expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 12 })
       expect(await reverseRpc(fake, { action: 'insert', text: 'fresh', mode: 'replace', force: true })).toEqual({
-        ok: true, applied: 'replaced', submitted: false, queued: false, draftLength: 5,
+        ok: true, applied: 'replaced', submitted: false, queued: false, folded: false, draftLength: 5,
       })
       await tick()
       expect(frameContaining(stdout, 'fresh')).toContain('fresh')
@@ -671,7 +671,7 @@ describe('mounted App ui-control handler', () => {
       expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ state: 'idle', draftLength: 0 })
       expect(latestPlainFrame(stdout)).not.toContain('a\u0000b')
       expect(await reverseRpc(fake, { action: 'insert', text: 'l1\r\nl2\rl3' })).toEqual({
-        ok: true, applied: 'inserted', submitted: false, queued: false, draftLength: 8,
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 8,
       })
     } finally {
       app.unmount()
@@ -692,7 +692,7 @@ describe('mounted App ui-control handler', () => {
       const externalPrompt = '<emacs-context>hello from outside</emacs-context>'
       const submitted = await reverseRpc(fake, { action: 'insert', text: externalPrompt, submit: true })
       expect(submitted).toEqual({
-        ok: true, applied: 'submitted', submitted: true, queued: false, draftLength: 0,
+        ok: true, applied: 'submitted', submitted: true, queued: false, folded: false, draftLength: 0,
       })
       await waitFor(() => queries.length === 1)
       expect(JSON.stringify(queries[0])).toContain(externalPrompt)
@@ -721,7 +721,7 @@ describe('mounted App ui-control handler', () => {
         action: 'insert', text: 'queued prompt', submit: true, queue: true,
       })
       expect(queued).toEqual({
-        ok: true, applied: 'queued', submitted: false, queued: true, draftLength: 8,
+        ok: true, applied: 'queued', submitted: false, queued: true, folded: false, draftLength: 8,
       })
       await tick()
       expect(controller.getSnapshot().queuedPrompts).toEqual(['queued prompt'])
@@ -735,7 +735,7 @@ describe('mounted App ui-control handler', () => {
       })
       expect(busyInsert).toEqual({
         ok: true, applied: 'inserted', submitted: false, queued: false,
-        reason: 'busy', draftLength: 17,
+        reason: 'busy', folded: false, draftLength: 17,
       })
       await tick()
       expect(controller.getSnapshot().queuedPrompts).toEqual(['queued prompt'])
@@ -952,4 +952,289 @@ describe('mounted App ui-control handler', () => {
       },
     })
   })
+
+  function queryText(params: Record<string, unknown>): string {
+    const blocks = params.contentBlocks as Array<{ type?: string; text?: string }> | undefined
+    return blocks?.find(block => block.type === 'text')?.text ?? ''
+  }
+
+  it('keeps short single-line inserts inline with folded false', async () => {
+    const { fake, app, stdout } = mounted()
+    try {
+      await tick()
+      expect(await reverseRpc(fake, { action: 'insert', text: 'plain line' })).toEqual({
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 10,
+      })
+      await tick()
+      expect(frameContaining(stdout, 'plain line')).toContain('plain line')
+      expect(latestPlainFrame(stdout)).not.toContain('[Pasted #')
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 10 })
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  })
+
+  it('folds large inserts into pills, preserves existing composer pills and expands them on Enter', async () => {
+    const queries: Array<Record<string, unknown>> = []
+    const { fake, app, stdin, stdout } = mounted({
+      'session/query': (params: Record<string, unknown>) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: `m${queries.length}` }
+      },
+    })
+    const imagePath = join(home, 'shot.png')
+    writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]))
+    const existingPaste = Array.from({ length: 10 }, (_, index) => `existing ${index + 1}`).join('\n')
+    const insertedText = [
+      '<emacs-context>',
+      ...Array.from({ length: 8 }, (_, index) => `(context ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    const appendedText = [
+      '<emacs-context>',
+      ...Array.from({ length: 7 }, (_, index) => `(extra ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    try {
+      await tick()
+      stdin.write(`\x1b[200~${imagePath}\x1b[201~`)
+      await tick()
+      stdin.write(`\x1b[200~${existingPaste}\x1b[201~`)
+      await tick()
+      expect(frameContaining(stdout, '[Image #1]')).toContain('[Image #1]')
+      expect(frameContaining(stdout, '[Pasted #1 · 10 lines]')).toContain('[Pasted #1 · 10 lines]')
+      const baseLength = '[Image #1][Pasted #1 · 10 lines]'.length
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: baseLength })
+
+      const insertedToken = '[Pasted #2 · 10 lines]'
+      expect(await reverseRpc(fake, { action: 'insert', text: insertedText })).toEqual({
+        ok: true, applied: 'inserted', submitted: false, queued: false,
+        folded: true, draftLength: baseLength + insertedToken.length,
+      })
+      await tick()
+      expect(frameContaining(stdout, '[Image #1]')).toContain('[Image #1]')
+      expect(frameContaining(stdout, '[Pasted #1 · 10 lines]')).toContain('[Pasted #1 · 10 lines]')
+      expect(frameContaining(stdout, insertedToken)).toContain(insertedToken)
+      expect(latestPlainFrame(stdout)).not.toContain('(context 8)')
+
+      const appendedToken = '[Pasted #3 · 9 lines]'
+      const appendedLength = baseLength + insertedToken.length + 1 + appendedToken.length
+      expect(await reverseRpc(fake, { action: 'insert', text: appendedText, mode: 'append' })).toEqual({
+        ok: true, applied: 'appended', submitted: false, queued: false,
+        folded: true, draftLength: appendedLength,
+      })
+      await tick()
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: appendedLength })
+      expect(frameContaining(stdout, appendedToken)).toContain(appendedToken)
+      expect(latestPlainFrame(stdout)).not.toContain('(extra 7)')
+
+      // Enter expands every live pill and attaches the kept image; no token reaches the model.
+      stdin.write('\r')
+      await tick()
+      await waitFor(() => queries.length === 1)
+      expect(queryText(queries[0]!)).toBe(`${existingPaste}${insertedText}\n${appendedText}`)
+      const blocks = queries[0]!.contentBlocks as Array<{ type?: string }> | undefined
+      expect(blocks?.filter(block => block.type === 'image')).toHaveLength(1)
+      expect(JSON.stringify(queries[0])).not.toContain('[Pasted #')
+      expect(JSON.stringify(queries[0])).not.toContain('[Image #')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
+  it('submits a folded idle insert as the full expanded text', async () => {
+    const queries: Array<Record<string, unknown>> = []
+    const { fake, app, stdout } = mounted({
+      'session/query': (params: Record<string, unknown>) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: `m${queries.length}` }
+      },
+    })
+    const externalPrompt = [
+      '<emacs-context>',
+      ...Array.from({ length: 10 }, (_, index) => `(line ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    try {
+      await tick()
+      expect(await reverseRpc(fake, { action: 'insert', text: externalPrompt, submit: true })).toEqual({
+        ok: true, applied: 'submitted', submitted: true, queued: false, folded: true, draftLength: 0,
+      })
+      await waitFor(() => queries.length === 1)
+      expect(queryText(queries[0]!)).toBe(externalPrompt)
+      expect(queryText(queries[0]!)).not.toContain('[Pasted #')
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 0 })
+      await tick()
+      expect(latestPlainFrame(stdout)).not.toContain('[Pasted #')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
+  it('queues busy folded inserts raw and keeps busy non-queue inserts folded for a later submit', async () => {
+    const queries: Array<Record<string, unknown>> = []
+    const { fake, controller, app, stdin, stdout } = mounted({
+      'session/query': (params: Record<string, unknown>) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: `m${queries.length}` }
+      },
+    })
+    const queuedText = [
+      '<emacs-context>',
+      ...Array.from({ length: 8 }, (_, index) => `(queued ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    const deferredText = [
+      '<emacs-context>',
+      ...Array.from({ length: 8 }, (_, index) => `(deferred ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    try {
+      await tick()
+      const sessionId = controller.getSnapshot().sessionId
+      expect(await reverseRpc(fake, { action: 'insert', text: 'keep' })).toEqual({
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 4,
+      })
+      fake.notify('session.status', { sessionId, status: 'running' })
+      await tick()
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ state: 'busy', draftLength: 4 })
+
+      expect(await reverseRpc(fake, {
+        action: 'insert', text: queuedText, submit: true, queue: true,
+      })).toEqual({
+        ok: true, applied: 'queued', submitted: false, queued: true, folded: false, draftLength: 4,
+      })
+      expect(controller.getSnapshot().queuedPrompts).toEqual([queuedText])
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ state: 'busy', draftLength: 4 })
+      await tick()
+      expect(latestPlainFrame(stdout)).not.toContain('[Pasted #')
+
+      const token = '[Pasted #1 · 10 lines]'
+      expect(await reverseRpc(fake, { action: 'insert', text: deferredText, submit: true })).toEqual({
+        ok: true, applied: 'inserted', submitted: false, queued: false,
+        reason: 'busy', folded: true, draftLength: 4 + token.length,
+      })
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({
+        state: 'busy', draftLength: 4 + token.length,
+      })
+      await tick()
+      expect(frameContaining(stdout, token)).toContain(token)
+      expect(latestPlainFrame(stdout)).not.toContain('(deferred 8)')
+      expect(queries).toHaveLength(0)
+
+      // A later manual Enter expands the retained pill to the full payload.
+      fake.notify('session.status', { sessionId, status: 'idle' })
+      await tick()
+      stdin.write('\r')
+      await tick()
+      await waitFor(() => queries.length === 1)
+      expect(queryText(queries[0]!)).toBe(`keep${deferredText}`)
+      expect(queryText(queries[0]!)).not.toContain('[Pasted #')
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 0 })
+      expect(controller.getSnapshot().queuedPrompts).toEqual([queuedText])
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
+  it('restores the previous draft and its pills with Ctrl+Z after a folded insert', async () => {
+    const queries: Array<Record<string, unknown>> = []
+    const { fake, app, stdin, stdout } = mounted({
+      'session/query': (params: Record<string, unknown>) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: `m${queries.length}` }
+      },
+    })
+    const existingPaste = Array.from({ length: 10 }, (_, index) => `prior ${index + 1}`).join('\n')
+    const appendedText = [
+      '<emacs-context>',
+      ...Array.from({ length: 8 }, (_, index) => `(undone ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    try {
+      await tick()
+      stdin.write(`\x1b[200~${existingPaste}\x1b[201~`)
+      await tick()
+      expect(frameContaining(stdout, '[Pasted #1 · 10 lines]')).toContain('[Pasted #1 · 10 lines]')
+      const baseLength = '[Pasted #1 · 10 lines]'.length
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: baseLength })
+
+      const token = '[Pasted #2 · 10 lines]'
+      expect(await reverseRpc(fake, { action: 'insert', text: appendedText, mode: 'append' })).toEqual({
+        ok: true, applied: 'appended', submitted: false, queued: false,
+        folded: true, draftLength: baseLength + 1 + token.length,
+      })
+      await tick()
+      expect(latestPlainFrame(stdout)).toContain('[Pasted #2 · 10 lines]')
+
+      stdin.write('\x1a')
+      await tick()
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: baseLength })
+      await tick()
+      expect(latestPlainFrame(stdout)).toContain('[Pasted #1 · 10 lines]')
+      expect(latestPlainFrame(stdout)).not.toContain('[Pasted #2')
+
+      // The restored pill is still live; the undone insert's payload was pruned.
+      stdin.write('\r')
+      await tick()
+      await waitFor(() => queries.length === 1)
+      expect(queryText(queries[0]!)).toBe(existingPaste)
+      expect(JSON.stringify(queries[0])).not.toContain('[Pasted #')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
+
+  it('folds large mode:replace inserts with force after guarding a non-empty draft', async () => {
+    const queries: Array<Record<string, unknown>> = []
+    const { fake, app, stdin, stdout } = mounted({
+      'session/query': (params: Record<string, unknown>) => {
+        queries.push(params)
+        return { kind: 'prompt', messageId: `m${queries.length}` }
+      },
+    })
+    const replacement = [
+      '<emacs-context>',
+      ...Array.from({ length: 8 }, (_, index) => `(replacement ${index + 1})`),
+      '</emacs-context>',
+    ].join('\n')
+    try {
+      await tick()
+      expect(await reverseRpc(fake, { action: 'insert', text: 'old draft' })).toEqual({
+        ok: true, applied: 'inserted', submitted: false, queued: false, folded: false, draftLength: 9,
+      })
+      expect(await reverseRpc(fake, { action: 'insert', text: replacement, mode: 'replace' })).toEqual({
+        ok: false, reason: 'draft-non-empty', detail: 'composer already contains draft text',
+      })
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: 9 })
+      expect(latestPlainFrame(stdout)).not.toContain('[Pasted #')
+
+      const token = '[Pasted #1 · 10 lines]'
+      expect(await reverseRpc(fake, {
+        action: 'insert', text: replacement, mode: 'replace', force: true,
+      })).toEqual({
+        ok: true, applied: 'replaced', submitted: false, queued: false,
+        folded: true, draftLength: token.length,
+      })
+      await tick()
+      expect(await reverseRpc(fake, { action: 'status' })).toMatchObject({ draftLength: token.length })
+      expect(frameContaining(stdout, token)).toContain(token)
+      expect(latestPlainFrame(stdout)).not.toContain('old draft')
+      expect(latestPlainFrame(stdout)).not.toContain('(replacement 8)')
+
+      stdin.write('\r')
+      await tick()
+      await waitFor(() => queries.length === 1)
+      expect(queryText(queries[0]!)).toBe(replacement)
+      expect(queryText(queries[0]!)).not.toContain('[Pasted #')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 20_000)
 })

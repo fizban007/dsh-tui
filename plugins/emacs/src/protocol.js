@@ -160,6 +160,7 @@ function mapInsertResponse(response) {
         ? response.draftLength
         : 0,
       ...(response.reason === undefined ? {} : { reason: response.reason }),
+      ...(typeof response.folded === 'boolean' ? { folded: response.folded } : {}),
     }
   }
   return mapTuiError(response)

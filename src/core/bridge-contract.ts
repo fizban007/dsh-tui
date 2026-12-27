@@ -89,6 +89,8 @@ export interface UiControlInsertOk {
   queued: boolean
   draftLength: number
   reason?: 'busy'
+  /** Whether smart-paste folding stored the inserted text as a `[Pasted #N]` pill. */
+  folded?: boolean
 }
 
 export interface UiControlError {
