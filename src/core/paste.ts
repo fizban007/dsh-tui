@@ -345,10 +345,21 @@ export function highestPasteIdIn(text: string): number {
   return highest
 }
 
-/** Drop stored pastes whose pill no longer appears in the draft (deleted or replaced). */
-export function pruneUnusedPills(value: string, store: Map<number, string>): void {
+/**
+ * Drop stored pastes whose pill no longer appears in the draft (deleted or replaced).
+ * `keepValues` carries other live texts — undo snapshots and a stashed draft — whose pill
+ * tokens still name stored payloads, so those payloads survive pruning too.
+ */
+export function pruneUnusedPills(
+  value: string,
+  store: Map<number, string>,
+  keepValues: readonly string[] = [],
+): void {
   if (store.size === 0) return
   const used = new Set(findPastePills(value, store).map(match => match.id))
+  for (const kept of keepValues) {
+    for (const match of findPastePills(kept, store)) used.add(match.id)
+  }
   for (const id of [...store.keys()]) {
     if (!used.has(id)) store.delete(id)
   }

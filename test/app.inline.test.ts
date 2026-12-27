@@ -9921,3 +9921,295 @@ describe('profile dock (chrome.dockLines)', () => {
     await tick()
   })
 })
+
+describe('composer editing polish (Piece #5: word jumps, draft undo, draft stash)', () => {
+  const tenLines = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join('\n')
+
+  function mountComposer(
+    controller: SessionController,
+    options: { editExternal?: typeof editInExternalEditor } = {},
+  ): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    stdout.columns = 100
+    stdout.rows = 30
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(options.editExternal === undefined ? {} : { editExternal: options.editExternal }),
+    }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  const press = async (stdin: PassThrough, keys: string): Promise<void> => {
+    stdin.write(keys)
+    await tick()
+  }
+
+  const typeChars = async (stdin: PassThrough, text: string): Promise<void> => {
+    for (const ch of text) await press(stdin, ch)
+  }
+
+  const paste = async (stdin: PassThrough, text: string): Promise<void> => {
+    await press(stdin, `\x1b[200~${text}\x1b[201~`)
+  }
+
+  it('binds word jumps to Alt/Ctrl left/right and Alt+B/F, and word delete to Alt+D', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountComposer(controller)
+    await tick()
+    const submitAfter = async (text: string, keys: string[], marker: string): Promise<void> => {
+      await press(stdin, text)
+      for (const key of keys) await press(stdin, key)
+      await press(stdin, marker)
+      await press(stdin, '\r')
+    }
+    // Ctrl+← / Alt+← / Alt+B move to the start of the previous word.
+    await submitAfter('alpha beta gamma', ['\x1b[1;5D'], '1')
+    await submitAfter('alpha beta gamma', ['\x1b[1;3D'], '2')
+    await submitAfter('alpha beta gamma', ['\x1bb'], '3')
+    // Ctrl+→ / Alt+→ / Alt+F move to the end of the current/next word.
+    await submitAfter('alpha beta gamma', ['\x01', '\x1b[1;5C'], '4')
+    await submitAfter('alpha beta gamma', ['\x01', '\x1b[1;3C'], '5')
+    await submitAfter('alpha beta gamma', ['\x01', '\x1bf'], '6')
+    // Code-point boundaries: a jump around an emoji never splits its surrogate pair.
+    await submitAfter('a🚀b c', ['\x1b[1;5D'], 'X')
+    // Alt+D deletes the following word as one undoable edit.
+    await submitAfter('one two', ['\x01', '\x1bd'], 'Z')
+    expect(sent).toEqual([
+      'alpha beta 1gamma',
+      'alpha beta 2gamma',
+      'alpha beta 3gamma',
+      'alpha4 beta gamma',
+      'alpha5 beta gamma',
+      'alpha6 beta gamma',
+      'a🚀b Xc',
+      'Z two',
+    ])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('Ctrl+Z coalesces typed runs, restores bulk edits/clears, and flashes when empty', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountComposer(controller)
+    await tick()
+
+    // Five single-character writes coalesce into one undo step.
+    await typeChars(stdin, 'hello')
+    await press(stdin, '\x1a')
+    await press(stdin, 'world')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['world'])
+
+    // Word-level coalescing: undo removes the last word, leaving the earlier one.
+    await typeChars(stdin, 'hello world')
+    await press(stdin, '\x1a')
+    await press(stdin, 'again')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('hello again')
+
+    // A destructive edit (Ctrl+W) is its own undo point restoring the whole word.
+    await press(stdin, 'one two')
+    await press(stdin, '\x17')
+    await press(stdin, '\x1a')
+    await press(stdin, '!')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('one two!')
+
+    // Ctrl+K (kill-line) and Ctrl+U (kill to line start) are also distinct undo points.
+    await press(stdin, 'hello world')
+    await press(stdin, '\x01')
+    await press(stdin, '\x0b')
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('hello world')
+    await press(stdin, 'keep tail')
+    await press(stdin, '\x15')
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('keep tail')
+
+    // Esc draft clear is undoable.
+    await press(stdin, 'keep me')
+    await press(stdin, '\x1b')
+    await new Promise(resolve => { setTimeout(resolve, 70) })
+    await tick()
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('keep me')
+
+    // Submitting clears the undo stack; Ctrl+Z on empty flashes a hint.
+    await press(stdin, 'abc')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('abc')
+    await press(stdin, '\x1a')
+    await press(stdin, 'def')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('def')
+    await press(stdin, '\x1a')
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('Nothing to undo')
+  }, 20_000)
+
+  it('records the external editor return as an undo point', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const editExternal: typeof editInExternalEditor = async () => ({
+      ok: true, text: 'rewritten draft', changed: true, editor: 'vim',
+    })
+    const { app, stdin } = mountComposer(controller, { editExternal })
+    await tick()
+    await press(stdin, 'original')
+    await press(stdin, '\x07')
+    await tick()
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['original'])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('records an inline paste as one undo point', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountComposer(controller)
+    await tick()
+    await press(stdin, 'before')
+    await paste(stdin, 'one\ntwo')
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['before'])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('clears undo history and then the stash on a session switch', async () => {
+    const stateAt = (sessionId: string): SessionState => baseState([], { sessionId, status: 'idle', inFlight: false })
+    const { controller, set, sent } = fakeController(stateAt('s1'))
+    const { app, stdin, stdout } = mountComposer(controller)
+    await tick()
+    await press(stdin, 'one')
+    set(stateAt('s2'))
+    await tick()
+    // The composer text survives the switch, but its undo snapshot does not: the clear
+    // flashes instead of winning back the empty state, and Enter sends the surviving text.
+    await press(stdin, '\x1a')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['one'])
+
+    await press(stdin, 'keep')
+    await press(stdin, '\x1bs')
+    set(stateAt('s3'))
+    await tick()
+    await press(stdin, '\x1bs')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['one'])
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('No stashed draft')
+  }, 20_000)
+
+  it('Alt+S stashes, restores, swaps, and auto-restores the stashed draft after submit', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountComposer(controller)
+    await tick()
+    // Stash clears the composer; the second Alt+S pops it back.
+    await press(stdin, 'first draft')
+    await press(stdin, '\x1bs')
+    await press(stdin, '\x1bs')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['first draft'])
+
+    // Submitting another prompt auto-restores the stash into the empty composer.
+    await press(stdin, 'stashed note')
+    await press(stdin, '\x1bs')
+    await press(stdin, 'next prompt')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['first draft', 'next prompt'])
+    await press(stdin, '\r')
+    expect(sent).toEqual(['first draft', 'next prompt', 'stashed note'])
+
+    // With both a draft and a stash present, Alt+S swaps them; submitting auto-restores
+    // the swapped-out draft.
+    await press(stdin, 'one')
+    await press(stdin, '\x1bs')
+    await press(stdin, 'two')
+    await press(stdin, '\x1bs')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('one')
+    await press(stdin, '\r')
+    expect(sent.at(-1)).toBe('two')
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('flashes the stash and swap hints', async () => {
+    const first = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const stashed = mountComposer(first.controller)
+    await tick()
+    await press(stashed.stdin, 'one')
+    await press(stashed.stdin, '\x1bs')
+    stashed.app.unmount()
+    await tick()
+    expect(stashed.stdout.text()).toContain('Draft stashed (Alt+S to restore)')
+
+    const second = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const swapped = mountComposer(second.controller)
+    await tick()
+    await press(swapped.stdin, 'one')
+    await press(swapped.stdin, '\x1bs')
+    await press(swapped.stdin, 'two')
+    await press(swapped.stdin, '\x1bs')
+    swapped.app.unmount()
+    await tick()
+    expect(swapped.stdout.text()).toContain('Drafts swapped (Alt+S to swap back)')
+  }, 20_000)
+
+  it('Alt+S on an empty composer with no stash flashes a hint', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin, stdout } = mountComposer(controller)
+    await tick()
+    await press(stdin, '\x1bs')
+    await press(stdin, '\r')
+    expect(sent).toEqual([])
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('No stashed draft')
+  }, 20_000)
+
+  it('keeps a folded-paste payload alive across Ctrl+Z undo', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountComposer(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    await press(stdin, '\x7f') // Backspace removes the whole pill.
+    await press(stdin, '\x1a') // Ctrl+Z restores the pill token…
+    await press(stdin, '\r')
+    // …and its verbatim payload survived pruning, so it expands on submit.
+    expect(sent).toEqual([tenLines])
+    app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('keeps a folded-paste payload alive across Alt+S stash and auto-restore on submit', async () => {
+    const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const { app, stdin } = mountComposer(controller)
+    await tick()
+    await paste(stdin, tenLines)
+    await press(stdin, '\x1bs')
+    await press(stdin, 'next prompt')
+    await press(stdin, '\r')
+    expect(sent).toEqual(['next prompt'])
+    // The stash came back into the composer with its pill payload intact.
+    await press(stdin, '\r')
+    expect(sent).toEqual(['next prompt', tenLines])
+    app.unmount()
+    await tick()
+  }, 20_000)
+})

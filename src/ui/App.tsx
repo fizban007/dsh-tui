@@ -22,8 +22,10 @@ import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS,
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
-  deleteBackward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
-  nextCodePoint, normalizePaste, prevCodePoint,
+  DraftUndoStack, deleteBackward, deleteWordBackward, deleteWordForward, insertText, killToEndOfLine,
+  lineEnd, lineStart, moveCursorDown, moveCursorUp, moveWordBackward, moveWordForward,
+  nextCodePoint, normalizePaste, prevCodePoint, restoreStashedAfterSubmit, stashOrSwapDraft,
+  type DraftSnapshot,
 } from '../core/input.js'
 import {
   buildLogLinesSplit, cellWidth, createLogRenderCache, mutableTailStart, sanitizeRow, sanitizeRowCached, sliceViewport, wrapParagraphs,
@@ -1001,10 +1003,26 @@ export function App({
    * browsing, and handed back when `↓` returns to the draft.
    */
   const draftPills = useRef<Map<number, string> | undefined>(undefined)
-  /** Drop every folded paste (session switch, a submission that went through, an editor edit). */
+  /** Bounded draft undo stack (`Ctrl+Z`); cleared on submission and session switch. */
+  const undoStack = useRef(new DraftUndoStack())
+  /** One stashed draft (`Alt+S`); cleared on session switch. */
+  const stashedDraft = useRef<DraftSnapshot | undefined>(undefined)
+  /** The current composer state as an undo/stash snapshot. */
+  const draftSnapshot = (): DraftSnapshot => ({ value: ui.get().input, cursor: ui.get().cursor })
+  /** Draft texts whose folded-paste payloads pruning must retain. */
+  const retainedDraftValues = (): string[] => {
+    const values = undoStack.current.referencedValues()
+    if (stashedDraft.current !== undefined) values.push(stashedDraft.current.value)
+    return values
+  }
+  /** Drop stored pastes no live draft, undo snapshot or stashed draft still references. */
+  const prunePasteStore = (value: string = ui.get().input): void => {
+    pruneUnusedPills(value, pasteStore.current, retainedDraftValues())
+  }
+  /** Drop every folded paste not needed by the undo stack or stashed draft. */
   const clearPasteStore = (): void => {
-    pasteStore.current.clear()
     draftPills.current = undefined
+    pruneUnusedPills('', pasteStore.current, retainedDraftValues())
   }
   /**
    * Move the pill allocator past every `#N` any pill-shaped token in `text` names.
@@ -1189,9 +1207,12 @@ export function App({
     }
     draft.current = ''
     draftPills.current = undefined
+    // Undo history and a stashed draft belong to the session being left.
+    undoStack.current.clear()
+    stashedDraft.current = undefined
     // A folded paste still sitting in the composer keeps its stored text across the switch:
     // prune only the entries no live pill token refers to instead of clearing the whole store.
-    pruneUnusedPills(composer, pasteStore.current)
+    prunePasteStore(composer)
   }, [state.sessionId])
   useEffect(() => {
     // A replaced or dismissed approval ends the previous request's state: a press armed on its
@@ -1475,9 +1496,15 @@ export function App({
           showFlash(`Unchanged (${result.editor})`, 2)
           return
         }
-        // What came back is plain text: any pill it replaced is now dead weight.
+        // The editor replacement is one undo point; any pill it replaced stays stored while
+        // that undo snapshot references it, then pruning drops all unneeded payloads.
+        const beforeEditor = draftSnapshot()
+        if (beforeEditor.value !== result.text || beforeEditor.cursor !== result.text.length) {
+          undoStack.current.record(beforeEditor)
+        }
         clearPasteStore()
         setDraft(result.text)
+        prunePasteStore(result.text)
         setMenuDismissed(false)
         setMentionDismissed(false)
         updateHistoryIndex(null)
@@ -2496,6 +2523,21 @@ export function App({
     })()
   }
 
+  /** Esc/Ctrl+C draft clear: remember it in history, as an undo point and keep its pastes. */
+  const clearDraftWithUndo = (): void => {
+    const before = draftSnapshot()
+    if (before.value.length > 0) {
+      undoStack.current.record(before)
+      // History keeps what the draft really said: a folded paste expands before it is
+      // saved, and the cleared draft takes its folded pastes with it.
+      remember(expandPastePills(before.value, pasteStore.current))
+    }
+    clearPasteStore()
+    setDraft('', 0)
+    prunePasteStore('')
+    showFlash('Cleared · ↑ brings it back', 2)
+  }
+
   const submitText = (text: string): void => {
     // A folded paste submits its verbatim text: the pill is only what the prompt shows.
     // Expanding first means `/`, `!`, history and the model all see the real text.
@@ -2555,10 +2597,16 @@ export function App({
       showFlash('Still running — wait for the turn to finish', 2)
       return
     }
-    // The submission goes through: the pills it just expanded are done with.
-    clearPasteStore()
+    // The submission goes through: the draft and its undo history are done, any pills it
+    // expanded are dropped, and a stashed draft returns to the now-empty composer so the
+    // user can keep writing it immediately.
+    draftPills.current = undefined
     clearHint()
-    setDraft('', 0)
+    undoStack.current.clear()
+    const restoredDraft = restoreStashedAfterSubmit(stashedDraft.current, { value: '', cursor: 0 })
+    stashedDraft.current = restoredDraft.stash
+    setDraft(restoredDraft.draft.value, restoredDraft.draft.cursor)
+    prunePasteStore(restoredDraft.draft.value)
     setMenuDismissed(false)
     setMentionDismissed(false)
     updateHistoryIndex(null)
@@ -2622,7 +2670,11 @@ export function App({
    * caller that must hand the very same text on — Ctrl+G combined with typeahead in one
    * chunk opens the editor on the text it just inserted — never reads a stale render value.
    */
-  const edit = (transform: (value: string, position: number) => { value: string; position: number }): string => {
+  const edit = (
+    transform: (value: string, position: number) => { value: string; position: number },
+    undoMode: 'bulk' | 'typing' | 'none' = 'bulk',
+    insertedText?: string,
+  ): string => {
     clearHint()
     // The live draft, not the render's: two callbacks can land in one stdin chunk (paste
     // then Enter, two pastes), and the second must transform the first one's result.
@@ -2647,9 +2699,22 @@ export function App({
       if (position >= rekey.oldEnd) position += growth
       else if (position > rekey.oldStart) position = Math.min(rekey.start + (position - rekey.oldStart), rekey.end)
     }
+    if (undoMode !== 'none' && (reconciled.value !== base || position !== caretAt)) {
+      const before: DraftSnapshot = { value: base, cursor: caretAt }
+      const after: DraftSnapshot = { value: reconciled.value, cursor: position }
+      const simpleInsert = insertedText !== undefined
+        && result.value === base.slice(0, caretAt) + insertedText + base.slice(caretAt)
+        && reconciled.value === result.value
+        && position === result.position
+      if (undoMode === 'typing' && simpleInsert && insertedText !== undefined) {
+        undoStack.current.recordInsert(before, after, insertedText)
+      } else {
+        undoStack.current.record(before)
+      }
+    }
     // A pill the edit removed (or rewrote) leaves its verbatim text behind: drop what the
-    // draft no longer names.
-    pruneUnusedPills(reconciled.value, pasteStore.current)
+    // draft, undo history and stashed draft no longer name.
+    prunePasteStore(reconciled.value)
     // Editing abandons any history browsing: a stashed draft's pastes are gone for good.
     draftPills.current = undefined
     setDraft(reconciled.value, position)
@@ -2988,7 +3053,10 @@ export function App({
     const token = activeMention(composer, ui.get().cursor)
     if (token === undefined) return
     const fragment = `@${candidate.path}${candidate.kind === 'directory' ? '/' : ' '}`
-    setDraft(`${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`, token.start + fragment.length)
+    const next = `${composer.slice(0, token.start)}${fragment}${composer.slice(token.end)}`
+    if (next !== composer) undoStack.current.record({ value: composer, cursor: ui.get().cursor })
+    setDraft(next, token.start + fragment.length)
+    prunePasteStore(next)
     updateHistoryIndex(null)
     draftPills.current = undefined
     setMenuDismissed(false)
@@ -4044,11 +4112,7 @@ export function App({
         if (busy) { lastEsc.current = undefined; notifyTrackerRef.current?.cancelTurn(); void controller.cancel(); return }
         if (ui.get().input.length > 0) {
           lastEsc.current = undefined
-          // History keeps what the draft really said: a folded paste expands before it is
-          // saved, and the cleared draft takes its folded pastes with it.
-          remember(expandPastePills(ui.get().input, pasteStore.current))
-          clearPasteStore()
-          setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
+          clearDraftWithUndo()
           return
         }
         // Idle with a parked queue (a turn that failed or was interrupted never drains it):
@@ -4086,9 +4150,7 @@ export function App({
         }
         if (busy) { notifyTrackerRef.current?.cancelTurn(); void controller.cancel(); return }
         if (ui.get().input.length > 0) {
-          remember(expandPastePills(ui.get().input, pasteStore.current))
-          clearPasteStore()
-          setDraft('', 0); showFlash('Cleared · ↑ brings it back', 2)
+          clearDraftWithUndo()
           return
         }
         quit()
@@ -4303,6 +4365,63 @@ export function App({
       return
     }
 
+    if (key.ctrl && chunk === 'z') {
+      const snapshot = undoStack.current.undo()
+      if (snapshot === undefined) {
+        showFlash('Nothing to undo', 1)
+        return
+      }
+      clearHint()
+      if (ui.get().historyIndex !== null) {
+        pasteStore.current = draftPills.current ?? pasteStore.current
+        draftPills.current = undefined
+        updateHistoryIndex(null)
+      }
+      setDraft(snapshot.value, snapshot.cursor)
+      prunePasteStore(snapshot.value)
+      setMenuDismissed(false)
+      setMentionDismissed(false)
+      lastEsc.current = undefined
+      return
+    }
+    // Word jumps: Alt+←/Ctrl+← and Alt+B back, Alt+→/Ctrl+→ and Alt+F forward. Alt+D
+    // deletes the next word (Emacs kill-word). Ink parses CSI 1;3D / 1;5D (and C) into
+    // leftArrow/rightArrow with meta/ctrl set, so both encodings arrive through these flags.
+    if (key.leftArrow && (key.meta || key.ctrl)) { setDraft(draftText, moveWordBackward(draftText, caret)); return }
+    if (key.rightArrow && (key.meta || key.ctrl)) { setDraft(draftText, moveWordForward(draftText, caret)); return }
+    if (key.meta && !key.ctrl) {
+      const lower = chunk.toLowerCase()
+      if (lower === 'b') { setDraft(draftText, moveWordBackward(draftText, caret)); return }
+      if (lower === 'f') { setDraft(draftText, moveWordForward(draftText, caret)); return }
+      if (lower === 'd') { edit((value, position) => deleteWordForward(value, position)); return }
+      if (lower === 's') {
+        const result = stashOrSwapDraft(stashedDraft.current, draftSnapshot())
+        if (result.action === 'empty') {
+          showFlash('No stashed draft', 2)
+          return
+        }
+        stashedDraft.current = result.stash
+        undoStack.current.breakCoalescing()
+        clearHint()
+        if (ui.get().historyIndex !== null) {
+          pasteStore.current = draftPills.current ?? pasteStore.current
+          updateHistoryIndex(null)
+        }
+        draftPills.current = undefined
+        setDraft(result.draft.value, result.draft.cursor)
+        prunePasteStore(result.draft.value)
+        setMenuDismissed(false)
+        setMentionDismissed(false)
+        lastEsc.current = undefined
+        showFlash(
+          result.action === 'stashed' ? 'Draft stashed (Alt+S to restore)'
+            : result.action === 'swapped' ? 'Drafts swapped (Alt+S to swap back)'
+              : 'Draft restored',
+          2,
+        )
+        return
+      }
+    }
     if (key.ctrl && chunk === 'a') { setDraft(draftText, lineStart(draftText, caret)); return }
     if (key.ctrl && chunk === 'e') { setDraft(draftText, lineEnd(draftText, caret)); return }
     if (key.home) { setDraft(draftText, lineStart(draftText, caret)); return }
@@ -4317,11 +4436,7 @@ export function App({
     }
     if (key.ctrl && chunk === 'u') { edit((value, position) => ({ value: value.slice(position), position: 0 })); return }
     if (key.ctrl && chunk === 'w') {
-      edit((value, position) => {
-        const before = value.slice(0, position)
-        const trimmed = before.replace(/\S+\s*$/, '')
-        return { value: trimmed + value.slice(position), position: trimmed.length }
-      })
+      edit((value, position) => deleteWordBackward(value, position))
       return
     }
     if (key.backspace) {
@@ -4379,12 +4494,16 @@ export function App({
           : edit((value, position) => ({
               value: value.slice(0, position) + typeText + value.slice(position),
               position: position + typeText.length,
-            }))
+            }), 'typing', typeText)
         openExternalEditor(draft)
         return
       }
       if (cleaned.length === 0) return
-      edit((value, position) => ({ value: value.slice(0, position) + cleaned + value.slice(position), position: position + cleaned.length }))
+      edit(
+        (value, position) => ({ value: value.slice(0, position) + cleaned + value.slice(position), position: position + cleaned.length }),
+        'typing',
+        cleaned,
+      )
     }
   }, { isActive: true })
 

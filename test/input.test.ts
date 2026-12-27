@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  deleteBackward, deleteForward, insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp,
-  nextCodePoint, normalizePaste, prevCodePoint,
+  DraftUndoStack, MAX_UNDO_SNAPSHOTS, deleteBackward, deleteForward, deleteWordBackward, deleteWordForward,
+  insertText, killToEndOfLine, lineEnd, lineStart, moveCursorDown, moveCursorUp, moveWordBackward,
+  moveWordForward, nextCodePoint, normalizePaste, prevCodePoint, restoreStashedAfterSubmit, stashOrSwapDraft,
 } from '../src/core/input.js'
 
 describe('Ctrl-K (kill-line, prompt_toolkit semantics)', () => {
@@ -165,5 +166,201 @@ describe('UTF-16 surrogate-safe editing (Wave B2)', () => {
     expect(moveCursorDown(`abc\n${rocket}`, 3)).toBe(6)
     // an offset inside a surrogate pair snaps to the boundary instead of splitting it
     expect(moveCursorUp(draft, 2)).toBeUndefined()
+  })
+})
+
+describe('word-level cursor movement and deletion', () => {
+  it('moves backward and forward over ASCII words and clamps at the ends', () => {
+    const text = 'hello world'
+    expect(moveWordBackward(text, 11)).toBe(6)
+    expect(moveWordBackward(text, 8)).toBe(6)
+    expect(moveWordBackward(text, 6)).toBe(0)
+    expect(moveWordBackward(text, 5)).toBe(0)
+    expect(moveWordBackward(text, 3)).toBe(0)
+    expect(moveWordBackward(text, 0)).toBe(0)
+    expect(moveWordBackward(text, 99)).toBe(6)
+    expect(moveWordForward(text, 0)).toBe(5)
+    expect(moveWordForward(text, 2)).toBe(5)
+    expect(moveWordForward(text, 5)).toBe(11)
+    expect(moveWordForward(text, 6)).toBe(11)
+    expect(moveWordForward(text, 11)).toBe(11)
+    expect(moveWordForward(text, 99)).toBe(11)
+  })
+
+  it('operates on code points (astral emoji and CJK stay whole)', () => {
+    const rocket = '🚀'
+    const text = `a${rocket}b 你好 世界`
+    // a=0, rocket=1-2, b=3, space=4, 你=5, 好=6, space=7, 世=8, 界=9
+    expect(moveWordForward(text, 0)).toBe(4)
+    expect(moveWordForward(text, 4)).toBe(7)
+    expect(moveWordForward(text, 7)).toBe(10)
+    expect(moveWordBackward(text, 10)).toBe(8)
+    expect(moveWordBackward(text, 8)).toBe(5)
+    expect(moveWordBackward(text, 5)).toBe(0)
+    expect(moveWordBackward(text, 4)).toBe(0)
+    // Offsets inside the surrogate pair snap to a code-point boundary.
+    expect(moveWordForward(text, 2)).toBe(4)
+    expect(moveWordBackward(text, 2)).toBe(0)
+    expect(splitsPair(text, 2)).toBe(true)
+    expect(splitsPair(text, moveWordForward(text, 0))).toBe(false)
+    expect(splitsPair(text, moveWordBackward(text, 10))).toBe(false)
+  })
+
+  it('treats punctuation as part of its whitespace-delimited word, matching Ctrl+W', () => {
+    const text = 'foo.bar baz'
+    expect(moveWordForward(text, 0)).toBe(7)
+    expect(moveWordForward(text, 7)).toBe(11)
+    expect(moveWordBackward(text, 11)).toBe(8)
+    expect(moveWordBackward(text, 8)).toBe(0)
+    // Whitespace-only text has no word to land on; both directions clamp.
+    expect(moveWordForward('   \n ', 0)).toBe(5)
+    expect(moveWordBackward('   \n ', 5)).toBe(0)
+  })
+
+  it('crosses lines and indentation cleanly', () => {
+    const text = 'one two\nthree four'
+    // one=0-2, space=3, two=4-6, \n=7, three=8-12, space=13, four=14-17
+    expect(moveWordForward(text, 3)).toBe(7)
+    expect(moveWordForward(text, 7)).toBe(13)
+    expect(moveWordForward(text, 13)).toBe(18)
+    expect(moveWordBackward(text, 18)).toBe(14)
+    expect(moveWordBackward(text, 14)).toBe(8)
+    expect(moveWordBackward(text, 13)).toBe(8)
+    expect(moveWordBackward(text, 9)).toBe(8)
+  })
+
+  it('deleteWordBackward keeps the old Ctrl+W semantics and never splits a surrogate pair', () => {
+    expect(deleteWordBackward('hello world', 11)).toEqual({ value: 'hello ', position: 6 })
+    expect(deleteWordBackward('hello world', 8)).toEqual({ value: 'hello rld', position: 6 })
+    expect(deleteWordBackward('one two\nthree four', 13)).toEqual({ value: 'one two\n four', position: 8 })
+    expect(deleteWordBackward('foo bar  ', 9)).toEqual({ value: 'foo ', position: 4 })
+    expect(deleteWordBackward('abc', 0)).toEqual({ value: 'abc', position: 0 })
+    const rocket = '🚀'
+    const text = `a${rocket}b`
+    const deleted = deleteWordBackward(text, text.length)
+    expect(deleted).toEqual({ value: '', position: 0 })
+    expect(wellFormed(deleted.value)).toBe(true)
+  })
+
+  it('deleteWordForward removes the following word (or whitespace + next word) cleanly', () => {
+    expect(deleteWordForward('hello world', 0)).toEqual({ value: ' world', position: 0 })
+    expect(deleteWordForward('hello world', 5)).toEqual({ value: 'hello', position: 5 })
+    expect(deleteWordForward('hello world', 11)).toEqual({ value: 'hello world', position: 11 })
+    expect(deleteWordForward('one two\nthree', 3)).toEqual({ value: 'one\nthree', position: 3 })
+    const rocket = '🚀'
+    const text = `a${rocket} b`
+    const deleted = deleteWordForward(text, 0)
+    expect(deleted).toEqual({ value: ' b', position: 0 })
+    expect(wellFormed(deleted.value)).toBe(true)
+  })
+})
+
+describe('bounded draft undo (Ctrl+Z)', () => {
+  const typeString = (undo: DraftUndoStack, start: { value: string; cursor: number }, text: string): { value: string; cursor: number } => {
+    let before = start
+    for (const ch of text) {
+      const after = { value: before.value + ch, cursor: before.cursor + ch.length }
+      undo.recordInsert(before, after, ch)
+      before = after
+    }
+    return before
+  }
+
+  it('coalesces consecutive single-character inserts in one run into a single step', () => {
+    const undo = new DraftUndoStack()
+    const end = typeString(undo, { value: '', cursor: 0 }, 'hello')
+    expect(end).toEqual({ value: 'hello', cursor: 5 })
+    expect(undo.size).toBe(1)
+    expect(undo.referencedValues()).toEqual([''])
+    expect(undo.undo()).toEqual({ value: '', cursor: 0 })
+    expect(undo.undo()).toBeUndefined()
+  })
+
+  it('starts a new step at a new word after whitespace while keeping spaces with the prior run', () => {
+    const undo = new DraftUndoStack()
+    const end = typeString(undo, { value: '', cursor: 0 }, 'hello world')
+    expect(end).toEqual({ value: 'hello world', cursor: 11 })
+    expect(undo.size).toBe(2)
+    expect(undo.undo()).toEqual({ value: 'hello ', cursor: 6 })
+    expect(undo.undo()).toEqual({ value: '', cursor: 0 })
+    expect(undo.undo()).toBeUndefined()
+  })
+
+  it('breaks coalescing on cursor moves, multi-character inserts and breakCoalescing', () => {
+    const undo = new DraftUndoStack()
+    undo.recordInsert({ value: '', cursor: 0 }, { value: 'a', cursor: 1 }, 'a')
+    // The cursor moved to the start before typing: before no longer matches the run end.
+    undo.recordInsert({ value: 'a', cursor: 0 }, { value: 'ba', cursor: 1 }, 'b')
+    expect(undo.size).toBe(2)
+    undo.recordInsert({ value: 'ba', cursor: 1 }, { value: 'baXY', cursor: 3 }, 'XY')
+    expect(undo.size).toBe(3)
+    undo.breakCoalescing()
+    undo.recordInsert({ value: 'baXY', cursor: 3 }, { value: 'baXYZ', cursor: 4 }, 'Z')
+    expect(undo.size).toBe(4)
+    expect(undo.undo()?.value).toBe('baXY')
+  })
+
+  it('records distinct bulk edit steps and caps retained snapshots at 50', () => {
+    expect(MAX_UNDO_SNAPSHOTS).toBe(50)
+    const undo = new DraftUndoStack()
+    for (let index = 0; index < 60; index += 1) {
+      undo.record({ value: `v${index}`, cursor: index % 3 })
+    }
+    expect(undo.size).toBe(50)
+    expect(undo.referencedValues()).toHaveLength(50)
+    expect(undo.referencedValues()[0]).toBe('v10')
+    expect(undo.undo()?.value).toBe('v59')
+    for (let index = 0; index < 49; index += 1) expect(undo.undo()).toBeDefined()
+    expect(undo.undo()).toBeUndefined()
+
+    const tiny = new DraftUndoStack(2)
+    tiny.record({ value: 'a', cursor: 1 })
+    tiny.record({ value: 'b', cursor: 1 })
+    tiny.record({ value: 'c', cursor: 1 })
+    expect(tiny.size).toBe(2)
+    expect(tiny.referencedValues()).toEqual(['b', 'c'])
+    tiny.clear()
+    expect(tiny.size).toBe(0)
+    expect(tiny.undo()).toBeUndefined()
+    // Recording the same state twice does not add a duplicate no-op step.
+    const duplicate = new DraftUndoStack()
+    duplicate.record({ value: 'same', cursor: 2 })
+    duplicate.record({ value: 'same', cursor: 2 })
+    expect(duplicate.size).toBe(1)
+  })
+})
+
+describe('draft stash (Alt+S)', () => {
+  it('stashes a non-empty draft, restores into an empty composer, and swaps when both are non-empty', () => {
+    const stashed = stashOrSwapDraft(undefined, { value: 'draft', cursor: 5 })
+    expect(stashed).toEqual({
+      stash: { value: 'draft', cursor: 5 },
+      draft: { value: '', cursor: 0 },
+      action: 'stashed',
+    })
+    expect(stashOrSwapDraft(stashed.stash, { value: '', cursor: 0 })).toEqual({
+      stash: undefined,
+      draft: { value: 'draft', cursor: 5 },
+      action: 'restored',
+    })
+    expect(stashOrSwapDraft({ value: 'old', cursor: 1 }, { value: 'new', cursor: 3 })).toEqual({
+      stash: { value: 'new', cursor: 3 },
+      draft: { value: 'old', cursor: 1 },
+      action: 'swapped',
+    })
+    expect(stashOrSwapDraft(undefined, { value: '', cursor: 0 }).action).toBe('empty')
+  })
+
+  it('clamps cursor offsets and auto-restores only into an empty composer after submit', () => {
+    const stashed = stashOrSwapDraft(undefined, { value: 'abc', cursor: 99 })
+    expect(stashed.stash).toEqual({ value: 'abc', cursor: 3 })
+    expect(restoreStashedAfterSubmit({ value: 'stashed', cursor: 2 }, { value: '', cursor: 0 })).toEqual({
+      stash: undefined,
+      draft: { value: 'stashed', cursor: 2 },
+      restored: true,
+    })
+    expect(restoreStashedAfterSubmit({ value: 'stashed', cursor: 2 }, { value: 'current', cursor: 3 }))
+      .toMatchObject({ restored: false })
+    expect(restoreStashedAfterSubmit(undefined, { value: '', cursor: 0 }).restored).toBe(false)
   })
 })

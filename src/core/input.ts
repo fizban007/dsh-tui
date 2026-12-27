@@ -138,3 +138,224 @@ export function moveCursorDown(value: string, position: number): number | undefi
   const nextEnd = lineEnd(value, nextStart)
   return offsetAtColumn(value, nextStart, nextEnd, column)
 }
+
+// ---- word-level movement/deletion -------------------------------------------------------------------------- //
+//
+// Words are whitespace-delimited runs of code points, exactly the unit Ctrl-W has always
+// deleted (`\S+\s*$`): punctuation and emoji belong to the run beside them, while newlines
+// and spaces separate words. Every offset is a code-point boundary.
+
+const WHITESPACE_CHAR = /^\s$/u
+
+function isWhitespaceChar(char: string): boolean {
+  return WHITESPACE_CHAR.test(char)
+}
+
+/** The cursor offset at the start of the word before `position`, skipping whitespace first. */
+export function moveWordBackward(value: string, position: number): number {
+  let at = snapToBoundary(value, position)
+  while (at > 0) {
+    const previous = prevCodePoint(value, at)
+    if (!isWhitespaceChar(value.slice(previous, at))) break
+    at = previous
+  }
+  while (at > 0) {
+    const previous = prevCodePoint(value, at)
+    if (isWhitespaceChar(value.slice(previous, at))) break
+    at = previous
+  }
+  return at
+}
+
+/**
+ * The cursor offset at the end of the word after `position`: from inside a word it moves
+ * to that word's end, and from whitespace it skips whitespace and moves past the next word.
+ */
+export function moveWordForward(value: string, position: number): number {
+  const at = snapToBoundary(value, position)
+  if (at >= value.length) return value.length
+  let index = at
+  const next = nextCodePoint(value, index)
+  if (isWhitespaceChar(value.slice(index, next))) {
+    while (index < value.length) {
+      const end = nextCodePoint(value, index)
+      if (!isWhitespaceChar(value.slice(index, end))) break
+      index = end
+    }
+  }
+  while (index < value.length) {
+    const end = nextCodePoint(value, index)
+    if (isWhitespaceChar(value.slice(index, end))) break
+    index = end
+  }
+  return index
+}
+
+/** Backspace-word (Ctrl-W): delete the word and trailing whitespace before the cursor. */
+export function deleteWordBackward(value: string, position: number): EditResult {
+  const at = snapToBoundary(value, position)
+  const start = moveWordBackward(value, at)
+  if (start === at) return { value, position: at }
+  return { value: value.slice(0, start) + value.slice(at), position: start }
+}
+
+/** Delete-word-forward (Alt-D): delete the word after the cursor, keeping the cursor put. */
+export function deleteWordForward(value: string, position: number): EditResult {
+  const at = snapToBoundary(value, position)
+  const end = moveWordForward(value, at)
+  if (end === at) return { value, position: at }
+  return { value: value.slice(0, at) + value.slice(end), position: at }
+}
+
+// ---- bounded draft undo & stash ---------------------------------------------------------------------------- //
+
+/** One reversible draft state: the text and the cursor offset to restore with it. */
+export interface DraftSnapshot {
+  value: string
+  cursor: number
+}
+
+/** Maximum undo snapshots retained; the oldest are dropped first. */
+export const MAX_UNDO_SNAPSHOTS = 50
+
+function sameDraft(a: DraftSnapshot, b: DraftSnapshot): boolean {
+  return a.value === b.value && a.cursor === b.cursor
+}
+
+function clampSnapshot(snapshot: DraftSnapshot): DraftSnapshot {
+  const value = typeof snapshot.value === 'string' ? snapshot.value : ''
+  const cursor = Number.isFinite(snapshot.cursor)
+    ? Math.max(0, Math.min(value.length, Math.floor(snapshot.cursor)))
+    : value.length
+  return { value, cursor }
+}
+
+function codePointLength(text: string): number {
+  let count = 0
+  for (let index = 0; index < text.length; index = nextCodePoint(text, index)) count += 1
+  return count
+}
+
+/**
+ * Small bounded undo history for the prompt draft (`Ctrl+Z`).
+ *
+ * Each entry is the snapshot to restore: the state before a distinct edit. Consecutive
+ * single-code-point inserts coalesce while they stay in the same run (typing a word is one
+ * undo step); a new word after whitespace, a cursor jump, or any destructive/bulk edit
+ * starts a fresh undo point. `record()` is for those distinct edits (Ctrl-U/W/K, paste,
+ * editor return, Esc clear, deletions).
+ */
+export class DraftUndoStack {
+  private entries: DraftSnapshot[] = []
+  private typingEnd: DraftSnapshot | undefined
+  private readonly limit: number
+
+  constructor(limit: number = MAX_UNDO_SNAPSHOTS) {
+    const bounded = Number.isFinite(limit) ? Math.floor(limit) : MAX_UNDO_SNAPSHOTS
+    this.limit = Math.max(1, bounded)
+  }
+
+  /** Number of retained snapshots (never above the cap). */
+  get size(): number {
+    return this.entries.length
+  }
+
+  clear(): void {
+    this.entries = []
+    this.typingEnd = undefined
+  }
+
+  /** Stop coalescing the next insert with the previous typing run (cursor jump, stash). */
+  breakCoalescing(): void {
+    this.typingEnd = undefined
+  }
+
+  /** Draft values referenced by retained undo steps (paste-pill pruning keeps their pills). */
+  referencedValues(): string[] {
+    return this.entries.map(entry => entry.value)
+  }
+
+  /** Record the state before one distinct destructive or bulk edit. */
+  record(before: DraftSnapshot): void {
+    this.push(before)
+    this.typingEnd = undefined
+  }
+
+  /** Record a single-code-point insertion, coalescing consecutive inserts in the same run. */
+  recordInsert(before: DraftSnapshot, after: DraftSnapshot, inserted: string): void {
+    const single = codePointLength(inserted) === 1
+    if (single && this.typingEnd !== undefined && sameDraft(this.typingEnd, before)) {
+      const insertedIsSpace = isWhitespaceChar(inserted)
+      const beforeChar = before.cursor > 0
+        ? before.value.slice(prevCodePoint(before.value, before.cursor), before.cursor)
+        : ''
+      // Typing a new word after whitespace begins a fresh undo step; whitespace stays
+      // coalesced with the word it follows, so undoing removes one word at a time.
+      const startsNewWord = !insertedIsSpace && beforeChar.length > 0 && isWhitespaceChar(beforeChar)
+      if (!startsNewWord) {
+        this.typingEnd = clampSnapshot(after)
+        return
+      }
+    }
+    this.push(before)
+    this.typingEnd = single ? clampSnapshot(after) : undefined
+  }
+
+  /** Pop one undo step: the state to restore, or `undefined` when there is nothing to undo. */
+  undo(): DraftSnapshot | undefined {
+    const snapshot = this.entries.pop()
+    this.typingEnd = undefined
+    return snapshot === undefined ? undefined : { value: snapshot.value, cursor: snapshot.cursor }
+  }
+
+  private push(snapshot: DraftSnapshot): void {
+    const next = clampSnapshot(snapshot)
+    const top = this.entries[this.entries.length - 1]
+    if (top !== undefined && sameDraft(top, next)) return
+    this.entries.push(next)
+    if (this.entries.length > this.limit) this.entries.splice(0, this.entries.length - this.limit)
+  }
+}
+
+/** The result of one `Alt+S` stash toggle: the new stash and the draft to show. */
+export interface DraftStashResult {
+  stash: DraftSnapshot | undefined
+  draft: DraftSnapshot
+  action: 'stashed' | 'swapped' | 'restored' | 'empty'
+}
+
+/**
+ * `Alt+S`: stash a non-empty draft (clearing the composer), swap it with an existing stash,
+ * or pop an existing stash back into an empty composer.
+ */
+export function stashOrSwapDraft(stash: DraftSnapshot | undefined, current: DraftSnapshot): DraftStashResult {
+  const currentSnap = clampSnapshot(current)
+  const stashSnap = stash === undefined ? undefined : clampSnapshot(stash)
+  const hasCurrent = currentSnap.value.length > 0
+  const hasStash = stashSnap !== undefined && stashSnap.value.length > 0
+  if (hasCurrent) {
+    if (hasStash) {
+      return { stash: currentSnap, draft: stashSnap, action: 'swapped' }
+    }
+    return { stash: currentSnap, draft: { value: '', cursor: 0 }, action: 'stashed' }
+  }
+  if (hasStash) {
+    return { stash: undefined, draft: stashSnap, action: 'restored' }
+  }
+  return { stash: stashSnap, draft: currentSnap, action: 'empty' }
+}
+
+/**
+ * Auto-restore after a prompt submission cleared the composer: pop the stashed draft only
+ * when it has text and the composer is empty.
+ */
+export function restoreStashedAfterSubmit(
+  stash: DraftSnapshot | undefined,
+  current: DraftSnapshot,
+): { stash: DraftSnapshot | undefined; draft: DraftSnapshot; restored: boolean } {
+  const currentSnap = clampSnapshot(current)
+  if (currentSnap.value.length > 0 || stash === undefined) return { stash, draft: currentSnap, restored: false }
+  const stashSnap = clampSnapshot(stash)
+  if (stashSnap.value.length === 0) return { stash: undefined, draft: currentSnap, restored: false }
+  return { stash: undefined, draft: stashSnap, restored: true }
+}

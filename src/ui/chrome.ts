@@ -31,7 +31,9 @@ export const SHORTCUTS: Array<[string, string]> = [
   ['esc', 'stop the model'], ['esc esc', 'rewind, or clear'], ['ctrl+o', 'command output'],
   ['ctrl+t', 'toggle thinking'],
   ['pgup pgdn', 'scroll'], ['ctrl+f', 'search'],
-  ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'], ['ctrl+d', 'quit'],
+  ['alt+↑ ↓', 'your messages'], ['ctrl+l', 'redraw'],
+  ['ctrl+w', 'delete word'], ['ctrl+z', 'undo draft'], ['alt+← →', 'word jump'], ['alt+s', 'stash/restore draft'],
+  ['ctrl+d', 'quit'],
 ]
 
 /**

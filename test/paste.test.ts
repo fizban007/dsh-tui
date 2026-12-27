@@ -194,6 +194,24 @@ describe('smart paste folding (Wave 2C)', () => {
     expect(empty.size).toBe(0)
   })
 
+  it('keeps pastes referenced by undo snapshots or a stashed draft when pruning', () => {
+    const store = new Map<number, string>([
+      [1, lines(10)],
+      [2, lines(8)],
+      [3, lines(9)],
+    ])
+    const undoValue = `undo ${formatPastePill(1, 10)}`
+    const stashValue = `stash ${formatPastePill(2, 8)}`
+    pruneUnusedPills(`live ${formatPastePill(3, 9)}`, store, [undoValue, stashValue])
+    expect([...store.keys()].sort()).toEqual([1, 2, 3])
+    // Without the stash reference, only the undo snapshot keeps its pill alive.
+    pruneUnusedPills('', store, [undoValue])
+    expect([...store.keys()].sort()).toEqual([1])
+    // No keep values: everything unreferenced is dropped as before.
+    pruneUnusedPills('', store)
+    expect(store.size).toBe(0)
+  })
+
   it('re-keys the genuine pill when a literal copy of its exact token is typed beside it', () => {
     const text = lines(10)
     const store = new Map<number, string>([[1, text]])
