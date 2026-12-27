@@ -1263,7 +1263,6 @@ export function apply(ctx, config) {
               kind: 'btw',
             });
           },
-          onControl: control => registerWorkerControl(session.id, control),
           onSummary: meta => record(meta),
         });
         // A cancelled run resolves with the worker's "cancelled" summary; surface it as a cancel.

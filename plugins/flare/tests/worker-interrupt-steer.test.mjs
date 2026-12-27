@@ -443,3 +443,77 @@ test('the agent service registers running workers for staged interrupt and steer
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test('main-turn interrupt and steer routing ignore a concurrent /btw side question', { timeout: 20_000 }, async (t) => {
+  const repo = await makeRepo('flare-agent-btw-control-');
+  try {
+    const probe = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, probe))) {
+      await fs.rm(repo, { recursive: true, force: true });
+      return;
+    }
+    const { service: clientService, starts } = scriptedClient([
+      { name: 'shell', args: { command: 'sleep 30', cwd: '.', timeout_seconds: 30 }, continuation: 'btw-cont-1' },
+      { name: 'finish', args: { success: true, summary: 'btw finished', pins: [] }, continuation: 'btw-cont-2' },
+    ]);
+    const progress = [];
+    const service = {
+      ...clientService,
+      emitWorkerProgress(event) { progress.push(event); },
+    };
+    const tools = new Map();
+    applyAgent({
+      get: name => (name === 'flare'
+        ? service
+        : name === 'workingDirectory'
+          ? { get: () => repo }
+          : undefined),
+      on() {},
+      systemPrompt: { section() {} },
+      tools: { register: tool => { tools.set(tool.name, tool); } },
+    }, AgentConfig({
+      systemPrompt: '',
+      loadAgentsMd: false,
+      progressUpdates: false,
+      safetyEnabled: false,
+      allowUnsafe: true,
+      safetyThreshold: 0.9,
+    }));
+    const sessionId = 'sess-btw-control';
+    const session = {
+      id: sessionId,
+      header: { cwd: repo },
+      deriveMessages: () => [{
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call-scout', name: 'scout', arguments: '{"question":"prior"}' }],
+        source: { replayState: { response: { continuationId: 'trunk-cont' } } },
+      }],
+    };
+    const agent = { session, model: { current: () => ({}) } };
+    const btwRun = service.runBtw({
+      agent,
+      question: 'side question',
+      callId: 'btw-1',
+      signal: new AbortController().signal,
+    }).catch(error => error);
+    await waitFor(
+      () => progress.some(event => event.phase === 'tool' && event.tool === 'shell'),
+      5000,
+      'the /btw side question to start its shell tool',
+    );
+    await sleep(30);
+    // `/btw` is a separate side question: main-turn stage-one Esc and session/steer must
+    // never reach its tool or queue a steer into it.
+    assert.equal(service.steerActiveWorkers(sessionId, 'main-turn steer'), 0);
+    assert.equal(service.interruptActiveTool(sessionId), false);
+    assert.deepEqual(service.cancelBtw({ sessionId, callId: 'btw-1' }), { cancelled: 1 });
+    const outcome = await btwRun;
+    assert.equal(outcome instanceof Error, true);
+    assert.match(outcome.message, /btw cancelled/);
+    assert.equal(starts.length, 1);
+    assert.equal(service.steerActiveWorkers(sessionId, 'late'), 0);
+    assert.equal(service.interruptActiveTool(sessionId), false);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

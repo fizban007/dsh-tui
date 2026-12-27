@@ -4112,7 +4112,7 @@ export function App({
         if (busy) {
           lastEsc.current = undefined
           // A profile may consume Esc by interrupting only its active tool while keeping
-          // its workspace alive (Flare's staged Esc). Only a fall-through stops the turn:
+          // its workspace alive (a profile's staged Esc). Only a fall-through stops the turn:
           // the profile gets the first chance, then a second Esc or an idle-tool turn
           // cancels the whole turn as before.
           let interrupted: EscapeResult | undefined
