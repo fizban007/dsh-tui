@@ -24,7 +24,7 @@ Requirements:
 # Install globally from GitHub (npm 12+ requires --allow-git=root for git specs):
 npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git
 # Or pin a release tag:
-npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.8.2
+npm install -g --allow-git=root git+https://github.com/fizban007/dsh-tui.git#v0.8.3
 
 # Or install from a local checkout:
 pnpm install && pnpm build && npm link
