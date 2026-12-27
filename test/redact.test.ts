@@ -4,7 +4,7 @@ import {
   redactUrlCredentials, secretValues, urlHasCredentials,
 } from '../src/core/redact.js'
 import { dshProcessEnv } from '../src/dsh/spawn.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 import { ciBudget } from './support/timing.js'
 
 describe('diagnostic redaction', () => {
@@ -652,8 +652,8 @@ describe('effective secret values', () => {
 })
 
 describe('the environment the child is spawned with', () => {
-  const spawnTarget = (env: Record<string, string> = {}): ResolvedTarget => ({
-    name: 'stub', profile: 'stub', dshHome: '/home/someone/.dsh', cwd: '/repo', patches: [], env,
+  const spawnTarget = (env: Record<string, string> = {}): ResolvedProfile => ({
+    name: 'stub', dshProfile: 'stub', dshHome: '/home/someone/.dsh', cwd: '/repo', patches: [], env,
   })
 
   it('scans the child env object as-is, launcher-added keys included', () => {

@@ -7,12 +7,12 @@ import { summarizeOverlay, writeOverlay, type OverlayOptions, type OverlaySummar
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { defaultRouteFromDump, readProfileDumpAsync } from './profile.js'
 import { dshBin, dshCliVersion, dshProcessEnv } from './spawn.js'
-import type { ConfigOverrides, DshRow, ModelRoute, ResolvedTarget, ServerInfo } from '../types.js'
+import type { ConfigOverrides, DshRow, ModelRoute, ResolvedProfile, ServerInfo } from '../types.js'
 
 export type ConnectionMode = 'bridge' | 'stock'
 
 export interface ConnectOptions {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   /** Defaults to 'bridge' when a bridge path is supplied, otherwise 'stock'. */
   mode?: ConnectionMode
   bridgePath?: string
@@ -47,12 +47,12 @@ export function connectAbortedError(): Error {
  * given, so the server's own default stands.
  */
 export function initializeParams(
-  target: ResolvedTarget,
+  profile: ResolvedProfile,
   route: ModelRoute,
   options: { maxTokens?: number } = {},
 ): Record<string, unknown> {
   return {
-    cwd: target.cwd,
+    cwd: profile.cwd,
     provider: route.provider,
     model: route.model,
     ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
@@ -68,7 +68,7 @@ export interface ConnectionExit {
 }
 
 export interface Connection {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   mode: ConnectionMode
   route: ModelRoute
   child: ChildProcessWithoutNullStreams
@@ -150,24 +150,24 @@ async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
 }
 
 export async function connect(options: ConnectOptions): Promise<Connection> {
-  const { target } = options
+  const { profile } = options
   const callerSignal = options.signal
   const signalAborted = (): boolean => callerSignal?.aborted === true
   if (signalAborted()) throw connectAbortedError()
   // Asynchronous so a launch can overlap the dump with loading the TUI and probing the
   // terminal theme instead of blocking the event loop on `dsh --dump-config`. The caller's
   // signal aborts the dump too (startup audit H1): an aborted launch never waits for it.
-  const dump = await readProfileDumpAsync(target, callerSignal)
+  const dump = await readProfileDumpAsync(profile, callerSignal)
   if (signalAborted()) throw connectAbortedError()
   const dshVersion = dshCliVersion()
   const rows = dump.rows
   const fallback = defaultRouteFromDump(rows)
-  const provider = target.provider ?? fallback?.provider
-  const model = target.model ?? fallback?.model
+  const provider = profile.provider ?? fallback?.provider
+  const model = profile.model ?? fallback?.model
   if (provider === undefined || model === undefined) {
-    throw new Error(`target "${target.name}" (profile ${target.profile}) has no provider/model; set them in config or pass --provider/--model`)
+    throw new Error(`profile "${profile.name}" (dsh profile ${profile.dshProfile}) has no provider/model; set them in config or pass --provider/--model`)
   }
-  const reasoningEffort = target.effort ?? fallback?.reasoningEffort
+  const reasoningEffort = profile.effort ?? fallback?.reasoningEffort
   const route: ModelRoute = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 
   const mode: ConnectionMode = options.mode ?? (options.bridgePath === undefined ? 'stock' : 'bridge')
@@ -177,7 +177,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
     ...(options.additionalWritableRoots === undefined ? {} : { additionalWritableRoots: options.additionalWritableRoots }),
   }
-  const overlay = writeOverlay(target, rows, overlayOptions)
+  const overlay = writeOverlay(profile, rows, overlayOptions)
   const overlaySummary = summarizeOverlay(rows, overlayOptions)
   // The overlay lives in a fresh temp directory until `close()` removes it. Between here
   // and the successful return, a signal (or any thrown error) would otherwise leave it in
@@ -236,17 +236,17 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
   // Our overlay goes last so its disabled rows, inserts and CLI-flag config overrides
   // win over the profile and over any user-configured `--patch` files.
-  const args = ['--profile', target.profile]
-  for (const patch of target.patches) args.push('--patch', patch)
+  const args = ['--profile', profile.dshProfile]
+  for (const patch of profile.patches) args.push('--patch', patch)
   args.push('--patch', overlay.path)
-  const childEnv = dshProcessEnv(target)
+  const childEnv = dshProcessEnv(profile)
   // Diagnostics are collected and displayed in several places (`/diag`, `probe`, `raw`,
   // startup errors), so redact at this one boundary: the secrets are scanned from the
   // very object the child is spawned with (`childEnv`), so anything the launcher adds
-  // to it is covered along with the inherited and target values.
+  // to it is covered along with the inherited and profile values.
   const secrets = environmentSecretValues(childEnv)
   const child = spawn(dshBin(), args, {
-    cwd: target.cwd,
+    cwd: profile.cwd,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     // Own process group on POSIX (v0.6.6 A02): a wrapper script around `dsh` leaves its
@@ -346,7 +346,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     // `initialize` loses and its rejection is absorbed by `Promise.race`.
     const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, callerSignal])
     init = await Promise.race([
-      client.request('initialize', initializeParams(target, route, {
+      client.request('initialize', initializeParams(profile, route, {
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
       }), { signal }),
       abortPromise,
@@ -393,7 +393,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   detachStartupSignals()
 
   return {
-    target, mode, route, child, client, serverInfo, capabilities,
+    profile, mode, route, child, client, serverInfo, capabilities,
     ...(dshVersion === undefined ? {} : { dshVersion }),
     overlayPath: overlay.path, overlayText: overlay.text, overlaySummary, rows,
     stderrLines, protocolWarnings, onExit, diagnostics, close,

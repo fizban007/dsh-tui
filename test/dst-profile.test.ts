@@ -37,7 +37,7 @@ function rowTexts(lines: RenderedLine[]): string[] {
 }
 
 const stateWith = sessionStateFactory({
-  sessionId: 's1', target: 'dsh-base', profile: 'dsh-tui',
+  sessionId: 's1', profile: 'dsh-base', dshProfile: 'dsh-tui',
   route: { provider: 'deepseek', model: 'deepseek-chat' },
   bridgeMethods: ['session/cancel', 'session/history'],
   profileExtension: undefined,
@@ -530,7 +530,7 @@ function fakeBridge(handlers: Record<string, (params: any) => unknown> = {}): {
   let onNotification: (method: string, params: unknown) => void = () => {}
   let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
   const connection = {
-    target: { name: 'dsh-base', profile: 'dsh-tui', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
+    profile: { name: 'dsh-base', dshProfile: 'dsh-tui', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
     route: { provider: 'deepseek', model: 'deepseek-chat' },
     capabilities: { dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/history', 'session/list'] } },
     serverInfo: { name: 'dsh', version: '0.0.0' },

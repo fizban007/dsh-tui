@@ -10,7 +10,7 @@ import {
   parseExecPermission, parseExecTimeout, parseExecToolList, promptReadsStdin, resolveExecPrompt, runExec,
 } from '../src/commands/exec.js'
 import type { Connection } from '../src/dsh/connection.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 import { FLARE_BRIDGE_METHODS, makeFakeConnection } from './support/fixtures.js'
 
 /** A PNG's magic bytes: the only thing `--image` validation trusts. */
@@ -23,8 +23,8 @@ function scratch(): string {
   return mkdtempSync(join(tmpdir(), 'dsh-tui-exec-'))
 }
 
-function target(cwd = '/work', env: Record<string, string> = { API_KEY: 'sk-secret-12345678' }): ResolvedTarget {
-  return { name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env }
+function profile(cwd = '/work', env: Record<string, string> = { API_KEY: 'sk-secret-12345678' }): ResolvedProfile {
+  return { name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env }
 }
 
 /** Capture the two output surfaces `runExec` uses. */
@@ -49,7 +49,7 @@ async function captureRun(run: () => Promise<number>): Promise<{ code: number; o
 
 /** Drive one scripted fake connection through `runExec`. */
 function fakeFor(handlers: Record<string, (params: any) => unknown>) {
-  return makeFakeConnection(handlers, { target: { cwd: '/work' } })
+  return makeFakeConnection(handlers, { profile: { cwd: '/work' } })
 }
 
 type Fake = ReturnType<typeof fakeFor>
@@ -217,7 +217,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hello', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     expect(result.out).toBe('the final answer\n')
@@ -244,7 +244,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const ok = await captureRun(async () => {
-      const code = await runExec({ target: target(), mode: 'bridge', prompt: 'hello', connect: async () => fake.connection })
+      const code = await runExec({ profile: profile(), mode: 'bridge', prompt: 'hello', connect: async () => fake.connection })
       order.push('run-returned')
       return code
     })
@@ -260,7 +260,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/wait': async () => { throw new Error('subagent crashed: unrecovered agent/error') },
     })
     const failed = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', connect: async () => failing.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hello', connect: async () => failing.connection,
     }))
     expect(failed.code).toBe(1)
     expect(failed.out).toBe('')
@@ -277,7 +277,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const run = captureRun(() => runExec({
-      target: target(), mode: 'stock', prompt: 'hello', connect: async () => fake.connection,
+      profile: profile(), mode: 'stock', prompt: 'hello', connect: async () => fake.connection,
     }))
     await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
     const e = events(fake, () => sid)
@@ -304,7 +304,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'follow up', resumeId: 'stored-session-1', permission: 'read-only',
+      profile: profile(), mode: 'bridge', prompt: 'follow up', resumeId: 'stored-session-1', permission: 'read-only',
       connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
@@ -335,7 +335,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const byTitle = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'follow up', resumeId: 'fix-login-bug',
+      profile: profile(), mode: 'bridge', prompt: 'follow up', resumeId: 'fix-login-bug',
       connect: async () => fake.connection,
     }))
     expect(byTitle.code).toBe(0)
@@ -359,7 +359,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const byPrefix = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'follow up', resumeId: 'deadbe',
+      profile: profile(), mode: 'bridge', prompt: 'follow up', resumeId: 'deadbe',
       connect: async () => second.connection,
     }))
     expect(byPrefix.code).toBe(0)
@@ -379,7 +379,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/query': () => ({ kind: 'prompt' }),
     })
     const missing = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'no-such-session',
+      profile: profile(), mode: 'bridge', prompt: 'hi', resumeId: 'no-such-session',
       outputFormat: 'json', connect: async () => noMatch.connection,
     }))
     expect(missing.code).toBe(1)
@@ -396,7 +396,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/query': () => ({ kind: 'prompt' }),
     })
     const conflict = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'login',
+      profile: profile(), mode: 'bridge', prompt: 'hi', resumeId: 'login',
       connect: async () => ambiguous.connection,
     }))
     expect(conflict.code).toBe(1)
@@ -421,7 +421,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'next', continueLatest: true, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'next', continueLatest: true, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     expect(result.out).toBe('continued latest\n')
@@ -432,7 +432,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
 
     const empty = fakeFor({ 'session/list': () => ({ sessions: [], total: 0 }) })
     const none = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'next', continueLatest: true, connect: async () => empty.connection,
+      profile: profile(), mode: 'bridge', prompt: 'next', continueLatest: true, connect: async () => empty.connection,
     }))
     expect(none.code).toBe(1)
     expect(none.out).toBe('')
@@ -454,7 +454,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'inspect', permission: 'read-only', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'inspect', permission: 'read-only', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     const methods = fake.calls.map(([method]) => method)
@@ -472,7 +472,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const missing = await captureRun(() => runExec({
-      target: target(), mode: 'stock', prompt: 'inspect', permission: 'read-only', connect: async () => stock.connection,
+      profile: profile(), mode: 'stock', prompt: 'inspect', permission: 'read-only', connect: async () => stock.connection,
     }))
     expect(missing.code).toBe(1)
     expect(missing.err).toContain('--permission needs the dsh-tui bridge')
@@ -494,7 +494,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const denied = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'run tests', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'run tests', connect: async () => fake.connection,
     }))
     expect(denied.code).toBe(1)
     expect(denied.out).toBe('I could not run that command.\n')
@@ -514,7 +514,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const allowed = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'run tests', allowDenied: true, connect: async () => allowedFake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'run tests', allowDenied: true, connect: async () => allowedFake.connection,
     }))
     expect(allowed.code).toBe(0)
     expect(allowed.err).toContain('exec: approval denied: bash')
@@ -536,7 +536,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'run tests', yes: true, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'run tests', yes: true, connect: async () => fake.connection,
     }))
     expect(seen).toEqual({ outcome: 'allowed-once' })
     expect(result.code).toBe(0)
@@ -561,7 +561,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'push it', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'push it', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(1)
     expect(result.err).toContain('exec: user question cancelled: Which branch should I use?')
@@ -581,7 +581,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const notice = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'clean up', connect: async () => noticeFake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'clean up', connect: async () => noticeFake.connection,
     }))
     expect(notice.code).toBe(1)
     expect(notice.err).toContain('unsafe action denied (pass --yes or --allow-unsafe to allow automatically)')
@@ -602,7 +602,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const quietResult = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'q', connect: async () => quiet.connection,
+      profile: profile(), mode: 'bridge', prompt: 'q', connect: async () => quiet.connection,
     }))
     expect(quietResult.code).toBe(0)
     expect(quietResult.out).toBe('answer\n')
@@ -623,7 +623,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const verboseResult = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'q', verbose: true, connect: async () => verbose.connection,
+      profile: profile(), mode: 'bridge', prompt: 'q', verbose: true, connect: async () => verbose.connection,
     }))
     expect(verboseResult.code).toBe(0)
     // stdout still holds only the answer.
@@ -648,7 +648,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const thinkResult = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'q', showThinking: true, connect: async () => think.connection,
+      profile: profile(), mode: 'bridge', prompt: 'q', showThinking: true, connect: async () => think.connection,
     }))
     expect(thinkResult.err).toContain('exec: thinking: quiet tools, loud thoughts')
     expect(thinkResult.err).not.toContain('exec: tool read')
@@ -667,7 +667,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', printSessionId: true, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', printSessionId: true, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     expect(result.out).toBe('ok\n')
@@ -688,14 +688,14 @@ describe('runExec (dst exec) over a scripted connection', () => {
       },
     })
     const truncated = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'write a book', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'write a book', connect: async () => fake.connection,
     }))
     expect(truncated.code).toBe(1)
     expect(truncated.out).toBe('partial answer\n')
     expect(truncated.err).toContain('the answer was truncated (finish=max-tokens)')
 
     const allowed = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'write a book', allowTruncated: true, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'write a book', allowTruncated: true, connect: async () => fake.connection,
     }))
     expect(allowed.code).toBe(0)
     expect(allowed.out).toBe('partial answer\n')
@@ -714,7 +714,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       })
       const baseline = new Set(process.listeners(signal))
       const run = captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
       }))
       await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
       // Deliver the signal only to the runner's own handler, not the test worker's.
@@ -739,7 +739,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/wait': async () => { await never },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'slow', timeoutMs: 25, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'slow', timeoutMs: 25, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(124)
     expect(result.out).toBe('')
@@ -754,7 +754,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/wait': async () => { throw new Error('boom with sk-secret-12345678 inside') },
     })
     const failed = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
     }))
     expect(failed.code).toBe(1)
     expect(failed.err).toContain('exec failed: boom with')
@@ -766,7 +766,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
       'session/wait': () => new Promise<void>(() => {}),
     })
     const run = captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => dying.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => dying.connection,
     }))
     await vi.waitFor(() => { expect(dying.calls.some(([method]) => method === 'session/wait')).toBe(true) })
     dying.exit({ code: 1, signal: null })
@@ -778,7 +778,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
 
   it('reports a connect failure as exit 1 on stderr', async () => {
     const failed = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi',
+      profile: profile(), mode: 'bridge', prompt: 'hi',
       connect: async () => { throw new Error('cannot reach dsh') },
     }))
     expect(failed.code).toBe(1)
@@ -804,7 +804,7 @@ describe('runExec (dst exec) over a scripted connection', () => {
         },
       })
       const result = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'describe it', images, connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'describe it', images, connect: async () => fake.connection,
       }))
       expect(result.code).toBe(0)
       const blocks = (fake.calls.find(([method]) => method === 'session/query')?.[1] as { contentBlocks?: unknown[] }).contentBlocks
@@ -872,7 +872,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
       outputFormat: 'ndjson',
     }))
     expect(result.code).toBe(0)
@@ -923,7 +923,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
         },
       })
       const result = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
         outputFormat: 'ndjson', ...(includeDeltas ? { includeDeltas: true } : {}),
       }))
       expect(result.code).toBe(0)
@@ -963,9 +963,9 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
         e.turnEnd('completed')
         return {}
       },
-    }, { target: { cwd: '/work', env: { TEST_API_KEY: 'TESTSECRET0123456789' } } })
+    }, { profile: { cwd: '/work', env: { TEST_API_KEY: 'TESTSECRET0123456789' } } })
     const result = await captureRun(() => runExec({
-      target: target('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
+      profile: profile('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
       connect: async () => fake.connection, outputFormat: 'ndjson', includeDeltas: true,
     }))
     expect(result.code).toBe(0)
@@ -1007,7 +1007,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
     const started = Date.now()
     const result = await captureRun(async () => {
       const run = runExec({
-        target: target('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
+        profile: profile('/work', { TEST_API_KEY: 'TESTSECRET0123456789' }), mode: 'bridge', prompt: 'hi',
         connect: async () => fake.connection, outputFormat: 'ndjson', includeDeltas: true, timeoutMs: 120,
       })
       await vi.waitFor(() => { expect(sid).not.toBe('') }, { timeout: 2000 })
@@ -1037,7 +1037,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
     }))
     expect(result.code).toBe(0)
     const rawLines = result.out.split('\n').filter(line => line.length > 0)
@@ -1096,7 +1096,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
         },
       })
       return await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
         outputFormat, ...(allowDenied ? { allowDenied: true } : {}),
       }))
     }
@@ -1147,7 +1147,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
       },
     })
     const truncated = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
       outputFormat: 'json', resumeId: 'abc123',
     }))
     expect(truncated.code).toBe(1)
@@ -1189,7 +1189,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
         },
       })
       const outcome = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection,
         outputFormat: 'json', resumeId: 'abc123',
       }))
       expect(outcome.code, reason).toBe(1)
@@ -1201,7 +1201,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
 
   it('writes a structured error object on pre-turn failures in json and ndjson', async () => {
     const jsonFail = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'json',
+      profile: profile(), mode: 'bridge', prompt: 'hi', outputFormat: 'json',
       connect: async () => { throw new Error('cannot reach dsh') },
     }))
     expect(jsonFail.code).toBe(1)
@@ -1210,7 +1210,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
     }])
 
     const ndjsonFail = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson',
       connect: async () => { throw new Error('cannot reach dsh') },
     }))
     expect(ndjsonFail.code).toBe(1)
@@ -1244,7 +1244,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
     }))
     expect(result.code).toBe(0)
     const lines = parseLines(result.out)
@@ -1279,9 +1279,9 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
         fake.notify('session.event', { sessionId: sid, event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } })
         return {}
       },
-    }, { target: { cwd: '/work' }, methods: ['session/cancel', 'session/list'] })
+    }, { profile: { cwd: '/work' }, methods: ['session/cancel', 'session/list'] })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'hi', connect: async () => fake.connection, outputFormat: 'ndjson',
     }))
     expect(result.code).toBe(0)
     const lines = parseLines(result.out)
@@ -1302,7 +1302,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
       let fake!: Fake
       fake = fakeFor({ 'session/query': () => ({}), 'session/wait': async () => { await never } })
       const result = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection,
         outputFormat, timeoutMs: 20,
       }))
       expect(result.code).toBe(124)
@@ -1328,7 +1328,7 @@ describe('dst exec --output-format json / ndjson (Wave 4B)', () => {
     })
     const baseline = new Set(process.listeners('SIGTERM'))
     const run = captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection, outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'slow', connect: async () => fake.connection, outputFormat: 'ndjson',
     }))
     await vi.waitFor(() => { expect(fake.calls.some(([method]) => method === 'session/wait')).toBe(true) })
     for (const listener of process.listeners('SIGTERM')) {
@@ -1441,7 +1441,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
   /** A Flare-profile fake connection that advertises `flare/set-answer-format`. */
   function formatFake(handlers: Record<string, (params: any) => unknown>): Fake {
     return makeFakeConnection(handlers, {
-      target: { cwd: '/work' },
+      profile: { cwd: '/work' },
       methods: [...FLARE_BRIDGE_METHODS, FLARE_ANSWER_FORMAT_METHOD],
     })
   }
@@ -1462,7 +1462,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'answer in json',
+      profile: profile(), mode: 'bridge', prompt: 'answer in json',
       answerFormat: { kind: 'json_object' }, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
@@ -1486,7 +1486,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
       },
     })
     const schemaRun = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'schema', answerFormat: { kind: 'json_schema', schema: '{"type":"object"}' },
+      profile: profile(), mode: 'bridge', prompt: 'schema', answerFormat: { kind: 'json_schema', schema: '{"type":"object"}' },
       connect: async () => second.connection,
     }))
     expect(schemaRun.code).toBe(0)
@@ -1500,7 +1500,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
       },
     })
     const larkRun = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'lark', answerFormat: { kind: 'lark', grammar: 'start: "x"' },
+      profile: profile(), mode: 'bridge', prompt: 'lark', answerFormat: { kind: 'lark', grammar: 'start: "x"' },
       connect: async () => third.connection,
     }))
     expect(larkRun.code).toBe(0)
@@ -1511,7 +1511,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
     // The default fake advertises no `flare/set-answer-format`: fail before a session exists.
     const plain = fakeFor({ 'session/query': () => ({ kind: 'prompt' }) })
     const text = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
+      profile: profile(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
       connect: async () => plain.connection,
     }))
     expect(text.code).toBe(2)
@@ -1524,7 +1524,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
     const stock = fakeFor({})
     ;(stock.connection as unknown as { capabilities: unknown }).capabilities = {}
     const stockRun = await captureRun(() => runExec({
-      target: { ...target(), profile: 'dsh-tui' }, mode: 'stock', prompt: 'hello',
+      profile: { ...profile(), dshProfile: 'dsh-tui' }, mode: 'stock', prompt: 'hello',
       answerFormat: { kind: 'json_schema', schema: '{"type":"object"}' }, connect: async () => stock.connection,
     }))
     expect(stockRun.code).toBe(2)
@@ -1533,7 +1533,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
     // With `--output-format json`/`ndjson` the failure still writes a structured error to stdout.
     const jsonFake = fakeFor({})
     const jsonRun = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
+      profile: profile(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
       answerFormat: { kind: 'json_object' }, connect: async () => jsonFake.connection,
     }))
     expect(jsonRun.code).toBe(2)
@@ -1544,7 +1544,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
 
     const ndjsonFake = fakeFor({})
     const ndjsonRun = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'ndjson',
+      profile: profile(), mode: 'bridge', prompt: 'hello', outputFormat: 'ndjson',
       answerFormat: { kind: 'json_object' }, connect: async () => ndjsonFake.connection,
     }))
     expect(ndjsonRun.code).toBe(2)
@@ -1559,7 +1559,7 @@ describe('dst exec native structured output flags (Wave 4B)', () => {
       'session/query': () => ({ kind: 'prompt' }),
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
+      profile: profile(), mode: 'bridge', prompt: 'hello', answerFormat: { kind: 'json_object' },
       connect: async () => failing.connection,
     }))
     expect(result.code).toBe(1)
@@ -1596,7 +1596,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'read it', outputFormat: 'json', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'read it', outputFormat: 'json', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     const summary = parseLines(result.out)[0]!
@@ -1623,7 +1623,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'clean', outputFormat: 'json', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'clean', outputFormat: 'json', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(1)
     const summary = parseLines(result.out)[0]!
@@ -1641,7 +1641,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
         'session/query': () => ({ kind: 'prompt' }),
       })
       const result = await captureRun(() => runExec({
-        target: { ...target(), env: {} }, mode: 'bridge', prompt: 'hi', resumeId: `bad-${secret}`,
+        profile: { ...profile(), env: {} }, mode: 'bridge', prompt: 'hi', resumeId: `bad-${secret}`,
         outputFormat: 'json', connect: async () => fake.connection,
       }))
       expect(result.code).toBe(1)
@@ -1672,7 +1672,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
       },
     })
     const ok = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-1', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-1', connect: async () => fake.connection,
     }))
     expect(ok.code).toBe(0)
     // The handler was installed while `session/resume` was in flight, and removed after.
@@ -1695,7 +1695,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
     const originalClose = connection2.close
     connection2.close = async () => { closed = true; await originalClose() }
     const run = captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-2', connect: async () => fake2.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', resumeId: 'sess-2', connect: async () => fake2.connection,
     }))
     await vi.waitFor(() => { expect(resumeRequested).toBe(true) })
     for (const listener of process.listeners('SIGTERM')) {
@@ -1725,7 +1725,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'clean', allowDenied: true, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'clean', allowDenied: true, connect: async () => fake.connection,
     }))
     expect(result.err).toContain('exec: approval denied: flare_shell — low score · command: rm -rf build')
     expect(result.err).not.toContain('⚑flare-action')
@@ -1783,7 +1783,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson', connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', outputFormat: 'ndjson', connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
     const lines = parseLines(result.out)
@@ -1795,7 +1795,7 @@ describe('dst exec audit follow-ups (exec/CLI group)', () => {
 // ---- resumed working-directory verification (v0.6.4 H04) --------------------------------------- //
 
 describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
-  /** A fake connection whose resumed session starts in `/checkout-a`, with a scripted target cwd. */
+  /** A fake connection whose resumed session starts in `/checkout-a`, with a scripted profile cwd. */
   function resumedFake(overrides: Record<string, (params: any) => unknown> = {}, options: { cwd?: string; sessionId?: string } = {}) {
     const sessionId = options.sessionId ?? 'sess-a'
     let fake!: Fake
@@ -1810,7 +1810,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
         return {}
       },
       ...overrides,
-    }, { target: { cwd: options.cwd ?? '/checkout-a' } })
+    }, { profile: { cwd: options.cwd ?? '/checkout-a' } })
     return fake
   }
 
@@ -1826,7 +1826,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
     const originalClose = connection.close
     connection.close = async () => { closed = true; await originalClose() }
     const result = await captureRun(() => runExec({
-      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file',
+      profile: profile('/checkout-b'), mode: 'bridge', prompt: 'write a file',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => textFake.connection,
     }))
     expect(result.code).toBe(1)
@@ -1840,7 +1840,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
     // The same failure in json mode emits a structured error object on stdout.
     const jsonFake = resumedFake(handlers, { cwd: '/checkout-b' })
     const json = await captureRun(() => runExec({
-      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      profile: profile('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => jsonFake.connection,
     }))
     expect(json.code).toBe(1)
@@ -1865,7 +1865,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
       },
     }, { cwd: '/checkout-b' })
     const result = await captureRun(() => runExec({
-      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file',
+      profile: profile('/checkout-b'), mode: 'bridge', prompt: 'write a file',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
@@ -1880,7 +1880,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
       'session/working-directory/set': (params: any) => { live2 = params.path; return { cwd: params.path } },
     }, { cwd: '/checkout-b' })
     const json = await captureRun(() => runExec({
-      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      profile: profile('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => fake2.connection,
     }))
     expect(json.code).toBe(0)
@@ -1890,7 +1890,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
   it('reports the verified session directory when no explicit --cwd was passed', async () => {
     const fake = resumedFake({}, { cwd: '/launched-from-b' })
     const json = await captureRun(() => runExec({
-      target: target('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'json',
+      profile: profile('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'json',
       resumeId: 'sess-a', connect: async () => fake.connection,
     }))
     expect(json.code).toBe(0)
@@ -1903,7 +1903,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
 
     const ndjsonFake = resumedFake({}, { cwd: '/launched-from-b' })
     const ndjson = await captureRun(() => runExec({
-      target: target('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'ndjson',
+      profile: profile('/launched-from-b'), mode: 'bridge', prompt: 'follow up', outputFormat: 'ndjson',
       resumeId: 'sess-a', connect: async () => ndjsonFake.connection,
     }))
     expect(ndjson.code).toBe(0)
@@ -1916,7 +1916,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
   it('treats a matching explicit --cwd as verified without a set call', async () => {
     const fake = resumedFake({ 'session/working-directory/get': () => ({ cwd: '/checkout-b' }) }, { cwd: '/checkout-b/' })
     const result = await captureRun(() => runExec({
-      target: target('/checkout-b/'), mode: 'bridge', prompt: 'write a file',
+      profile: profile('/checkout-b/'), mode: 'bridge', prompt: 'write a file',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
@@ -1935,7 +1935,7 @@ describe('dst exec resumed working directory verification (v0.6.4 H04)', () => {
       }),
     }, { cwd: '/checkout-b' })
     const result = await captureRun(() => runExec({
-      target: target('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
+      profile: profile('/checkout-b'), mode: 'bridge', prompt: 'write a file', outputFormat: 'json',
       resumeId: 'sess-a', explicitCwd: true, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(1)
@@ -1975,7 +1975,7 @@ describe('dst exec boot deadline, signals and query abort (v0.6.4 M04/M05/L04)',
       let connectSignal: AbortSignal | undefined
       const started = Date.now()
       const result = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'hello', timeoutMs: 60, outputFormat,
+        profile: profile(), mode: 'bridge', prompt: 'hello', timeoutMs: 60, outputFormat,
         connect: (options) => {
           connectSignal = options.signal
           return new Promise<Connection>((_, reject) => {
@@ -1997,7 +1997,7 @@ describe('dst exec boot deadline, signals and query abort (v0.6.4 M04/M05/L04)',
     const baseline = new Set(process.listeners('SIGTERM'))
     let connectSignal: AbortSignal | undefined
     const running = captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
+      profile: profile(), mode: 'bridge', prompt: 'hello', outputFormat: 'json',
       connect: (options) => {
         connectSignal = options.signal
         return new Promise<Connection>((_, reject) => {
@@ -2026,7 +2026,7 @@ describe('dst exec boot deadline, signals and query abort (v0.6.4 M04/M05/L04)',
     })
     const started = Date.now()
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'slow', outputFormat: 'json', timeoutMs: 30,
+      profile: profile(), mode: 'bridge', prompt: 'slow', outputFormat: 'json', timeoutMs: 30,
       connect: async () => fake.connection,
     }))
     expect(Date.now() - started).toBeLessThan(500)
@@ -2083,7 +2083,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
         },
       })
       const result = await captureRun(() => runExec({
-        target: target(), mode: 'bridge', prompt: 'loop forever', connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'loop forever', connect: async () => fake.connection,
         ...extra,
       } as Parameters<typeof runExec>[0]))
       return { result, cancels, fake }
@@ -2129,7 +2129,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
         },
       })
       return await runExec({
-        target: target(), mode: 'bridge', prompt: 'two steps', maxTurns: 2, connect: async () => fake.connection,
+        profile: profile(), mode: 'bridge', prompt: 'two steps', maxTurns: 2, connect: async () => fake.connection,
       })
     })
     expect(exact.code).toBe(0)
@@ -2161,7 +2161,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
       },
     })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'loop tools', maxTurns: 2, connect: async () => fake.connection,
+      profile: profile(), mode: 'bridge', prompt: 'loop tools', maxTurns: 2, connect: async () => fake.connection,
     }))
     expect(result.code).toBe(1)
     expect(result.out).toBe('step two\n')
@@ -2185,9 +2185,9 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
         e.turnEnd('completed')
         return {}
       },
-    }, { target: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
+    }, { profile: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
     const result = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'audit', tools: ['scout', 'audit'], disallowedTools: ['modify'],
+      profile: profile(), mode: 'bridge', prompt: 'audit', tools: ['scout', 'audit'], disallowedTools: ['modify'],
       connect: async () => fake.connection,
     }))
     expect(result.code).toBe(0)
@@ -2206,7 +2206,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
       'session/wait': () => ({}),
     })
     const unsupported = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', tools: ['scout'], connect: async () => noCapability.connection,
+      profile: profile(), mode: 'bridge', prompt: 'hi', tools: ['scout'], connect: async () => noCapability.connection,
     }))
     expect(unsupported.code).toBe(2)
     expect(unsupported.out).toBe('')
@@ -2216,7 +2216,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
     // Stock server: rejected before connect even runs.
     let connected = false
     const stock = await captureRun(() => runExec({
-      target: target(), mode: 'stock', prompt: 'hi', disallowedTools: ['modify'],
+      profile: profile(), mode: 'stock', prompt: 'hi', disallowedTools: ['modify'],
       connect: async () => { connected = true; return noCapability.connection },
     }))
     expect(stock.code).toBe(2)
@@ -2227,9 +2227,9 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
     const rejecting = makeFakeConnection({
       'session/tool-filter': () => { throw new Error('session/tool-filter allow names unknown tool "bogus"') },
       'session/query': () => { throw new Error('query must not run') },
-    }, { target: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
+    }, { profile: { cwd: '/work' }, methods: [...FLARE_BRIDGE_METHODS, 'session/tool-filter'] })
     const rejected = await captureRun(() => runExec({
-      target: target(), mode: 'bridge', prompt: 'hi', outputFormat: 'json', tools: ['bogus'],
+      profile: profile(), mode: 'bridge', prompt: 'hi', outputFormat: 'json', tools: ['bogus'],
       connect: async () => rejecting.connection,
     }))
     expect(rejected.code).toBe(2)
@@ -2258,7 +2258,7 @@ describe('dst exec CI guardrails: --max-turns and tool filters (Piece #10)', () 
         },
       })
       const result = await captureRun(() => runExec({
-        target: target(dir), mode: 'bridge', prompt: 'hi',
+        profile: profile(dir), mode: 'bridge', prompt: 'hi',
         worktree: { path: dir, branch: 'dst/keep', name: 'keep', repoRoot: '/repo', reused: false },
         connect: async () => fake.connection,
       }))

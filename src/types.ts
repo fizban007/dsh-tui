@@ -1,6 +1,6 @@
-export interface TargetSpec {
-  /** dsh profile name (required for a usable target). */
-  profile?: string
+export interface ProfileSpec {
+  /** dsh profile under $DSH_HOME/profiles; defaults to the profile name. */
+  dshProfile?: string
   /** DSH home directory; default $DSH_HOME or ~/.dsh. */
   dshHome?: string
   /** Working directory for the session; default process.cwd(). */
@@ -14,9 +14,9 @@ export interface TargetSpec {
   env?: Record<string, string>
 }
 
-export interface ResolvedTarget {
+export interface ResolvedProfile {
   name: string
-  profile: string
+  dshProfile: string
   dshHome: string
   cwd: string
   provider?: string

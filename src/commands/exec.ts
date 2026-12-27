@@ -9,7 +9,7 @@ import { connect, connectAbortedError } from '../dsh/connection.js'
 import type { Connection, ConnectionMode } from '../dsh/connection.js'
 import { createExecEventsForProfile } from '../profiles/exec-resolve.js'
 import type { ExecEventTranslator, ExecProfileEvent } from '../profiles/types.js'
-import type { ConfigOverrides, ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, ResolvedProfile } from '../types.js'
 import { rawFinishIsComplete, rawFinishIsTruncated } from './raw.js'
 
 /**
@@ -769,7 +769,7 @@ function approvalReasonForDisplay(rawReason: string): string {
 }
 
 export interface ExecOptions {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
@@ -781,7 +781,7 @@ export interface ExecOptions {
   images?: readonly ExecImageBlock[]
   /** Resume this session id, unique id prefix or title through `session/resume`. */
   resumeId?: string
-  /** `-c` / `--continue`: resume the most recent session for the target cwd. */
+  /** `-c` / `--continue`: resume the most recent session for the profile cwd. */
   continueLatest?: boolean
   /**
    * True when `--cwd` / `--repo` was passed explicitly on the command line (not the default
@@ -805,7 +805,7 @@ export interface ExecOptions {
   tools?: readonly string[]
   /** `--disallowed-tools <list>`: denylist forwarded to `session/tool-filter`. */
   disallowedTools?: readonly string[]
-  /** Resolved `-w/--worktree` selection, reported on stderr; the target cwd is already the worktree. */
+  /** Resolved `-w/--worktree` selection, reported on stderr; the profile cwd is already the worktree. */
   worktree?: WorktreeInfo
   /** `--verbose`: stream tool/reasoning progress lines to stderr. */
   verbose?: boolean
@@ -920,7 +920,7 @@ export async function runExec(options: ExecOptions): Promise<number> {
   const format: ExecOutputFormat = options.outputFormat ?? 'text'
   const includeDeltas = options.includeDeltas === true
   const writeOut = options.writeOut ?? ((text: string): void => { process.stdout.write(text) })
-  let secrets: readonly string[] = effectiveSecretValues(options.target.env)
+  let secrets: readonly string[] = effectiveSecretValues(options.profile.env)
   const say = (line: string): void => { console.error(redactSecrets(line, secrets)) }
   const scope: RunExecScope = {
     format,
@@ -974,10 +974,10 @@ export async function runExec(options: ExecOptions): Promise<number> {
       }
       writeOut(`${JSON.stringify(record)}\n`)
     } else {
-      // Merge `process.env` under the target's env: `execErrorRecord` derives its secret
+      // Merge `process.env` under the profile's env: `execErrorRecord` derives its secret
       // values from the env it is handed, and inherited variables (`DEEPSEEK_API_KEY`,
-      // `GITHUB_TOKEN`, …) live in `process.env`, not in the target patch.
-      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...process.env, ...options.target.env }))}\n`)
+      // `GITHUB_TOKEN`, …) live in `process.env`, not in the profile env.
+      writeOut(`${JSON.stringify(execErrorRecord(outcome.error ?? 'exec failed', outcome.exitCode, outcome.errorCode, { ...process.env, ...options.profile.env }))}\n`)
     }
     return outcome.exitCode
   }
@@ -1025,11 +1025,11 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     status: 'error',
     hadTurn: false,
     sessionId: undefined,
-    profile: options.target.profile,
+    profile: options.profile.dshProfile,
     provider: null,
     model: null,
     effort: null,
-    cwd: options.target.cwd,
+    cwd: options.profile.cwd,
     resumed: false,
     finishReason: undefined,
     text: '',
@@ -1166,7 +1166,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
 
   try {
     const connecting = connectFn({
-      target: options.target,
+      profile: options.profile,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
@@ -1190,7 +1190,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     return baseOutcome({ exitCode: 1, status: 'error', error: message, errorCode: 'connect' })
   }
   connected = true
-  scope.setSecrets(effectiveSecretValues(connection.target.env))
+  scope.setSecrets(effectiveSecretValues(connection.profile.env))
   const client = connection.client
   const route = connection.route ?? { provider: '', model: '' }
   const verbose = options.verbose === true
@@ -1235,7 +1235,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     translator = createExecEventsForProfile({
       bridgeMethods: methods,
       ...(connection.rows === undefined ? {} : { rows: connection.rows }),
-      profile: options.target.profile,
+      profile: options.profile.dshProfile,
     })
   }
   const emitTranslated = (events: ExecProfileEvent[] | undefined): void => {
@@ -1349,7 +1349,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   if (options.continueLatest === true) {
     let listing: any
     try {
-      listing = await client.request('session/list', { cwd: connection.target.cwd, limit: 1 }, { signal: setupAbort.signal })
+      listing = await client.request('session/list', { cwd: connection.profile.cwd, limit: 1 }, { signal: setupAbort.signal })
     } catch (error) {
       const aborted = await abortedSetupOutcome()
       if (aborted !== undefined) return aborted
@@ -1364,7 +1364,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     const latest = Array.isArray(listing?.sessions) ? listing.sessions[0] as Record<string, any> | undefined : undefined
     const id = latest !== undefined && typeof latest.sessionId === 'string' && latest.sessionId.length > 0 ? latest.sessionId : undefined
     if (id === undefined) {
-      const message = `exec: no previous session for ${connection.target.cwd}`
+      const message = `exec: no previous session for ${connection.profile.cwd}`
       say(message)
       detachSignals()
       await closeQuietly(connection)
@@ -1394,15 +1394,15 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   }
 
   /**
-   * The directory the run actually writes in. For a fresh session that is the target cwd; for
+   * The directory the run actually writes in. For a fresh session that is the profile cwd; for
    * a resumed session it is the live working directory `session/working-directory/get`
    * reports (verified against `--cwd`/`--repo` when one was passed), so the `session`, `final`
    * and `result` records never claim a directory the agent is not working in (v0.6.4 H04).
    */
-  let effectiveCwd = connection.target.cwd
+  let effectiveCwd = connection.profile.cwd
   const startedFields = (): Partial<ExecOutcome> => ({
     sessionId,
-    profile: options.target.profile,
+    profile: options.profile.dshProfile,
     provider: route.provider ?? null,
     model: route.model ?? null,
     effort: route.reasoningEffort ?? null,
@@ -1431,7 +1431,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
    *   no `session/query` sent — instead of writing in one checkout while reporting another.
    */
   const verifyResumedCwd = async (): Promise<ExecOutcome | undefined> => {
-    const targetCwd = connection.target.cwd
+    const profileCwd = connection.profile.cwd
     const actual = await readSessionCwd()
     const afterRead = await abortedSetupOutcome()
     if (afterRead !== undefined) return afterRead
@@ -1439,12 +1439,12 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
       if (actual !== undefined) effectiveCwd = actual
       return undefined
     }
-    if (actual !== undefined && sameDirectory(actual, targetCwd)) {
+    if (actual !== undefined && sameDirectory(actual, profileCwd)) {
       effectiveCwd = actual
       return undefined
     }
     try {
-      await client.request('session/working-directory/set', { sessionId, path: targetCwd }, { signal: setupAbort.signal })
+      await client.request('session/working-directory/set', { sessionId, path: profileCwd }, { signal: setupAbort.signal })
     } catch { /* unsupported or refused: verified (and failed closed) below */ }
     const afterSet = await abortedSetupOutcome()
     if (afterSet !== undefined) return afterSet
@@ -1454,14 +1454,14 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
     const verified = await readSessionCwd()
     const afterVerify = await abortedSetupOutcome()
     if (afterVerify !== undefined) return afterVerify
-    if (verified !== undefined && sameDirectory(verified, targetCwd)) {
+    if (verified !== undefined && sameDirectory(verified, profileCwd)) {
       effectiveCwd = verified
       return undefined
     }
     const located = verified ?? actual
     const message = located === undefined
-      ? `exec: cannot verify the working directory of resumed session ${String(sessionId)} against ${targetCwd}`
-      : `exec: resumed session ${String(sessionId)} is in ${located}, not ${targetCwd} (session/working-directory/set is unsupported or refused)`
+      ? `exec: cannot verify the working directory of resumed session ${String(sessionId)} against ${profileCwd}`
+      : `exec: resumed session ${String(sessionId)} is in ${located}, not ${profileCwd} (session/working-directory/set is unsupported or refused)`
     say(message)
     detachSignals()
     await closeQuietly(connection)
@@ -1573,7 +1573,7 @@ async function runExecInner(options: ExecOptions, scope: RunExecScope): Promise<
   emitEvent({
     type: 'session',
     sessionId: String(sessionId),
-    profile: options.target.profile,
+    profile: options.profile.dshProfile,
     provider: route.provider ?? null,
     model: route.model ?? null,
     effort: route.reasoningEffort ?? null,

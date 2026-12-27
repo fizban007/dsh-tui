@@ -18,7 +18,7 @@ import { ProgramStatusReporter, deriveSessionProgramStatus } from './core/progra
 import { DEFAULT_NOTIFY_MODE } from './core/notify.js'
 import { effectiveSecretValues, redactSecrets } from './core/redact.js'
 import type { WorktreeInfo } from './core/worktree.js'
-import type { ConfigOverrides, ResolvedTarget } from './types.js'
+import type { ConfigOverrides, ResolvedProfile } from './types.js'
 
 /** What a rendered TUI app exposes: Ink's `Instance`, or a test stand-in. */
 export interface TuiRenderHandle {
@@ -28,7 +28,7 @@ export interface TuiRenderHandle {
 }
 
 export interface TuiOptions {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
@@ -219,11 +219,11 @@ export async function runTui(options: TuiOptions): Promise<number> {
   const renderApp = options.renderApp
     ?? ((element: React.ReactElement, renderOptions: { exitOnCtrlC: boolean; maxFps: number }): TuiRenderHandle =>
       render(element, renderOptions))
-  /** A connect failure's message, with the target's own secrets redacted out of it. */
+  /** A connect failure's message, with the profile's own secrets redacted out of it. */
   const describeConnectError = (error: unknown): string =>
     redactSecrets(
       error instanceof Error ? error.message : String(error),
-      effectiveSecretValues(options.target.env, process.env),
+      effectiveSecretValues(options.profile.env, process.env),
     )
 
   // The abort controller for a connection `runTui` starts itself, plus the caller's hook for
@@ -243,7 +243,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   } else {
     try {
       connectionPromise = connectFn({
-        target: options.target,
+        profile: options.profile,
         mode: options.mode,
         ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
         ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
@@ -330,7 +330,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // A connect that already failed while the probe ran never paints the connecting shell.
   if (connectOutcome !== undefined && 'error' in connectOutcome) {
     detachBootSignals()
-    console.error(`could not connect to ${options.target.name}: ${describeConnectError(connectOutcome.error)}`)
+    console.error(`could not connect to ${options.profile.name}: ${describeConnectError(connectOutcome.error)}`)
     return 1
   }
 
@@ -338,7 +338,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Mount immediately with the deferred controller: the banner, composer and footer paint at
   // once (`Connecting to <profile>…`), the composer is editable, and input submitted now is
   // queued by the controller and dispatched when `attach()` adopts the connection.
-  const controller = SessionController.pending(options.target)
+  const controller = SessionController.pending(options.profile)
   // Non-fatal `config.toml` theme warnings (a skipped malformed custom theme, an invalid
   // `[ui]` value) surface once as startup notices instead of being swallowed silently.
   for (const warning of themeConfig.warnings) controller.addNotice(warning, 'warn')
@@ -366,10 +366,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
     if (options.continueSession === true) {
       try {
-        const sessions = await controller.listSessions({ cwd: options.target.cwd, limit: 1 })
+        const sessions = await controller.listSessions({ cwd: options.profile.cwd, limit: 1 })
         const latest = sessions[0]
         if (latest === undefined) {
-          controller.addNotice(`no session to continue in ${options.target.cwd} — starting a new one`, 'dim')
+          controller.addNotice(`no session to continue in ${options.profile.cwd} — starting a new one`, 'dim')
           return false
         }
         await controller.resumeSession(latest.sessionId)
@@ -458,7 +458,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
   process.on('SIGHUP', onSighup)
   process.on('SIGINT', onSigint)
   const appHandle = renderApp(React.createElement(App, {
-    controller, targetName: options.target.name, fullscreen,
+    controller, profileName: options.profile.name, fullscreen,
     startResumePicker: options.resumePicker === true,
     initialPreferences: prefs,
     themeRegistry: themeConfig.registry,
@@ -497,12 +497,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
     await controller.attach(connection)
     if (shuttingDown) return
     // Config overrides only apply to rows the composed profile actually mounts: a flag
-    // naming a row this target does not have (say `--url` on a profile without `llm-flare`)
+    // naming a row this profile does not have (say `--url` on a dsh profile without `llm-flare`)
     // is ignored rather than written as a stray row, so say so once instead of staying silent.
     const ignoredOverrides = connection.overlaySummary?.ignoredOverrides ?? []
     if (ignoredOverrides.length > 0) {
       controller.addNotice(
-        `ignored config override${ignoredOverrides.length === 1 ? '' : 's'} for profile ${options.target.profile} (no such row): ${ignoredOverrides.join(', ')}`,
+        `ignored config override${ignoredOverrides.length === 1 ? '' : 's'} for dsh profile ${options.profile.dshProfile} (no such row): ${ignoredOverrides.join(', ')}`,
         'warn',
       )
     }
@@ -548,7 +548,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
   }
   if (connectFailure !== undefined) {
-    console.error(`could not connect to ${options.target.name}: ${connectFailure}`)
+    console.error(`could not connect to ${options.profile.name}: ${connectFailure}`)
     return 1
   }
   return 0

@@ -30,7 +30,7 @@ afterEach(() => {
 /** The transcript used across the Markdown tests: one of everything worth exporting. */
 function transcript(): Item[] {
   return [
-    { id: 1, kind: 'banner', target: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp', version: '0.0.0' },
+    { id: 1, kind: 'banner', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp', version: '0.0.0' },
     { id: 2, kind: 'user', text: 'fix the bug' },
     { id: 3, kind: 'reasoning', title: 'Thinking', body: 'step one', text: 'step one\nstep two' },
     { id: 4, kind: 'command', text: '/status' },
@@ -94,7 +94,7 @@ describe('exportSessionMarkdown', () => {
     expect(markdown.endsWith('\n')).toBe(true)
     expect(markdown.endsWith('\n\n')).toBe(false)
     expect(markdown).toContain('- **Session:** `s1`')
-    expect(markdown).toContain('- **Target:** flare (profile flare)')
+    expect(markdown).toContain('- **Profile:** flare (dsh profile flare)')
     expect(markdown).toContain('- **Model:** local-model · high · flare')
     expect(markdown).toContain('- **Cwd:** `/repo`')
     expect(markdown).toContain('- **Exported:** 2024-01-02T03:04:05.000Z')

@@ -37,7 +37,7 @@ import {
   type TurnCheckpoint,
 } from '../state/checkpoints.js'
 import { reasoningTitle, type Span } from './lines.js'
-import type { ModelRoute, ResolvedTarget, SessionSummary } from '../types.js'
+import type { ModelRoute, ResolvedProfile, SessionSummary } from '../types.js'
 import { resolveProfile } from '../profiles/resolve.js'
 import type { ProfileExtension, ProfileNotificationHost } from '../profiles/types.js'
 import { DeferredConnection } from './deferred-connection.js'
@@ -569,7 +569,7 @@ export class SessionController {
   constructor(connection: Connection, deferred = false) {
     this.connection = connection
     // A deferred controller has no capabilities or rows yet: resolve the profile by the
-    // target's profile name only, and let `attach()` make the capability-first decision.
+    // dsh profile name only, and let `attach()` make the capability-first decision.
     const facts: ConnectionFacts = deferred
       ? {
           capabilities: undefined,
@@ -577,16 +577,16 @@ export class SessionController {
           bridgeMethods: [],
           bridgeProfile: undefined,
           nativeCommands: undefined,
-          profile: resolveProfile({ profile: connection.target.profile }),
+          profile: resolveProfile({ profile: connection.profile.dshProfile }),
         }
       : this.connectionFacts(connection)
     this.nativeCommands = facts.nativeCommands
     this.profile = facts.profile
     this.state = {
       sessionId: randomUUID(),
-      target: connection.target.name,
-      profile: connection.target.profile,
-      cwd: connection.target.cwd,
+      profile: connection.profile.name,
+      dshProfile: connection.profile.dshProfile,
+      cwd: connection.profile.cwd,
       title: '',
       route: facts.route,
       status: 'idle',
@@ -628,15 +628,15 @@ export class SessionController {
    * A controller for the connecting shell (v0.6.2 Pass 2 P4).
    *
    * The TUI mounts before `connect()` resolves, so it needs a controller whose state
-   * already names the target (`state.connecting: true`, `state.target`, `state.profile`,
+   * already names the profile (`state.connecting: true`, `state.profile`, `state.dshProfile`,
    * `state.cwd`, a provisional banner and route) and whose composer is live. It is backed
    * by a {@link DeferredConnection}: local reads work, RPCs queue until {@link attach}
    * adopts the real connection, and prompts or slash commands submitted meanwhile queue
    * and dispatch once it is attached (after any startup resume/continue registered
    * through {@link registerStartupTask}).
    */
-  static pending(target: ResolvedTarget): SessionController {
-    return new SessionController(new DeferredConnection(target), true)
+  static pending(profile: ResolvedProfile): SessionController {
+    return new SessionController(new DeferredConnection(profile), true)
   }
 
   /** Everything a live connection contributes to the controller's state and profile. */
@@ -658,7 +658,7 @@ export class SessionController {
       profile: resolveProfile({
         bridgeMethods,
         ...(connection.rows === undefined ? {} : { rows: connection.rows }),
-        profile: connection.target.profile,
+        profile: connection.profile.dshProfile,
       }),
     }
   }
@@ -1228,18 +1228,18 @@ export class SessionController {
   }
 
   /**
-   * The banner item for this connection's target. `id` lets `attach()` hydrate the banner
+   * The banner item for this connection's profile. `id` lets `attach()` hydrate the banner
    * of a connecting shell IN PLACE (same item id, same session) instead of appending a
    * second banner (v0.6.2 Pass 2 P4).
    */
   private bannerItem(
-    cwd: string = this.state?.cwd ?? this.connection.target.cwd,
+    cwd: string = this.state?.cwd ?? this.connection.profile.cwd,
     id: number = this.nextId++,
   ): Item {
     const route = this.state?.route ?? this.connection.route
     const dshVersion = this.connection.dshVersion?.trim()
     return {
-      id, kind: 'banner', target: this.connection.target.name, profile: this.connection.target.profile,
+      id, kind: 'banner', profile: this.connection.profile.name, dshProfile: this.connection.profile.dshProfile,
       model: route.model, provider: route.provider, cwd, version: VERSION,
       ...(dshVersion === undefined || dshVersion.length === 0 ? {} : { dshVersion }),
       ...(route.reasoningEffort === undefined ? {} : { effort: route.reasoningEffort }),
@@ -1551,7 +1551,7 @@ export class SessionController {
     return [
       ['Model', route],
       ['Preset', state.preset ?? 'default'],
-      ['Target', `${state.target} (profile ${state.profile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
+      ['Profile', `${state.profile} (dsh profile ${state.dshProfile}, ${state.bridgeMethods.length > 0 ? 'bridge' : 'stock SDK server'})`],
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
       ['Overlay', `${overlay.disabled.length} disabled · ${overlay.inserted.length} inserted${overridden.length > 0 ? ` · ${overridden.length} overridden` : ''}${ignoredOverrides.length > 0 ? ` · ${ignoredOverrides.length} ignored` : ''} (see /diag)`],
       ['Context', context],
@@ -1581,7 +1581,7 @@ export class SessionController {
     const ignoredOverrides = (overlay.ignoredOverrides ?? []).length > 0 ? overlay.ignoredOverrides.join(', ') : 'none'
     return [
       ['Version', `${info.name ?? 'dsh'} ${info.version ?? '?'}`.trim()],
-      ['Target', `${state.target} (profile ${state.profile})`],
+      ['Profile', `${state.profile} (dsh profile ${state.dshProfile})`],
       ['Route', `${state.route.provider}/${state.route.model}${state.route.reasoningEffort === undefined ? '' : ` · effort ${state.route.reasoningEffort}`}`],
       ['Preset', state.preset ?? 'default'],
       ['Cwd', state.cwd],
@@ -1595,12 +1595,12 @@ export class SessionController {
    * Last child stderr lines with secret values redacted (for /diag and error
    * reports). `connect()` already redacts on ingest; this second pass covers a
    * connection that did not, and scans the exact environment the child is spawned
-   * with (`dshProcessEnv` — inherited values, the target's `env` and what the
-   * launcher adds, not just the target's own env).
+   * with (`dshProcessEnv` — inherited values, the profile's `env` and what the
+   * launcher adds, not just the profile's own env).
    */
   stderrTail(count = 20): string[] {
     const lines = this.connection.stderrLines ?? []
-    const secrets = environmentSecretValues(dshProcessEnv(this.connection.target))
+    const secrets = environmentSecretValues(dshProcessEnv(this.connection.profile))
     return lines.slice(-count).map(line => redactSecrets(line, secrets))
   }
 
@@ -1610,7 +1610,7 @@ export class SessionController {
    * may share, so a token that reached the transcript must not travel with it.
    */
   redactText(text: string): string {
-    return redactSecrets(text, environmentSecretValues(dshProcessEnv(this.connection.target)))
+    return redactSecrets(text, environmentSecretValues(dshProcessEnv(this.connection.profile)))
   }
 
   setThinking(thinking: ThinkingMode): void {
@@ -2240,7 +2240,7 @@ export class SessionController {
       this.turnCountUnknownReason = undefined
       const sessionId = randomUUID()
       this.set({
-        sessionId, title: '', cwd: this.connection.target.cwd, status: 'idle', inFlight: false, items: [],
+        sessionId, title: '', cwd: this.connection.profile.cwd, status: 'idle', inFlight: false, items: [],
         // A brand-new agent is built from the original connection options, so show that
         // route (and no stale context window) until the selection is reapplied below.
         route: this.connection.route, contextWindow: undefined,

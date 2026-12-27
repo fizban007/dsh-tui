@@ -11,7 +11,7 @@ afterEach(() => {
 })
 
 describe('input history', () => {
-  it('round-trips entries per target and skips blanks', () => {
+  it('round-trips entries per profile and skips blanks', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-history-'))
     const env = { HOME: home, XDG_STATE_HOME: join(home, 'state') } as NodeJS.ProcessEnv
     expect(loadHistory('flare', 200, env)).toEqual([])

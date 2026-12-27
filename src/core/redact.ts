@@ -121,15 +121,15 @@ export function environmentSecretValues(env: NodeJS.ProcessEnv | Record<string, 
 
 /**
  * Credential values of the effective child environment: what the spawned `dsh`
- * actually receives — the inherited process environment plus the target's own env.
- * Scanning only `target.env` misses an inherited `GITHUB_TOKEN` or `*_API_KEY`.
+ * actually receives — the inherited process environment plus the profile's own env.
+ * Scanning only `profile.env` misses an inherited `GITHUB_TOKEN` or `*_API_KEY`.
  *
  * Prefer {@link environmentSecretValues} over the object the child is spawned with
- * (`dshProcessEnv(target)`): this helper re-merges process env + target env, so a
+ * (`dshProcessEnv(profile)`): this helper re-merges process env + profile env, so a
  * key the launcher itself adds would be left out.
  */
-export function effectiveSecretValues(targetEnv: Record<string, string> = {}, base: NodeJS.ProcessEnv = process.env): string[] {
-  return environmentSecretValues({ ...base, ...targetEnv })
+export function effectiveSecretValues(profileEnv: Record<string, string> = {}, base: NodeJS.ProcessEnv = process.env): string[] {
+  return environmentSecretValues({ ...base, ...profileEnv })
 }
 
 /** `git+https://…`, `git+git+https://…`: npm's shorthand for the URL underneath. */

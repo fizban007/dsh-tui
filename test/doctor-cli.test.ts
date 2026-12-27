@@ -12,7 +12,7 @@ vi.mock('../src/commands/doctor.js', () => ({
 import { main } from '../src/cli.js'
 
 describe('dst doctor CLI wiring', () => {
-  it('forwards --json and --dsh-home without resolving a target or needing a TTY', async () => {
+  it('forwards --json and --dsh-home without resolving a profile or needing a TTY', async () => {
     captured.doctor.length = 0
     const code = await main(['doctor', '--json', '--dsh-home', '~/custom-dsh'])
     expect(code).toBe(0)

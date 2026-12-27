@@ -404,9 +404,9 @@ export function footerLine(
     badges: true,
     compactSpinner: false,
     modelWidth: 26,
-    targetWidth: 16,
+    profileWidth: 16,
     showModel: true,
-    showTarget: true,
+    showProfile: true,
     flashWidth: undefined as number | undefined,
   }
 
@@ -416,7 +416,7 @@ export function footerLine(
         ? { text: ' DSH ', bg: 'code', bold: true }
         : { text: ' DSH ', bg: 'code', color: badgeFg, bold: true },
     ]
-    if (cfg.showTarget) left.push({ text: ` / ${fitText(state.target, cfg.targetWidth)} `, color: 'code' })
+    if (cfg.showProfile) left.push({ text: ` / ${fitText(state.profile, cfg.profileWidth)} `, color: 'code' })
     if (cfg.showModel) left.push({ text: fitText(state.route.model, cfg.modelWidth), color: 'text' })
     if (cfg.showEffort && effortText !== undefined) {
       left.push({ text: cfg.effortLong ? ` · effort ${effortText}` : ` · ${effortText}`, color: 'code' })
@@ -485,7 +485,7 @@ export function footerLine(
 
   // Shed in priority order: repo, idle hint, Esc hint, cache hit, tok/s, compact the context
   // readout and divider, shorten then drop the effort (and profile badges), compact the
-  // spinner, tighten then drop the model, then the target.
+  // spinner, tighten then drop the model, then the profile.
   const degradations: Array<() => void> = [
     () => { cfg.repo = false },
     () => { cfg.idleHint = false },
@@ -496,9 +496,9 @@ export function footerLine(
     () => { cfg.effortLong = false },
     () => { cfg.showEffort = false; cfg.badges = false },
     () => { cfg.compactSpinner = true },
-    () => { cfg.modelWidth = 14; cfg.targetWidth = 10 },
+    () => { cfg.modelWidth = 14; cfg.profileWidth = 10 },
     () => { cfg.showModel = false },
-    () => { cfg.showTarget = false },
+    () => { cfg.showProfile = false },
   ]
   let row = build()
   for (const step of degradations) {

@@ -35,7 +35,7 @@ beforeEach(() => {
   saved = {}
   for (const key of ENV_KEYS) saved[key] = process.env[key]
   home = mkdtempSync(join(tmpdir(), 'dsh-tui-exec-wire-'))
-  // A hermetic config home: only the built-in targets are visible.
+  // A hermetic config home: only the built-in profiles are visible.
   process.env.HOME = home
   process.env.XDG_CONFIG_HOME = join(home, '.config')
   process.env.DSH_HOME = join(home, '.dsh')
@@ -79,7 +79,7 @@ describe('dst exec CLI wiring', () => {
     expect(captured.exec).toHaveLength(1)
     const options = captured.exec[0]!
     expect(options.prompt).toBe('fix the bug')
-    expect(options.target.cwd).toBe(realpathSync(work))
+    expect(options.profile.cwd).toBe(realpathSync(work))
     expect(options.explicitCwd).toBe(true)
     expect(options.resumeId).toBe('abc123')
     expect(options.permission).toBe('read-only')
@@ -129,14 +129,14 @@ describe('dst exec CLI wiring', () => {
     mkdirSync(work)
     const defaulted = await main(['exec', 'hello'])
     expect(defaulted).toBe(0)
-    // No --cwd/--repo: the target defaulted to process.cwd(), so a resumed session keeps its
+    // No --cwd/--repo: the profile defaulted to process.cwd(), so a resumed session keeps its
     // own directory and reports it instead of being moved.
     expect('explicitCwd' in captured.exec.at(-1)!).toBe(false)
 
     const withCwd = await main(['exec', '--cwd', work, '--resume', 'abc123', 'hello'])
     expect(withCwd).toBe(0)
     expect(captured.exec.at(-1)!.explicitCwd).toBe(true)
-    expect(captured.exec.at(-1)!.target.cwd).toBe(realpathSync(work))
+    expect(captured.exec.at(-1)!.profile.cwd).toBe(realpathSync(work))
   })
 
   it('exits 2 on every invalid exec input before runExec is reached', async () => {
@@ -487,7 +487,7 @@ describe('dst exec CI guardrails and worktree CLI wiring (Piece #10)', () => {
     expect(options.maxTurns).toBe(4)
     expect(options.tools).toEqual(['read', 'write', 'scout'])
     expect(options.disallowedTools).toEqual(['modify', 'write'])
-    expect(options.target.cwd).toBe(realpathSync(work))
+    expect(options.profile.cwd).toBe(realpathSync(work))
   })
 
   it('rejects bad --max-turns and tool-filter specs with exit 2 before runExec', async () => {
@@ -522,7 +522,7 @@ describe('dst exec CI guardrails and worktree CLI wiring (Piece #10)', () => {
     }
   })
 
-  it('resolves -w/--worktree into the target cwd, reports it to runExec, reuses it and keeps it', async () => {
+  it('resolves -w/--worktree into the profile cwd, reports it to runExec, reuses it and keeps it', async () => {
     const repo = join(home, 'repo')
     const state = join(home, 'state')
     process.env.XDG_STATE_HOME = state
@@ -533,7 +533,7 @@ describe('dst exec CI guardrails and worktree CLI wiring (Piece #10)', () => {
     const expected = join(state, 'dsh-tui', 'worktrees', 'repo', 'ci')
     expect(opts.worktree).toMatchObject({ name: 'ci', branch: 'dst/ci', reused: false })
     expect(realpathSync(opts.worktree.path)).toBe(realpathSync(expected))
-    expect(realpathSync(opts.target.cwd)).toBe(realpathSync(expected))
+    expect(realpathSync(opts.profile.cwd)).toBe(realpathSync(expected))
     expect(opts.explicitCwd).toBe(true)
     expect(existsSync(expected)).toBe(true)
     writeFileSync(join(expected, 'agent-edit.txt'), 'persisted\n')

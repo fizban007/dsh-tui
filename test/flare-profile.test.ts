@@ -1734,7 +1734,7 @@ function fakeBridge(handlers: Record<string, (params: any) => unknown> = {}): {
   let onNotification: (method: string, params: unknown) => void = () => {}
   let onRequest: (method: string, params: unknown) => Promise<unknown> = async () => ({})
   const connection = {
-    target: { name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
+    profile: { name: 'flare', dshProfile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
     route: { provider: 'flare', model: 'local-model' },
     capabilities: { dshTui: { version: 1, methods: ['flare/btw', 'session/cancel', 'session/close', 'session/history', 'session/list'] } },
     serverInfo: { name: 'dsh', version: '0.0.0' },

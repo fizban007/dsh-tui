@@ -47,9 +47,9 @@ function fakeStdin(): PassThrough {
 
 const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 20) })
 
-function pendingTarget(): Parameters<typeof SessionController.pending>[0] {
+function pendingProfile(): Parameters<typeof SessionController.pending>[0] {
   return {
-    name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [],
+    name: 'flare', dshProfile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [],
     env: { FLARE_API_KEY: 'sk-connect-secret-12345678' },
   }
 }
@@ -61,7 +61,7 @@ function mount(controller: SessionController, fullscreen: boolean): {
 } {
   const stdin = fakeStdin()
   const stdout = new Capture()
-  const app = render(React.createElement(App, { controller, targetName: 'flare', fullscreen }), {
+  const app = render(React.createElement(App, { controller, profileName: 'flare', fullscreen }), {
     stdout: stdout as unknown as NodeJS.WritableStream,
     stdin: stdin as unknown as NodeJS.ReadableStream,
     stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -76,7 +76,7 @@ afterEach(() => { resetTuiExiting() })
 
 describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
   it('fullscreen: paints the Connecting to flare… shell before any connection exists', async () => {
-    const controller = SessionController.pending(pendingTarget())
+    const controller = SessionController.pending(pendingProfile())
     const { app, stdout } = mount(controller, true)
     await tick()
     expect(controller.getSnapshot().connecting).toBe(true)
@@ -90,7 +90,7 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
   }, 20_000)
 
   it('keeps the 50 ms spinner tick alive while connecting (startup audit L1)', async () => {
-    const controller = SessionController.pending(pendingTarget())
+    const controller = SessionController.pending(pendingProfile())
     // Count the renders: React re-reads the external store on every render, so a ticking
     // `animating` interval shows up as repeated `getSnapshot()` calls. Before the fix
     // `animating` ignored `state.connecting`, the interval never started, and the braille
@@ -116,8 +116,8 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
   }, 20_000)
 
   it('fullscreen: queues a prompt typed while connecting and dispatches it when attach resolves', async () => {
-    const target = pendingTarget()
-    const controller = SessionController.pending(target)
+    const profile = pendingProfile()
+    const controller = SessionController.pending(profile)
     const { app, stdin } = mount(controller, true)
     await tick()
     const bannerId = controller.getSnapshot().items[0]?.id
@@ -132,7 +132,7 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
     const queries: Array<Record<string, any>> = []
     const fake = makeFakeConnection({
       'session/query': (params) => { queries.push(params); return { kind: 'prompt', messageId: 'm1' } },
-    }, { target })
+    }, { profile })
     await controller.attach(fake.connection)
     for (let attempt = 0; attempt < 100 && queries.length === 0; attempt += 1) await tick()
     expect(queries).toHaveLength(1)
@@ -148,7 +148,7 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
   it('inline: keeps <Static> empty while connecting and commits the real banner once after attach', async () => {
     // While connecting: the connecting status is in the live region and the provisional
     // banner is NOT committed to `<Static>` (which can never take a printed row back).
-    const first = SessionController.pending(pendingTarget())
+    const first = SessionController.pending(pendingProfile())
     const whileConnecting = mount(first, false)
     await tick()
     await tick()
@@ -159,14 +159,14 @@ describe('connecting shell before connect resolves (v0.6.2 Pass 2 P4)', () => {
     expect(connectingOut).not.toContain('profile flare')
 
     // After attach the hydrated banner commits to `<Static>` exactly once.
-    const target = pendingTarget()
-    const second = SessionController.pending(target)
+    const profile = pendingProfile()
+    const second = SessionController.pending(profile)
     const afterAttach = mount(second, false)
     await tick()
     const queries: Array<Record<string, any>> = []
     const fake = makeFakeConnection({
       'session/query': (params) => { queries.push(params); return { kind: 'prompt', messageId: 'm1' } },
-    }, { target })
+    }, { profile })
     await second.attach(fake.connection)
     await tick()
     await tick()

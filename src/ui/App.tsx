@@ -469,7 +469,7 @@ function pickerWithFilter<T extends Picker>(picker: T, filter: string): T {
 }
 
 export function App({
-  controller, targetName, fullscreen, startResumePicker = false,
+  controller, profileName, fullscreen, startResumePicker = false,
   initialPreferences, initialDetectedTheme, onThemeChange, onLayoutChange,
   themeRegistry, themeAutoPair,
   persistPreferences = updatePreferences, enableHyperlinks,
@@ -480,7 +480,7 @@ export function App({
   writeExport = writeSessionExport,
 }: {
   controller: SessionController
-  targetName: string
+  profileName: string
   fullscreen: boolean
   startResumePicker?: boolean
   /** Preferences loaded from disk before the mount (`/config` starts from these). */
@@ -715,7 +715,7 @@ export function App({
   }
   const draft = useRef('')
   const historyWarned = useRef(false)
-  const [history, setHistory] = useState<string[]>(() => loadHistory(targetName))
+  const [history, setHistory] = useState<string[]>(() => loadHistory(profileName))
   /**
    * The picker currently open lives in the store's synchronous snapshot: moves, filter edits
    * and transitions all go through {@link setPicker}, which records the new instance before
@@ -1528,7 +1528,7 @@ export function App({
     setHistory(current => current[current.length - 1] === text ? current : [...current, text].slice(-200))
     // History is a convenience: a state dir that cannot be written must never
     // stop the prompt from being sent. Warn once, then keep it in memory only.
-    const written = appendHistory(text, targetName)
+    const written = appendHistory(text, profileName)
     if (!written.ok && !historyWarned.current) {
       historyWarned.current = true
       controller.addNotice(`prompt history is not writable (${written.error ?? 'unknown error'}) — this session keeps it in memory only`, 'warn')

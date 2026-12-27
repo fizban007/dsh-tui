@@ -229,7 +229,7 @@ export interface ProfileExtension {
     busyPlaceholder?(state: SessionState): string | undefined
     /** Activity-line phrase for this profile's own busy state (e.g. a `/btw` card). */
     activityStatus?(state: SessionState, runningTool: ToolCallItem | undefined, nowMs: number): ActivityStatus | undefined
-    /** Extra footer spans (badges) drawn after the target badge. */
+    /** Extra footer spans (badges) drawn after the profile badge. */
     footerBadges?(state: SessionState, width: number): Span[]
     /**
      * Extra rows pinned above the composer's queue strip (a profile's own dock).

@@ -292,12 +292,12 @@ describe('lazy config.toml theme loader (v0.6.3)', () => {
     expect(unreadable.warnings[0]).toMatch(/could not be parsed|could not be read/)
   })
 
-  it('parses valid [ui] defaults beside default/targets tables and ignores invalid keys', () => {
+  it('parses valid [ui] defaults beside default/profiles tables and ignores invalid keys', () => {
     const { env, dir, file } = scratch()
     writeConfig(dir, file, [
       'default = "flare"',
       '',
-      '[targets.flare]',
+      '[profiles.flare]',
       'model = "other"',
       '',
       '[ui]',

@@ -2,72 +2,130 @@ import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { configPath, loadConfigDefault, loadTargets, resolveAddDirs, resolveTarget } from '../src/config.js'
+import { configPath, loadConfigDefault, loadProfiles, resolveAddDirs, resolveProfile } from '../src/config.js'
 import { loadThemeConfig } from '../src/ui/custom-themes.js'
 
-describe('targets', () => {
-  it('has the two built-ins and a default target', () => {
+describe('profiles', () => {
+  it('has the two built-ins and a default profile', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
-    const targets = loadTargets(env)
-    expect(Object.keys(targets).sort()).toEqual(['dsh-tui', 'flare'])
-    expect(resolveTarget({}, env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
-    expect(resolveTarget({ profile: 'flare' }, env)).toMatchObject({ name: 'flare', profile: 'flare' })
+    const profiles = loadProfiles(env)
+    expect(Object.keys(profiles).sort()).toEqual(['dsh-tui', 'flare'])
+    expect(profiles['dsh-tui']).toEqual({ dshProfile: 'dsh-tui' })
+    expect(profiles.flare).toEqual({ dshProfile: 'flare' })
+    expect(resolveProfile({}, env)).toMatchObject({ name: 'dsh-tui', dshProfile: 'dsh-tui', dshHome: '/home/nobody/.dsh', cwd: process.cwd() })
+    expect(resolveProfile({ profile: 'flare' }, env)).toMatchObject({ name: 'flare', dshProfile: 'flare' })
   })
-  it('treats --profile as an ad-hoc target and applies overrides', () => {
+
+  it('treats --profile as an ad-hoc profile and applies overrides', () => {
     const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
-    const target = resolveTarget({ profile: 'web', provider: 'p', model: 'm', effort: 'low', cwd: '/tmp', dshHome: '~/custom' }, env)
-    expect(target).toMatchObject({ name: 'web', profile: 'web', provider: 'p', model: 'm', effort: 'low', cwd: '/tmp', dshHome: '/home/nobody/custom' })
+    const profile = resolveProfile({ profile: 'web', provider: 'p', model: 'm', effort: 'low', cwd: '/tmp', dshHome: '~/custom' }, env)
+    expect(profile).toMatchObject({ name: 'web', dshProfile: 'web', provider: 'p', model: 'm', effort: 'low', cwd: '/tmp', dshHome: '/home/nobody/custom' })
   })
+
   it('reads and merges user config over built-ins', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-'))
     const dir = join(home, '.config', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
     mkdirSync(join(home, 'work'), { recursive: true })
-    writeFileSync(join(dir, 'config.toml'), '[targets.flare]\nmodel = "other"\ncwd = "~/work"\n[targets.extra]\nprofile = "web"\n')
+    writeFileSync(join(dir, 'config.toml'), '[profiles.flare]\nmodel = "other"\ncwd = "~/work"\n[profiles.extra]\ndshProfile = "web"\n')
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
     expect(configPath(env)).toBe(join(dir, 'config.toml'))
-    const targets = loadTargets(env)
-    expect(targets.flare).toMatchObject({ profile: 'flare', model: 'other' })
-    expect(targets.extra).toMatchObject({ profile: 'web' })
-    expect(resolveTarget({ profile: 'flare' }, env)).toMatchObject({ model: 'other', cwd: join(home, 'work') })
-    expect(resolveTarget({ profile: 'flare', model: 'flag-model', cwd: '/tmp' }, env)).toMatchObject({ model: 'flag-model', cwd: '/tmp' })
+    const profiles = loadProfiles(env)
+    expect(profiles.flare).toMatchObject({ dshProfile: 'flare', model: 'other' })
+    expect(profiles.extra).toMatchObject({ dshProfile: 'web' })
+    expect(resolveProfile({ profile: 'flare' }, env)).toMatchObject({ dshProfile: 'flare', model: 'other', cwd: join(home, 'work') })
+    expect(resolveProfile({ profile: 'flare', model: 'flag-model', cwd: '/tmp' }, env)).toMatchObject({ model: 'flag-model', cwd: '/tmp' })
   })
-  it('falls back to an ad-hoc profile when no configured target has that name', () => {
-    const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
-    expect(resolveTarget({ profile: 'nope' }, env)).toMatchObject({ name: 'nope', profile: 'nope' })
-  })
-  it('prefers a configured target and its profile alias over an ad-hoc profile', () => {
+
+  it('defaults dshProfile to the profile name and supports explicit aliasing', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-alias-'))
     const dir = join(home, '.config', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'config.toml'), '[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    writeFileSync(
+      join(dir, 'config.toml'),
+      '[profiles.plain]\nmodel = "m"\n[profiles.quick]\ndshProfile = "flare"\nmodel = "fast"\n',
+    )
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
-    expect(resolveTarget({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+    // Omitted dshProfile defaults to the profile's own name.
+    expect(loadProfiles(env).plain).toEqual({ dshProfile: 'plain', model: 'm' })
+    expect(resolveProfile({ profile: 'plain' }, env)).toMatchObject({ name: 'plain', dshProfile: 'plain', model: 'm' })
+    // Explicit dshProfile aliases another dsh profile, including a built-in one like flare.
+    expect(loadProfiles(env).quick).toMatchObject({ dshProfile: 'flare', model: 'fast' })
+    expect(resolveProfile({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', dshProfile: 'flare', model: 'fast' })
   })
-  it('validates target entries and paths with actionable errors', () => {
+
+  it('falls back to an ad-hoc profile when no configured profile has that name', () => {
+    const env = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
+    expect(resolveProfile({ profile: 'nope' }, env)).toMatchObject({ name: 'nope', dshProfile: 'nope' })
+  })
+
+  it('prefers a configured profile and its dshProfile alias over an ad-hoc profile', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-alias-override-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'config.toml'), '[profiles.quick]\ndshProfile = "custom"\nmodel = "fast"\n')
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
+    expect(resolveProfile({ profile: 'quick' }, env)).toMatchObject({ name: 'quick', dshProfile: 'custom', model: 'fast' })
+  })
+
+  it('rejects legacy [targets.<name>] tables with a clear migration error', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-legacy-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
+    const write = (body: string): void => { writeFileSync(join(dir, 'config.toml'), body) }
+
+    write('[targets.flare]\nprofile = "flare"\n')
+    expect(() => loadProfiles(env)).toThrow(/\[targets\.<name>\] was renamed to \[profiles\.<name>\]/)
+    expect(() => loadProfiles(env)).toThrow(/rename \[targets\.\*\] to \[profiles\.\*\]/)
+    expect(() => loadProfiles(env)).toThrow(/use "dshProfile" inside a profile table/)
+    expect(() => resolveProfile({ profile: 'flare' }, env)).toThrow(/\[targets\.<name>\] was renamed to \[profiles\.<name>\]/)
+    // A non-table top-level `targets` still triggers the rename error, never a silent fallback.
+    write('targets = "not a table"\n')
+    expect(() => loadProfiles(env)).toThrow(/\[targets\.<name>\] was renamed to \[profiles\.<name>\]/)
+  })
+
+  it('rejects an inner profile key inside [profiles.<name>] and points to dshProfile', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-inner-profile-'))
+    const dir = join(home, '.config', 'dsh-tui')
+    mkdirSync(dir, { recursive: true })
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
+    const write = (body: string): void => { writeFileSync(join(dir, 'config.toml'), body) }
+
+    write('[profiles.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    expect(() => loadProfiles(env)).toThrow(/config .*config\.toml: profiles\.quick\.profile was renamed to dshProfile/)
+    expect(() => loadProfiles(env)).toThrow(/dshProfile/)
+    expect(() => resolveProfile({ profile: 'quick' }, env)).toThrow(/profiles\.quick\.profile was renamed to dshProfile/)
+  })
+
+  it('validates profile entries and paths with actionable errors', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-config-bad-'))
     const dir = join(home, '.config', 'dsh-tui')
     mkdirSync(dir, { recursive: true })
     const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } as NodeJS.ProcessEnv
     const write = (body: string): void => { writeFileSync(join(dir, 'config.toml'), body) }
-    write('[targets.flare]\nmodel = "x"\nbogus = 1\n')
-    expect(() => loadTargets(env)).toThrow(/targets\.flare: unknown key "bogus"/)
-    write('[targets.flare]\npatches = "one.yml"\n')
-    expect(() => loadTargets(env)).toThrow(/patches must be an array of strings/)
-    write('[targets.flare]\nenv = { KEY = 1 }\n')
-    expect(() => loadTargets(env)).toThrow(/env must be a table of string values/)
-    write('[targets.flare]\ncwd = 42\n')
-    expect(() => loadTargets(env)).toThrow(/cwd must be a string/)
+    write('[profiles.flare]\nmodel = "x"\nbogus = 1\n')
+    expect(() => loadProfiles(env)).toThrow(/profiles\.flare: unknown key "bogus"/)
+    write('[profiles.flare]\npatches = "one.yml"\n')
+    expect(() => loadProfiles(env)).toThrow(/patches must be an array of strings/)
+    write('[profiles.flare]\nenv = { KEY = 1 }\n')
+    expect(() => loadProfiles(env)).toThrow(/env must be a table of string values/)
+    write('[profiles.flare]\ncwd = 42\n')
+    expect(() => loadProfiles(env)).toThrow(/cwd must be a string/)
+    write('[profiles.flare]\ndshProfile = "  "\n')
+    expect(() => loadProfiles(env)).toThrow(/dshProfile must be a non-empty string/)
+    write('[profiles.flare]\ndshProfile = 42\n')
+    expect(() => loadProfiles(env)).toThrow(/dshProfile must be a string/)
     write('not = [valid')
-    expect(() => loadTargets(env)).toThrow(new RegExp(`config .*config\.toml`))
-    write('[targets.extra]\nprofile = "web"\n')
-    expect(() => resolveTarget({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
-    write(`[targets.extra]\nprofile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
-    expect(() => resolveTarget({ profile: 'extra' }, env)).toThrow(/patch .* does not exist/)
+    expect(() => loadProfiles(env)).toThrow(new RegExp(`config .*config\.toml`))
+    write('[profiles.extra]\ndshProfile = "web"\n')
+    expect(() => resolveProfile({ cwd: join(home, 'missing') }, env)).toThrow(/does not exist or is not a directory/)
+    write(`[profiles.extra]\ndshProfile = "web"\npatches = ["${join(home, 'missing.yml')}"]\n`)
+    expect(() => resolveProfile({ profile: 'extra' }, env)).toThrow(/patch .* does not exist/)
   })
 })
 
-describe('default target selection (DSH_TUI_PROFILE, config default)', () => {
+describe('default profile selection (DSH_TUI_PROFILE, config default)', () => {
   /** A hermetic config home holding one config.toml body. */
   const withConfig = (body: string): { env: NodeJS.ProcessEnv; home: string } => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-tui-default-'))
@@ -78,44 +136,44 @@ describe('default target selection (DSH_TUI_PROFILE, config default)', () => {
   }
   const bare = { HOME: '/home/nobody', XDG_CONFIG_HOME: '/nonexistent/xdg' } as NodeJS.ProcessEnv
 
-  it('falls back to dsh-tui when no flag, env var or config default names a target', () => {
+  it('falls back to dsh-tui when no flag, env var or config default names a profile', () => {
     expect(loadConfigDefault(bare)).toBeUndefined()
-    expect(resolveTarget({}, bare)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
-    // A config with targets but no `default` keeps the built-in fallback.
-    expect(resolveTarget({}, withConfig('[targets.quick]\nprofile = "custom"\n').env)).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+    expect(resolveProfile({}, bare)).toMatchObject({ name: 'dsh-tui', dshProfile: 'dsh-tui' })
+    // A config with profiles but no `default` keeps the built-in fallback.
+    expect(resolveProfile({}, withConfig('[profiles.quick]\ndshProfile = "custom"\n').env)).toMatchObject({ name: 'dsh-tui', dshProfile: 'dsh-tui' })
   })
 
   it('uses the config top-level default when the flag and env var are absent or blank', () => {
     const { env } = withConfig('default = "flare"\n')
     expect(loadConfigDefault(env)).toBe('flare')
-    expect(resolveTarget({}, env)).toMatchObject({ name: 'flare', profile: 'flare' })
-    // Blank values at the higher tiers fall through instead of naming a "" target.
-    expect(resolveTarget({ profile: '   ' }, { ...env, DSH_TUI_PROFILE: '  ' })).toMatchObject({ name: 'flare', profile: 'flare' })
+    expect(resolveProfile({}, env)).toMatchObject({ name: 'flare', dshProfile: 'flare' })
+    // Blank values at the higher tiers fall through instead of naming a "" profile.
+    expect(resolveProfile({ profile: '   ' }, { ...env, DSH_TUI_PROFILE: '  ' })).toMatchObject({ name: 'flare', dshProfile: 'flare' })
   })
 
   it('prefers DSH_TUI_PROFILE over the config default, and the CLI flag over both', () => {
-    const { env } = withConfig('default = "flare"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    const { env } = withConfig('default = "flare"\n[profiles.quick]\ndshProfile = "custom"\nmodel = "fast"\n')
     const envWithVar = { ...env, DSH_TUI_PROFILE: 'quick' }
-    expect(resolveTarget({}, envWithVar)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
-    expect(resolveTarget({ profile: 'flare' }, envWithVar)).toMatchObject({ name: 'flare', profile: 'flare' })
+    expect(resolveProfile({}, envWithVar)).toMatchObject({ name: 'quick', dshProfile: 'custom', model: 'fast' })
+    expect(resolveProfile({ profile: 'flare' }, envWithVar)).toMatchObject({ name: 'flare', dshProfile: 'flare' })
     // The flag is trimmed like the other tiers: `-p "  flare  "` names flare.
-    expect(resolveTarget({ profile: '  flare  ' }, envWithVar)).toMatchObject({ name: 'flare', profile: 'flare' })
+    expect(resolveProfile({ profile: '  flare  ' }, envWithVar)).toMatchObject({ name: 'flare', dshProfile: 'flare' })
   })
 
-  it('resolves a default naming a configured target or a direct dsh profile', () => {
-    const custom = withConfig('default = "quick"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
-    expect(resolveTarget({}, custom.env)).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+  it('resolves a default naming a configured profile or a direct dsh profile', () => {
+    const custom = withConfig('default = "quick"\n[profiles.quick]\ndshProfile = "custom"\nmodel = "fast"\n')
+    expect(resolveProfile({}, custom.env)).toMatchObject({ name: 'quick', dshProfile: 'custom', model: 'fast' })
     const direct = withConfig('default = "headless"\n')
-    expect(resolveTarget({}, direct.env)).toMatchObject({ name: 'headless', profile: 'headless' })
+    expect(resolveProfile({}, direct.env)).toMatchObject({ name: 'headless', dshProfile: 'headless' })
   })
 
   it('rejects a non-string or blank default with a clear error', () => {
     const numeric = withConfig('default = 42\n')
     expect(() => loadConfigDefault(numeric.env)).toThrow(/"default" must be a non-empty string/)
-    expect(() => loadTargets(numeric.env)).toThrow(/"default" must be a non-empty string/)
-    expect(() => resolveTarget({}, numeric.env)).toThrow(/"default" must be a non-empty string/)
+    expect(() => loadProfiles(numeric.env)).toThrow(/"default" must be a non-empty string/)
+    expect(() => resolveProfile({}, numeric.env)).toThrow(/"default" must be a non-empty string/)
     const blank = withConfig('default = "   "\n')
-    expect(() => resolveTarget({}, blank.env)).toThrow(/"default" must be a non-empty string/)
+    expect(() => resolveProfile({}, blank.env)).toThrow(/"default" must be a non-empty string/)
   })
 })
 

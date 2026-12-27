@@ -72,7 +72,7 @@ npm install -g --ignore-scripts ./release/dsh-tui-<version>.tgz
 ## Usage
 
 ```sh
-dst                               # start TUI on default target (dsh-tui)
+dst                               # start TUI on default profile (dsh-tui)
 dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
@@ -171,10 +171,12 @@ Key `dst exec` flags:
 
 ## Configuration
 
-User configuration lives at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected). Built-in targets are `dsh-tui` (default) and `flare`; any other `-p <name>` attaches ad-hoc to `$DSH_HOME/profiles/<name>`. Set top-level `default` (or `DSH_TUI_PROFILE`) to change the default target when `-p` is omitted.
+User configuration lives at `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected). Built-in profiles are `dsh-tui` (default) and `flare`; any other `-p <name>` attaches ad-hoc to `$DSH_HOME/profiles/<name>`. Set top-level `default` (or `DSH_TUI_PROFILE`) to change the default profile when `-p` is omitted.
+
+Each `[profiles.<name>]` table configures one launch profile. Its optional `dshProfile` field aliases an underlying `$DSH_HOME/profiles/<dshProfile>` directory passed to `dsh -p` (defaulting to `<name>` when omitted; an inner `profile` key is rejected and points to `dshProfile`). Legacy pre-profile tables fail fast with a rename error pointing to `[profiles.<name>]`.
 
 ```toml
-default = "flare"                   # optional default target (CLI -p > DSH_TUI_PROFILE > default > dsh-tui)
+default = "flare"                   # optional default profile (CLI -p > DSH_TUI_PROFILE > default > dsh-tui)
 
 [ui]
 theme = "auto"                      # auto, dark, light, flare, tokyo-night, catppuccin-mocha, ansi, ...
@@ -192,8 +194,8 @@ name = "My Tokyo"
 extends = "tokyo-night"
 accent = "#FF9E64"
 
-[targets.flare]
-profile = "flare"
+[profiles.flare]
+dshProfile = "flare"                # optional; defaults to the profile name; aliases another dsh profile
 dshHome = "~/.dsh"                  # optional; default $DSH_HOME or ~/.dsh
 cwd = "~/src/project"               # optional; must exist
 provider = "flare"                  # optional override
@@ -201,15 +203,15 @@ model = "local-model"
 effort = "high"
 patches = ["~/patches/extra.yml"]   # optional extra --patch overlays
 
-[targets.flare.env]
+[profiles.flare.env]
 SOME_FLAG = "1"
 ```
 
-Precedence: CLI flags > `DSH_TUI_PROFILE` (target name) / `[targets.<name>]` > profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`, including the Notifications row) > `[ui]` defaults (including read-only `notify`) > built-in defaults. `notify = "auto"` picks OSC 777 for Ghostty/kitty/VTE/rxvt, OSC 9 for iTerm2/WezTerm/Windows Terminal/ConEmu, and BEL inside tmux/screen or on unknown terminals.
+Precedence: CLI flags > `DSH_TUI_PROFILE` (profile name) / `[profiles.<name>]` > dsh profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`, including the Notifications row) > `[ui]` defaults (including read-only `notify`) > built-in defaults. `notify = "auto"` picks OSC 777 for Ghostty/kitty/VTE/rxvt, OSC 9 for iTerm2/WezTerm/Windows Terminal/ConEmu, and BEL inside tmux/screen or on unknown terminals.
 
 Environment variables:
 - `DSH_HOME` — `dsh` home / session store (default `~/.dsh`)
-- `DSH_TUI_PROFILE` — override default target/profile when `-p`/`--profile` is omitted
+- `DSH_TUI_PROFILE` — override the default profile when `-p`/`--profile` is omitted
 - `DSH_TUI_DSH_BIN` — alternate `dsh` executable (default `dsh`)
 - `DSH_TUI_DSH_ROOT` — override the `dsh` installation the bridge resolves from
 - `DSH_TUI_THEME` — override theme (`auto`, any built-in theme ID/alias such as `tokyo-night` or `ansi`/`terminal`, or a custom theme ID)

@@ -2,7 +2,7 @@
  * Declarative theme configuration from `~/.config/dsh-tui/config.toml` (v0.6.3).
  *
  * The TUI's human-edited config file may carry two optional tables beside `default` and
- * `targets`:
+ * `profiles`:
  *
  * ```toml
  * [ui]

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { enableCompileCache as nodeEnableCompileCache } from 'node:module'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import type { ResolvedTarget } from '../types.js'
+import type { ResolvedProfile } from '../types.js'
 
 export function dshBin(env: NodeJS.ProcessEnv = process.env): string {
   return env.DSH_TUI_DSH_BIN ?? 'dsh'
@@ -130,8 +130,8 @@ export function enableCompileCache(env: NodeJS.ProcessEnv = process.env): string
   return dir
 }
 
-export function dshProcessEnv(target: ResolvedTarget, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const child: NodeJS.ProcessEnv = { ...env, ...target.env, DSH_HOME: target.dshHome }
+export function dshProcessEnv(profile: ResolvedProfile, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const child: NodeJS.ProcessEnv = { ...env, ...profile.env, DSH_HOME: profile.dshHome }
   // The spawned `dsh` shares `dst`'s V8 bytecode cache, so its modules load from compiled
   // code across runs (measured at -115 ms per launch). Never inject when the caller disabled
   // compile caching or already named a directory.

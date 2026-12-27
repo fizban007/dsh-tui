@@ -240,19 +240,38 @@ describe('dst doctor report', () => {
     expect(check(malformed, 'dsh-home')?.hint).toContain(CONFIG_FILE)
   })
 
-  it('handles non-Linux overlayfs skip, missing dsh config and invalid target config', () => {
+  it('handles non-Linux overlayfs skip, missing dsh config and invalid profile config', () => {
     const nonLinux = collectDoctorReport(healthyOptions({ platform: 'darwin' }))
     expect(check(nonLinux, 'overlayfs')?.status).toBe('ok')
     expect(check(nonLinux, 'overlayfs')?.summary).toContain('not Linux')
     expect(check(nonLinux, 'overlayfs')?.summary).toContain('skipped')
 
-    const invalidTargets = collectDoctorReport(healthyOptions({
-      fs: fakeFs({ [CONFIG_FILE]: 'targets = "not a table"\n' }, [
+    const invalidProfiles = collectDoctorReport(healthyOptions({
+      fs: fakeFs({ [CONFIG_FILE]: 'profiles = "not a table"\n' }, [
         DSH_HOME, `${DSH_HOME}/profiles`, `${DSH_HOME}/profiles/dsh-tui`, `${DSH_HOME}/profiles/flare`,
       ]),
     }))
-    expect(check(invalidTargets, 'dsh-home')?.status).toBe('warn')
-    expect(check(invalidTargets, 'dsh-home')?.detail).toContain('targets')
+    expect(check(invalidProfiles, 'dsh-home')?.status).toBe('warn')
+    expect(check(invalidProfiles, 'dsh-home')?.detail).toContain('profiles')
+  })
+
+  it('reports the legacy [targets.*] rename and inner profile key in config diagnostics', () => {
+    const legacy = collectDoctorReport(healthyOptions({
+      fs: fakeFs({ [CONFIG_FILE]: '[targets.flare]\nprofile = "flare"\n' }, [
+        DSH_HOME, `${DSH_HOME}/profiles`, `${DSH_HOME}/profiles/dsh-tui`, `${DSH_HOME}/profiles/flare`,
+      ]),
+    }))
+    expect(check(legacy, 'dsh-home')?.status).toBe('warn')
+    expect(check(legacy, 'dsh-home')?.detail).toContain('[targets.<name>] was renamed to [profiles.<name>]')
+    expect(check(legacy, 'dsh-home')?.detail).toContain('dshProfile')
+
+    const inner = collectDoctorReport(healthyOptions({
+      fs: fakeFs({ [CONFIG_FILE]: '[profiles.quick]\nprofile = "flare"\n' }, [
+        DSH_HOME, `${DSH_HOME}/profiles`, `${DSH_HOME}/profiles/dsh-tui`, `${DSH_HOME}/profiles/flare`,
+      ]),
+    }))
+    expect(check(inner, 'dsh-home')?.status).toBe('warn')
+    expect(check(inner, 'dsh-home')?.detail).toContain('profiles.quick.profile was renamed to dshProfile')
   })
 
   it('redacts credential values from every dynamic field and JSON output', async () => {

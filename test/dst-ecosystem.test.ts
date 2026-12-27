@@ -156,7 +156,7 @@ describe('/skills command', () => {
     sessionId: 'sess-1',
     bridgeMethods: [...DST_METHODS],
     profile: 'dst',
-    target: 'dst',
+    dshProfile: 'dst',
     profileExtension: dstProfile,
   })
 
@@ -227,7 +227,7 @@ describe('/mcp command', () => {
     sessionId: 'sess-1',
     bridgeMethods: [...DST_METHODS],
     profile: 'dst',
-    target: 'dst',
+    dshProfile: 'dst',
     profileExtension: dstProfile,
   })
 
@@ -276,7 +276,7 @@ describe('DST command routing and visibility', () => {
     sessionId: 'sess-1',
     bridgeMethods: [...DST_METHODS],
     profile: 'dst',
-    target: 'dst',
+    dshProfile: 'dst',
     profileExtension: dstProfile,
   })
 

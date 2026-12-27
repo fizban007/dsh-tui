@@ -61,7 +61,7 @@ function fakeStdin(): PassThrough {
 
 function baseState(items: SessionState['items'], extra: Partial<SessionState> = {}): SessionState {
   return {
-    sessionId: 's', target: 'test', profile: 'test', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
+    sessionId: 's', profile: 'test', dshProfile: 'test', cwd: '/tmp', title: '', route: { provider: 'flare', model: 'local-model' },
     status: 'running', inFlight: true, switching: false, items, live: { reasoning: '', text: '', tools: {} }, hint: '',
     thinking: 'titles', bridgeMethods: [], stepChars: 0, streamChars: 0, stopping: false, ...extra,
   }
@@ -246,7 +246,7 @@ const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 2
 
 function mountInline(controller: SessionController): { app: ReturnType<typeof render>; stdout: Capture } {
   const stdout = new Capture()
-  const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+  const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
     stdout: stdout as unknown as NodeJS.WritableStream,
     stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
     stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -424,7 +424,7 @@ describe('inline mode (audit B8)', () => {
     stub.addNotice = (text, style) => { notices.push([text, style]) }
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -452,7 +452,7 @@ describe('inline mode (audit B8)', () => {
     })
     const unnamedStdin = fakeStdin()
     const unnamedOut = new Capture()
-    const unnamed = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const unnamed = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: unnamedOut as unknown as NodeJS.WritableStream,
       stdin: unnamedStdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -472,7 +472,7 @@ describe('inline mode (audit B8)', () => {
     // A failing fork is reported as an error notice, not swallowed.
     stub.forkSession = async () => { throw new Error('fork point 9 is not an event of session s') }
     const second = fakeStdin()
-    const again = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const again = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
       stdin: second as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -508,7 +508,7 @@ describe('inline mode (audit B8)', () => {
     stub.addNotice = (text, style) => { notices.push([text, style]) }
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -529,7 +529,7 @@ describe('inline mode (audit B8)', () => {
 
     // An explicit count is passed through.
     const third = fakeStdin()
-    const more = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const more = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
       stdin: third as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -547,7 +547,7 @@ describe('inline mode (audit B8)', () => {
 
     // A count that is not a non-negative integer is reported, not sent.
     const fourth = fakeStdin()
-    const bad = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const bad = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
       stdin: fourth as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -568,7 +568,7 @@ describe('inline mode (audit B8)', () => {
     // through as 0 and the flash says so instead of claiming turns were retracted.
     const zeroStdin = fakeStdin()
     const zeroOut = new Capture()
-    const restored = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const restored = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: zeroOut as unknown as NodeJS.WritableStream,
       stdin: zeroStdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -588,7 +588,7 @@ describe('inline mode (audit B8)', () => {
     // A failing rewind is reported as an error notice.
     stub.rewindSession = async () => { throw new Error('nothing to rewind to: the session has 1 completed turn') }
     const fifth = fakeStdin()
-    const failing = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const failing = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
       stdin: fifth as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -619,7 +619,7 @@ describe('inline mode (audit B8)', () => {
 
     const plain = fakeStdin()
     const plainOut = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: plainOut as unknown as NodeJS.WritableStream,
       stdin: plain as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -637,7 +637,7 @@ describe('inline mode (audit B8)', () => {
 
     const zero = fakeStdin()
     const zeroOut = new Capture()
-    const restored = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const restored = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: zeroOut as unknown as NodeJS.WritableStream,
       stdin: zero as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -662,7 +662,7 @@ describe('inline mode (audit B8)', () => {
     })
     const adaptiveIn = fakeStdin()
     const adaptiveOut = new Capture()
-    const adaptive = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const adaptive = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: adaptiveOut as unknown as NodeJS.WritableStream,
       stdin: adaptiveIn as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -711,7 +711,7 @@ describe('profile-owned commands (Phase 2 seam)', () => {
     const seen: Array<[string, string, string]> = []
     ;(controller as unknown as { profile?: unknown }).profile = flare(seen)
     const stdin = fakeStdin()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: new Capture() as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -735,7 +735,7 @@ describe('profile-owned commands (Phase 2 seam)', () => {
     ;(controller as unknown as { profile?: unknown }).profile = flare(seen)
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -775,7 +775,7 @@ describe('profile picker and flash seam (Wave 1B)', () => {
   function mountCommand(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -978,7 +978,7 @@ describe('Flare /servers through the mounted App (zero-bug A)', () => {
     ;(controller as unknown as { profile?: unknown }).profile = flareProfile
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1052,7 +1052,7 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
   ): { app: ReturnType<typeof render>; stdout: Capture } => {
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(extra.notificationOptions === undefined ? {} : { notificationOptions: extra.notificationOptions }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -1226,10 +1226,10 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
 
 describe('Ctrl+R history picker and @ file mentions (Wave 1)', () => {
   /** Mount the App with a fresh stdin and capture, returning a drive handle. */
-  function mountIdle(controller: SessionController, targetName = 'test'): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
+  function mountIdle(controller: SessionController, profileName = 'test'): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName, fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName, fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1489,7 +1489,7 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const stdout = new Capture()
     stdout.columns = columns
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1503,7 +1503,7 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
   function mountPlain(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1690,7 +1690,7 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const stdout = new Capture()
     stdout.columns = 100
     stdout.rows = 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1734,7 +1734,7 @@ describe('rewind picker, timeline rail and transcript search (Wave 2)', () => {
     const stdout = new Capture()
     stdout.columns = 100
     stdout.rows = 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1990,7 +1990,7 @@ describe('Wave A2: session-switch lock and hint surfacing', () => {
   function mount(controller: SessionController): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -2093,7 +2093,7 @@ describe('Wave B1: every painted row is sanitized', () => {
       { id: 2, kind: 'assistant', text: 'see \x1b]8;;https://evil.example\x07click\x1b]8;;\x07 now' },
     ], { status: 'idle', inFlight: false }))
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: fakeStdin() as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -2134,7 +2134,7 @@ describe('Wave 1C: OSC 8 hyperlinks are painted, never stored', () => {
     }))
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: true,
+      controller, profileName: 'test', fullscreen: true,
       ...(enableHyperlinks === undefined ? {} : { enableHyperlinks }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -2224,7 +2224,7 @@ describe('Wave 1C: approval modal previews', () => {
     stdout.columns = options.columns ?? 100
     stdout.rows = options.rows ?? 30
     const stdin = fakeStdin()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: options.fullscreen === true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: options.fullscreen === true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -2875,7 +2875,7 @@ describe('Wave B2: /mouse is fullscreen-only', () => {
     const stdin = fakeStdin()
     const stdout = new Capture()
     try {
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -2908,7 +2908,7 @@ describe('Wave B2: /mouse is fullscreen-only', () => {
     }) as never)
     const stdin = fakeStdin()
     try {
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
         stdout: new Capture() as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -2943,7 +2943,7 @@ describe('Ctrl+D deletes a whole code point (v0.3.1 part 2)', () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -3006,7 +3006,7 @@ describe('Wave 1A: /theme and /config preferences', () => {
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: props.fullscreen === true,
+      controller, profileName: 'test', fullscreen: props.fullscreen === true,
       ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
       ...(props.initialDetectedTheme === undefined ? {} : { initialDetectedTheme: props.initialDetectedTheme }),
       ...(props.onThemeChange === undefined ? {} : { onThemeChange: props.onThemeChange }),
@@ -3645,7 +3645,7 @@ describe('local shell passthrough ! (Wave 2A)', () => {
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, runShell }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false, runShell }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -3917,7 +3917,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen, editExternal,
+      controller, profileName: 'test', fullscreen, editExternal,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -4273,7 +4273,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
       reads.push({ started, chunk: chunk === null ? null : String(chunk) })
       return chunk
     }
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false, editExternal }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -4326,7 +4326,7 @@ describe('Ctrl+G external editor composer (Wave 2B)', () => {
         opts.resume?.()
         return { ok: true, text: 'done', changed: true, editor: 'vim' }
       }
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false, editExternal }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -4428,7 +4428,7 @@ describe('smart paste folding (Wave 2C)', () => {
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(editExternal === undefined ? {} : { editExternal }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -4808,7 +4808,7 @@ describe('prompt queueing: Tab queues while busy (Wave 3A)', () => {
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5014,7 +5014,7 @@ describe('/diff overlay (Wave 3C)', () => {
     stdout.columns = options.columns ?? 100
     stdout.rows = options.rows ?? 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: options.fullscreen === true, loadGitDiff,
+      controller, profileName: 'test', fullscreen: options.fullscreen === true, loadGitDiff,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -5270,7 +5270,7 @@ describe('/export session Markdown (Wave 3D)', () => {
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false, writeExport,
+      controller, profileName: 'test', fullscreen: false, writeExport,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -5432,7 +5432,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     let offset = 0
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
     try {
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5462,7 +5462,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     let offset = 0
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
     try {
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5495,7 +5495,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5533,7 +5533,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     const { controller, sent } = fakeController(baseState([], { status: 'idle', inFlight: false }))
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5565,7 +5565,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
       opened.push(initialText)
       return { ok: true, text: initialText, changed: false, editor: 'vim' }
     }
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false, editExternal }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false, editExternal }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5594,7 +5594,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     ;(controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => new Set(['/compact', '/permission'])
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'flare', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'flare', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5638,7 +5638,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
     ;(controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => new Set(['/compact', '/permission'])
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'flare', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'flare', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5693,7 +5693,7 @@ describe('stray late OSC 11 replies (hardening part 2)', () => {
         ;(fake.controller as unknown as { nativeCommandNames: () => ReadonlySet<string> }).nativeCommandNames = () => names
         const stdin = fakeStdin()
         const stdout = new Capture()
-        const app = render(React.createElement(App, { controller: fake.controller, targetName: 'test', fullscreen: false }), {
+        const app = render(React.createElement(App, { controller: fake.controller, profileName: 'test', fullscreen: false }), {
           stdout: stdout as unknown as NodeJS.WritableStream,
           stdin: stdin as unknown as NodeJS.ReadableStream,
           stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -5744,7 +5744,7 @@ describe('mouse popup hit-testing and coalesced paste (S09, B04)', () => {
     const stdout = new Capture()
     stdout.columns = options.columns ?? 100
     stdout.rows = options.rows ?? 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -6227,7 +6227,7 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
     stdout.columns = columns
     stdout.rows = rows
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false, ...(loadGitDiff === undefined ? {} : { loadGitDiff }),
+      controller, profileName: 'test', fullscreen: false, ...(loadGitDiff === undefined ? {} : { loadGitDiff }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -6248,7 +6248,7 @@ describe('inline Static freeze and bounded composer (S11, S13)', () => {
     const stdout = new Capture()
     stdout.columns = columns
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -6495,7 +6495,7 @@ describe('coalesced keys in the approval modal (Round-3 R01, Round-4 T01)', () =
     const stdout = new Capture()
     stdout.columns = 60
     stdout.rows = 20
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -6700,7 +6700,7 @@ describe('pending prompt echo in the live tail (Round-4 T17)', () => {
       .map(item => (item as { text: string }).text)
     let controller: SessionController
     try {
-      const { connection, notify } = makeFakeConnection({}, { target: { cwd: stateHome } })
+      const { connection, notify } = makeFakeConnection({}, { profile: { cwd: stateHome } })
       controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       // A turn ends and its checkpoint capture is held open: the next prompt has to wait
@@ -6763,7 +6763,7 @@ describe('picker filtering resolves against the visible list (Round-5 U01)', () 
     // A fullscreen debug mount paints the whole screen every frame, so the picker rows the
     // filter leaves visible can be asserted directly (inline non-TTY stdout only carries the
     // last frame at unmount, when the picker has already closed).
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -6947,7 +6947,7 @@ describe('held picker presses end on a filter edit or a resize (Round-5 U02)', (
     const stdout = new Capture()
     stdout.columns = 60
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -7068,7 +7068,7 @@ describe('coalesced multi-select answers keep every ticked option (Round-5 U17)'
     const stdout = new Capture()
     stdout.columns = 60
     stdout.rows = 20
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -7139,7 +7139,7 @@ describe('Ctrl-T thinking toggle (v0.5.4)', () => {
     const stdout = new Capture()
     stdout.columns = 100
     stdout.rows = 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -7225,7 +7225,7 @@ describe('flare hides the main activity row (hideActivityLine)', () => {
     const stdout = new Capture()
     stdout.columns = columns
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -7548,7 +7548,7 @@ describe('rapid click-to-fold clicks (v0.5.6 Phase 1, deliverable 5)', () => {
     const stdout = new Capture()
     stdout.columns = 100
     stdout.rows = 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -7704,7 +7704,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     stdout.columns = props.columns ?? 100
     stdout.rows = props.rows ?? 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: props.fullscreen === true,
+      controller, profileName: 'test', fullscreen: props.fullscreen === true,
       ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
       persistPreferences: props.persistPreferences ?? (() => ({ ok: true })),
     }), {
@@ -7806,7 +7806,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
 
   it('/config layout toggles repaint the fullscreen frame (compact and hidden banner, compact density, minimal footer)', async () => {
     const items: SessionState['items'] = [
-      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 1, kind: 'banner', profile: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
       { id: 2, kind: 'user', text: 'first prompt' },
       { id: 3, kind: 'assistant', text: 'first answer' },
       { id: 4, kind: 'turn-end', outcome: 'completed' },
@@ -7887,7 +7887,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
     // (80 - the 4-cell ` ├─ ` branch); with the rail's two columns reserved it wraps at 74.
     const token = 'X'.repeat(76)
     const items: SessionState['items'] = [
-      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 1, kind: 'banner', profile: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
       { id: 2, kind: 'user', text: 'alpha prompt' },
       { id: 3, kind: 'assistant', text: Array.from({ length: 14 }, (_, index) => `answer line ${index + 1}`).join('\n') },
       { id: 4, kind: 'turn-end', outcome: 'completed' },
@@ -7931,7 +7931,7 @@ describe('v0.6.3 layout knobs: /config cycling, timelineRail off and inline Stat
 
   it('inline StaticFeed survives mid-session banner, density and rail changes without duplicating or skipping rows', async () => {
     const items: SessionState['items'] = [
-      { id: 1, kind: 'banner', target: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
+      { id: 1, kind: 'banner', profile: 'test', model: 'local-model', provider: 'flare', cwd: '/tmp/proj', version: '0.0.0' },
       { id: 2, kind: 'user', text: 'TURN1 PROMPT' },
       { id: 3, kind: 'assistant', text: 'TURN1 ANSWER' },
       { id: 4, kind: 'turn-end', outcome: 'completed' },
@@ -8044,7 +8044,7 @@ describe('v0.6.3 audit fixes: env theme override, preview gating, canonical mark
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(props.initialPreferences === undefined ? {} : { initialPreferences: props.initialPreferences }),
       ...(props.initialDetectedTheme === undefined ? {} : { initialDetectedTheme: props.initialDetectedTheme }),
       ...(props.onThemeChange === undefined ? {} : { onThemeChange: props.onThemeChange }),
@@ -8293,7 +8293,7 @@ describe('v0.6.4 Piece 1: synchronous approval inspect, panel and preference ref
     stdout.columns = options.columns ?? 100
     stdout.rows = options.rows ?? 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: options.fullscreen !== false,
+      controller, profileName: 'test', fullscreen: options.fullscreen !== false,
       ...(options.initialPreferences === undefined ? {} : { initialPreferences: options.initialPreferences }),
       ...(options.persistPreferences === undefined ? {} : { persistPreferences: options.persistPreferences }),
       ...(options.runShell === undefined ? {} : { runShell: options.runShell }),
@@ -8538,7 +8538,7 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
 
   /** The target a deferred (still-connecting) controller is constructed with. */
   const targetAt = (cwd: string): Record<string, unknown> => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
   })
 
   /** A fullscreen `debug` mount of a controller that may still be connecting. */
@@ -8552,7 +8552,7 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
     stdout.columns = 100
     stdout.rows = 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: true,
+      controller, profileName: 'test', fullscreen: true,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -8590,7 +8590,7 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
     const fake = makeFakeConnection({
       'session/resume': () => { throw new Error('missing') },
       'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
-    }, { target: { cwd: '/tmp' } })
+    }, { profile: { cwd: '/tmp' } })
     await controller.attach(fake.connection)
     await tick()
     await tick()
@@ -8631,7 +8631,7 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
       'session/history': () => ({ sessionId: 'old-session', header: { cwd: '/work' }, total: 0, events: [] }),
       'session/working-directory/get': () => ({ cwd: '/work' }),
       'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
-    }, { target: { cwd: '/work' } })
+    }, { profile: { cwd: '/work' } })
     const queries = (): Array<{ sessionId: string; contentBlocks: Array<{ text: string }> }> =>
       fake.calls.filter(call => call[0] === 'session/query').map(call => call[1] as { sessionId: string; contentBlocks: Array<{ text: string }> })
     await controller.attach(fake.connection)
@@ -8695,7 +8695,7 @@ describe('v0.6.4 Piece 2A: startup selection failures, connecting follow-ups and
         'session/resume': () => ({}),
         'session/history': () => ({ sessionId: 'resumed-session', header: { cwd: resumedDir }, total: 0, events: [] }),
         'session/working-directory/get': () => ({ cwd: resumedDir }),
-      }, { target: { cwd: resumedDir } })
+      }, { profile: { cwd: resumedDir } })
       await controller.attach(fake.connection)
       await vi.waitFor(() => {
         expect(controller.getSnapshot().cwd).toBe(resumedDir)
@@ -8732,7 +8732,7 @@ describe('v0.6.4 Piece 2B: inline StaticFeed invalidation on thinking mode (M01)
     const stdout = new Capture()
     stdout.columns = 100
     stdout.rows = 30
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -8930,7 +8930,7 @@ describe('v0.6.5 Piece 1: synchronous picker and history cursor (N01, N02)', () 
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(runShell === undefined ? {} : { runShell }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -9124,7 +9124,7 @@ describe('v0.6.5 Piece 2: /export gated while connecting (N12)', () => {
 
   /** The target a deferred (still-connecting) controller is constructed with. */
   const targetAt = (cwd: string): Record<string, unknown> => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
   })
 
   /** A fullscreen `debug` mount of a controller that may still be connecting. */
@@ -9138,7 +9138,7 @@ describe('v0.6.5 Piece 2: /export gated while connecting (N12)', () => {
     stdout.columns = 100
     stdout.rows = 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: true,
+      controller, profileName: 'test', fullscreen: true,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -9182,7 +9182,7 @@ describe('v0.6.5 Piece 2: /export gated while connecting (N12)', () => {
         'session/history': () => ({ sessionId: 'resumed-session', header: { cwd: resumedDir }, total: 0, events: [] }),
         'session/working-directory/get': () => ({ cwd: resumedDir }),
         'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
-      }, { target: { cwd: resumedDir } })
+      }, { profile: { cwd: resumedDir } })
       await controller.attach(fake.connection)
       await vi.waitFor(() => {
         expect(controller.getSnapshot().cwd).toBe(resumedDir)
@@ -9236,7 +9236,7 @@ describe('v0.6.5 review: busy native commands and connecting command rows', () =
 
   /** The target a deferred (still-connecting) controller is constructed with. */
   const targetAt = (cwd: string): Record<string, unknown> => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd, patches: [], env: {},
   })
 
   /** A fullscreen `debug` mount of a controller that may still be connecting. */
@@ -9250,7 +9250,7 @@ describe('v0.6.5 review: busy native commands and connecting command rows', () =
     stdout.columns = 100
     stdout.rows = 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: true,
+      controller, profileName: 'test', fullscreen: true,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -9340,7 +9340,7 @@ describe('v0.6.5 review: busy native commands and connecting command rows', () =
       await press(first.stdin, '/permission read-only')
       await press(first.stdin, '\r')
       expect(commandRows(failed)).toEqual([])
-      await failed.attach(makeFakeConnection({}, { target: { cwd: launchDir } }).connection)
+      await failed.attach(makeFakeConnection({}, { profile: { cwd: launchDir } }).connection)
       await tick()
       await tick()
       expect(commandRows(failed)).toEqual([])
@@ -9369,7 +9369,7 @@ describe('v0.6.5 review: busy native commands and connecting command rows', () =
           queries.push(params)
           return { kind: 'prompt', messageId: 'm1' }
         },
-      }, { target: { cwd: resumedDir } })
+      }, { profile: { cwd: resumedDir } })
       await resumed.attach(fake.connection)
       await vi.waitFor(() => {
         expect(queries.some(params => params.sessionId === 'resumed-session')).toBe(true)
@@ -9425,7 +9425,7 @@ describe('v0.6.6 Piece 1: synchronous keyboard ownership for async pickers and t
     const stdin = fakeStdin()
     const stdout = new Capture()
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(runShell === undefined ? {} : { runShell }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -9559,7 +9559,7 @@ describe('v0.6.6 Piece 1: coalesced native commands and pre-admission steering i
     stdout.columns = 100
     stdout.rows = 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
@@ -9700,7 +9700,7 @@ describe('Shift+Tab permission cycling (Piece 2B)', () => {
   }
   const PERMISSION_METHODS = [...FLARE_BRIDGE_METHODS, 'session/set-permission']
   const pendingTarget = (): Record<string, unknown> => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {},
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {},
   })
   const permissionFx = (
     setHandler: (params: any) => unknown = params => ({ preset: params.preset }),
@@ -9723,7 +9723,7 @@ describe('Shift+Tab permission cycling (Piece 2B)', () => {
     stdout.columns = options.columns ?? 120
     stdout.rows = options.rows ?? 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: true,
+      controller, profileName: 'test', fullscreen: true,
       ...(options.loadGitDiff === undefined ? {} : { loadGitDiff: options.loadGitDiff }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -10039,7 +10039,7 @@ describe('profile dock (chrome.dockLines)', () => {
     const stdout = new Capture()
     stdout.columns = columns
     stdout.rows = rows
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: true }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: true }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -10177,7 +10177,7 @@ describe('composer editing polish (Piece #5: word jumps, draft undo, draft stash
     stdout.columns = 100
     stdout.rows = 30
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: false,
+      controller, profileName: 'test', fullscreen: false,
       ...(options.editExternal === undefined ? {} : { editExternal: options.editExternal }),
     }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
@@ -10518,7 +10518,7 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -10655,7 +10655,7 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
       sessionId: 'sess-eco',
       bridgeMethods: ['dst/skills', 'dst/mcp'],
       profile: 'dst',
-      target: 'dst',
+      dshProfile: 'dst',
       profileExtension: dstProfile,
     }))
     ;(controller as unknown as { profile?: unknown }).profile = dstProfile
@@ -10708,7 +10708,7 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
       sessionId: 'sess-eco',
       bridgeMethods: ['session/cancel'],
       profile: 'dst',
-      target: 'dst',
+      dshProfile: 'dst',
       profileExtension: dstProfile,
     }))
     ;(controller as unknown as { profile?: unknown }).profile = dstProfile
@@ -10731,12 +10731,12 @@ describe('loaded-context and DST ecosystem commands through the mounted App', ()
   it('hides /skills from the slash menu until the bridge advertises dst/skills', async () => {
     const mounted = (bridgeMethods: string[]): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } => {
       const { controller } = fakeController(baseState([], {
-        status: 'idle', inFlight: false, profile: 'dst', target: 'dst', profileExtension: dstProfile, bridgeMethods,
+        status: 'idle', inFlight: false, profile: 'dst', dshProfile: 'dst', profileExtension: dstProfile, bridgeMethods,
       }))
       ;(controller as unknown as { profile?: unknown }).profile = dstProfile
       const stdin = fakeStdin()
       const stdout = new Capture()
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -10774,7 +10774,7 @@ describe('session rename command through the mounted App', () => {
   } {
     const stdin = fakeStdin()
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -10897,7 +10897,7 @@ describe('session rename command through the mounted App', () => {
       }))
       const stdin = fakeStdin()
       const stdout = new Capture()
-      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      const app = render(React.createElement(App, { controller, profileName: 'test', fullscreen: false }), {
         stdout: stdout as unknown as NodeJS.WritableStream,
         stdin: stdin as unknown as NodeJS.ReadableStream,
         stderr: new Capture() as unknown as NodeJS.WritableStream,

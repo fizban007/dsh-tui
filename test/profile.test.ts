@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { appRunnerRows, availableNativeCommands, defaultRouteFromDump, parseDump, presetRegistryRowsWithoutPresets, profileDumpArgs, readProfileDump, readProfileDumpAsync, sdkServerRows } from '../src/dsh/profile.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 
 const DUMP = `# == @deepseek-ai/dsh-base
 - id: agent-default-model
@@ -125,7 +125,7 @@ describe('parseDump config blocks', () => {
 })
 
 describe('profileDumpArgs', () => {
-  const base: ResolvedTarget = { name: 'flare', profile: 'flare', dshHome: '/h', cwd: '/tmp', patches: [], env: {} }
+  const base: ResolvedProfile = { name: 'flare', dshProfile: 'flare', dshHome: '/h', cwd: '/tmp', patches: [], env: {} }
 
   it('passes the user patches in order, before --dump-config', () => {
     const target = { ...base, patches: ['/patches/a.yml', '/patches/b.yml'] }
@@ -158,8 +158,8 @@ process.stdout.write([
     const previous = process.env.DSH_TUI_DSH_BIN
     process.env.DSH_TUI_DSH_BIN = stub
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: dir, cwd: dir,
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: dir, cwd: dir,
         patches: ['/patches/route.yml'], env: {},
       }
       const dump = readProfileDump(target)
@@ -184,8 +184,8 @@ process.exit(1)
     const previous = process.env.DSH_TUI_DSH_BIN
     process.env.DSH_TUI_DSH_BIN = stub
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: dir, cwd: dir,
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: dir, cwd: dir,
         patches: [], env: { FLARE_API_KEY: 'super-secret-marker-9876' },
       }
       let message = ''
@@ -286,8 +286,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('serves a repeated read from the cache without spawning dsh again', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       const first = readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -306,8 +306,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('invalidates the cache when a file under the profile changes', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -323,8 +323,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('invalidates the cache when a target patch file changes', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -339,8 +339,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('ignores a corrupt cache entry and rewrites it', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -364,8 +364,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
       // A regular file where the cache directory's parent should be makes mkdir fail.
       mkdirSync(join(fx.cacheHome, 'dsh-tui'), { recursive: true })
       writeFileSync(join(fx.cacheHome, 'dsh-tui', 'profile-dump-cache'), 'not a directory', 'utf8')
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
       }
       const first = readProfileDump(target)
       const second = readProfileDump(target)
@@ -380,8 +380,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('runs the dump asynchronously and shares the same cache with the sync path', async () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       const dump = await readProfileDumpAsync(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -405,8 +405,8 @@ process.exit(1)
 `, 'utf8')
       chmodSync(stub, 0o755)
       process.env.DSH_TUI_DSH_BIN = stub
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [], env: {},
       }
       await expect(readProfileDumpAsync(target)).rejects.toThrow(/does not exist in .*\/profiles/)
     } finally {
@@ -426,8 +426,8 @@ setTimeout(() => {}, 60_000)
 `, 'utf8')
       chmodSync(sleepStub, 0o755)
       process.env.DSH_TUI_DSH_BIN = sleepStub
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       const controller = new AbortController()
       const pending = readProfileDumpAsync(target, controller.signal)
@@ -531,8 +531,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
     const fx = makeFixture()
     try {
       useRewritingStub(fx, '- id: stub\n  disabled: true\n')
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       const dirMtimeBefore = statSync(fx.profileDir).mtimeMs
       // Run 1 spawns and normalizes nothing: the bytes stay identical. Runs 2-4 must all be
@@ -555,8 +555,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
       // same bytes. The cache entry must be keyed on the post-dump inputs, so run 2 hits.
       writeFileSync(join(fx.profileDir, 'cordis.yml'), '- id: stub\n  disabled:   true\n', 'utf8')
       useRewritingStub(fx, '- id: stub\n  disabled: true\n')
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       for (let index = 0; index < 4; index += 1) await readProfileDumpAsync(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -569,8 +569,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('invalidates the cache on a same-size byte edit of cordis.patch.yml (M06)', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -586,8 +586,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
   it('invalidates the cache on a same-size byte edit of a user --patch (M06)', () => {
     const fx = makeFixture()
     try {
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)
@@ -611,8 +611,8 @@ process.stdout.write(${JSON.stringify(DUMP_OUTPUT)})
 `, 'utf8')
       chmodSync(stub, 0o755)
       process.env.DSH_TUI_DSH_BIN = stub
-      const target: ResolvedTarget = {
-        name: 'stub', profile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
+      const target: ResolvedProfile = {
+        name: 'stub', dshProfile: 'stub', dshHome: fx.dshHome, cwd: fx.dir, patches: [fx.patch], env: {},
       }
       readProfileDump(target)
       expect(spawnCount(fx.dir)).toBe(1)

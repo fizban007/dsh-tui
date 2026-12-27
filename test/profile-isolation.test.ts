@@ -16,7 +16,7 @@ import { makeProfileHost as fakeHost, sessionStateFactory } from './support/fixt
 const PALETTE = PALETTES.dark
 
 const stateWith = sessionStateFactory({
-  target: 'target', profile: 'dst',
+  profile: 'target', dshProfile: 'dst',
   bridgeMethods: [],
   profileExtension: undefined,
 })

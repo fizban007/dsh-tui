@@ -248,7 +248,7 @@ export function exportSessionMarkdown(state: SessionState, opts: ExportOptions =
 
   const metadata: string[] = [
     `- **Session:** ${inlineCode(state.sessionId)}`,
-    `- **Target:** ${state.target} (profile ${state.profile})`,
+    `- **Profile:** ${state.profile} (dsh profile ${state.dshProfile})`,
     `- **Model:** ${state.route.model} · ${state.route.reasoningEffort ?? 'default'} · ${state.route.provider}`,
     `- **Cwd:** ${inlineCode(state.cwd)}`,
     `- **Exported:** ${exportedAt.toISOString()}`,

@@ -36,7 +36,7 @@ function turnItems(turn: number, firstId: number): Item[] {
 }
 
 function transcript(turns: number, id = 2): { items: Item[]; nextId: number } {
-  const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
+  const items: Item[] = [{ id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
   let next = id
   for (let turn = 0; turn < turns; turn += 1) {
     items.push(...turnItems(turn, next))
@@ -606,7 +606,7 @@ describe('per-turn render cache (v0.5.6 Phase 1)', () => {
    * lane (scout call + recorded result) instead of the plain bash call.
    */
   function mixedTranscript(turns: number, workerTurn: number, id = 2): { items: Item[]; nextId: number } {
-    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
+    const items: Item[] = [{ id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }]
     let next = id
     for (let turn = 0; turn < turns; turn += 1) {
       const built = turnItems(turn, next)
@@ -803,7 +803,7 @@ describe('per-turn cache with a live item inside a reused turn (goblin audit HIG
     // Turn 1 also holds the live item: a running `!shell` card after the result. Both turns
     // are cached; reusing them for the next appended prompt must keep the cross-turn
     // consumed result and the live-tail split identical to an uncached render.
-    const banner: Item = { id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }
+    const banner: Item = { id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', provider: 'flare', cwd: '/tmp/x', version: '0.1.0' }
     const items: Item[] = [
       banner,
       { id: 2, kind: 'user', text: 'run slow thing' },

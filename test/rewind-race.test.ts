@@ -64,10 +64,10 @@ function harness(handlers: Record<string, (params: any) => unknown> = {}): Harne
   process.env.XDG_STATE_HOME = join(state, 'state')
   const { connection, notify, calls } = makeFakeConnection(handlers, {
     methods: REWIND_METHODS,
-    target: { env: {} },
+    profile: { env: {} },
     overlaySummary: { disabled: [], inserted: [], overridden: [], ignoredOverrides: [] },
   })
-  ;(connection.target as unknown as { cwd: string }).cwd = repo
+  ;(connection.profile as unknown as { cwd: string }).cwd = repo
   const controller = new SessionController(connection)
   return {
     controller,

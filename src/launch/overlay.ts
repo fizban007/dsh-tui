@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { appRunnerRows, hasBridgeRow, hasSdkStartup, presetRegistryRowsWithoutPresets, sdkServerRows } from '../dsh/profile.js'
 import { redactSecrets, urlHasCredentials } from '../core/redact.js'
-import type { ConfigOverrides, DshRow, ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, DshRow, ResolvedProfile } from '../types.js'
 
 export type OverlayMode = 'bridge' | 'stock'
 
@@ -243,7 +243,7 @@ export function resolveConfigOverrides(rows: DshRow[], options: OverlayOptions):
     // summary, so a password embedded in an endpoint URL has to go via the env.
     for (const [key, value] of Object.entries(config)) {
       if (typeof value === 'string' && urlHasCredentials(value)) {
-        throw new Error(`config override ${id}.${key} must not embed credentials in a URL: pass them through the target environment instead`)
+        throw new Error(`config override ${id}.${key} must not embed credentials in a URL: pass them through the profile environment instead`)
       }
     }
     if (!ids.has(id)) {
@@ -281,7 +281,7 @@ export function summarizeOverlay(rows: DshRow[], options: OverlayOptions): Overl
  * startup provider and our server/bridge row. This patch is passed last, so its
  * entries win over the profile and over user-configured `--patch` files.
  */
-export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options: OverlayOptions): string {
+export function buildOverlayText(profile: ResolvedProfile, rows: DshRow[], options: OverlayOptions): string {
   const lines: string[] = ['# dsh-tui overlay — generated per launch, do not edit.']
   const disabled: DshRow[] = [...appRunnerRows(rows), ...presetRegistryRowsWithoutPresets(rows)]
   if (options.mode === 'bridge') disabled.push(...sdkServerRows(rows))
@@ -309,7 +309,7 @@ export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options
       '    - id: sdk-app-startup',
       "      name: '@deepseek-ai/dsh-sdk-app'",
       '      config:',
-      `        profile: ${quote(target.profile)}`,
+      `        profile: ${quote(profile.dshProfile)}`,
     )
   }
   if (options.mode === 'bridge') {
@@ -337,9 +337,9 @@ export function buildOverlayText(target: ResolvedTarget, rows: DshRow[], options
   return lines.join('\n') + '\n'
 }
 
-export function writeOverlay(target: ResolvedTarget, rows: DshRow[], options: OverlayOptions): { path: string; dir: string; text: string } {
+export function writeOverlay(profile: ResolvedProfile, rows: DshRow[], options: OverlayOptions): { path: string; dir: string; text: string } {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-tui-'))
-  const text = buildOverlayText(target, rows, options)
+  const text = buildOverlayText(profile, rows, options)
   const path = join(dir, 'overlay.yml')
   writeFileSync(path, text, 'utf8')
   return { path, dir, text }

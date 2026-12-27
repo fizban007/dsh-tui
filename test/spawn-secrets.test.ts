@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 /**
  * The launcher adds a credential-shaped key of its own (`dshProcessEnv`), which the
- * old scan — `process.env` + the target's `env` — never saw. Only an implementation
+ * old scan — `process.env` + the profile's `env` — never saw. Only an implementation
  * that scans the exact object the child is spawned with redacts this marker.
  */
 const LAUNCHER_TOKEN = 'launcher-added-marker-7777'
@@ -14,8 +14,8 @@ vi.mock('../src/dsh/spawn.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/dsh/spawn.js')>()
   return {
     ...actual,
-    dshProcessEnv: (target: any, env: NodeJS.ProcessEnv = process.env) => ({
-      ...actual.dshProcessEnv(target, env),
+    dshProcessEnv: (profile: any, env: NodeJS.ProcessEnv = process.env) => ({
+      ...actual.dshProcessEnv(profile, env),
       LAUNCHER_TOKEN: 'launcher-added-marker-7777',
     }),
   }
@@ -24,7 +24,7 @@ vi.mock('../src/dsh/spawn.js', async (importOriginal) => {
 const { connect } = await import('../src/dsh/connection.js')
 const { SessionController } = await import('../src/ui/controller.js')
 type Connection = import('../src/dsh/connection.js').Connection
-type ResolvedTarget = import('../src/types.js').ResolvedTarget
+type ResolvedProfile = import('../src/types.js').ResolvedProfile
 
 /** A stand-in `dsh` that echoes the launcher-added key to stderr and exits. */
 const STUB = `#!/usr/bin/env node
@@ -48,9 +48,9 @@ let dir = ''
 let stub = ''
 let previousBin: string | undefined
 
-function target(env: Record<string, string> = {}): ResolvedTarget {
+function profile(env: Record<string, string> = {}): ResolvedProfile {
   return {
-    name: 'stub', profile: 'stub', dshHome: join(dir, 'dsh-home'), cwd: dir,
+    name: 'stub', dshProfile: 'stub', dshHome: join(dir, 'dsh-home'), cwd: dir,
     patches: [], env,
   }
 }
@@ -72,7 +72,7 @@ afterAll(() => {
 
 describe('secrets come from the environment the child is spawned with', () => {
   it('redacts a credential the launcher adds to the child environment', async () => {
-    const message = await connect({ target: target(), mode: 'stock' })
+    const message = await connect({ profile: profile(), mode: 'stock' })
       .then(() => '', (error: Error) => error.message)
     expect(message).toContain('launcher token')
     expect(message).toContain('[redacted]')
@@ -82,7 +82,7 @@ describe('secrets come from the environment the child is spawned with', () => {
   it('`/diag` stderr re-scan uses the same launcher-built environment', () => {
     const stderrLines = [`error: launcher token ${LAUNCHER_TOKEN}`]
     const connection = {
-      target: target(),
+      profile: profile(),
       route: { provider: 'stub', model: 'stub-model' },
       capabilities: {},
       serverInfo: {},

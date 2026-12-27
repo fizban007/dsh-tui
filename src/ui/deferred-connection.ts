@@ -1,6 +1,6 @@
 import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import type { JsonRpcClient } from '../protocol/client.js'
-import type { ModelRoute, ResolvedTarget } from '../types.js'
+import type { ModelRoute, ResolvedProfile } from '../types.js'
 
 /** One RPC issued while the real connection was still being established. */
 interface QueuedRequest {
@@ -18,9 +18,9 @@ interface QueuedRequest {
  * The interactive shell mounts as soon as the TUI bundle loads — before `connect()`
  * (`dsh` boot + `initialize`) resolves — so a `SessionController` exists for the
  * `Connecting…` frame before any child process is up. The controller still reads its
- * connection at construction (`target`, `route`, `capabilities`, `rows`, diagnostics),
+ * connection at construction (`profile`, `route`, `capabilities`, `rows`, diagnostics),
  * and a view can issue an early RPC (`session/list` for the resume picker,
- * `permission/catalog`). This proxy answers the local reads from the target alone —
+ * `permission/catalog`). This proxy answers the local reads from the profile alone —
  * empty capabilities, no rows, an empty overlay summary — and queues every
  * `client.request` until {@link bind} hands it the real connection, then flushes the
  * queue in order.
@@ -32,7 +32,7 @@ interface QueuedRequest {
  * temp dir leaks.
  */
 export class DeferredConnection implements Connection {
-  readonly target: ResolvedTarget
+  readonly profile: ResolvedProfile
   /** Unknown until the overlay is written; bridge is the interactive default. */
   readonly mode: 'bridge' | 'stock' = 'bridge'
   readonly route: ModelRoute
@@ -56,12 +56,12 @@ export class DeferredConnection implements Connection {
   private readonly requestHandlers: Array<(method: string, params: unknown) => Promise<unknown>> = []
   private readonly exitHandlers: Array<(exit: ConnectionExit) => void> = []
 
-  constructor(target: ResolvedTarget) {
-    this.target = target
+  constructor(profile: ResolvedProfile) {
+    this.profile = profile
     this.route = {
-      provider: target.provider ?? '',
-      model: target.model ?? '',
-      ...(target.effort === undefined ? {} : { reasoningEffort: target.effort }),
+      provider: profile.provider ?? '',
+      model: profile.model ?? '',
+      ...(profile.effort === undefined ? {} : { reasoningEffort: profile.effort }),
     }
     const self = this
     this.client = {

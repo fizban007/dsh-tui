@@ -3,7 +3,7 @@ import { existsSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { envHome, expandHome, resolveAddDirs, resolveTarget } from './config.js'
+import { envHome, expandHome, resolveAddDirs, resolveProfile } from './config.js'
 import { VERSION } from './version.js'
 // Every subcommand module is imported dynamically inside its own branch (below), so a run
 // loads only the graph it needs: `dst --version` / `help` load no subcommand at all,
@@ -33,7 +33,7 @@ Usage:
   dst update [options]                upgrade dsh-tui to the latest release
 
 Options:
-  -p, --profile <name>  configured target or dsh profile (order: this flag, $DSH_TUI_PROFILE, config default, dsh-tui)
+  -p, --profile <name>  launch profile (configured [profiles.<name>] or ad-hoc dsh profile; order: this flag, $DSH_TUI_PROFILE, config default, dsh-tui)
   --provider <name>     override provider route
   --model <name>        override model
   --effort <name>       override reasoning effort
@@ -108,7 +108,7 @@ Flare profile options:
   --url <url>           flare server endpoint (llm-flare.baseURL; no user:pass@)
 
 Config overrides are written into the temporary overlay patch, which is applied last,
-and only for profile rows the target profile actually mounts (the rest are reported as
+and only for profile rows the dsh profile actually mounts (the rest are reported as
 ignored in /status, /diag and probe).
 `
 
@@ -140,7 +140,7 @@ export interface OverrideFlagValues {
 /**
  * Turn the flare config flags into per-row config overrides. The overlay writes an
  * override only for a row id the composed profile actually has, so these are safe to
- * pass on any target: on a profile without `flare-agent`/`llm-flare` they are reported
+ * pass on any profile: on a dsh profile without `flare-agent`/`llm-flare` they are reported
  * as ignored rather than written as a stray row.
  */
 export function configOverridesFromFlags(values: OverrideFlagValues): ConfigOverrides | undefined {
@@ -190,7 +190,7 @@ export interface CwdFlagValues {
  * `--repo <dir>` is a clean alias for `--cwd <dir>` everywhere except `dst update`, where
  * `--repo` names the update source URL. Giving both `--cwd` and `--repo` is a usage error
  * rather than a silent last-one-wins, and the aliased directory is checked to exist before
- * `dsh` spawns so `resolveTarget` never fails with a confusing "cwd" message for `--repo`.
+ * `dsh` spawns so `resolveProfile` never fails with a confusing "cwd" message for `--repo`.
  *
  * @param values the parsed `--cwd` / `--repo` values
  * @param command the resolved subcommand (`'update'` keeps `--repo` as its URL)
@@ -555,19 +555,19 @@ function valuesWantExecJsonErrors(values: { json?: boolean; 'output-format'?: st
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   /**
-   * The resolved target's own environment, once `resolveTarget` succeeded: a secret
-   * configured there (`config.toml` `[targets.*.env]`) must be redacted from CLI errors
+   * The resolved profile's own environment, once `resolveProfile` succeeded: a secret
+   * configured there (`config.toml` `[profiles.*.env]`) must be redacted from CLI errors
    * just like one inherited from `process.env` (v0.6.4 M07).
    */
-  let targetEnv: Record<string, string> = {}
+  let profileEnv: Record<string, string> = {}
   /**
    * Redact one CLI error message against the effective child environment (inherited env +
-   * the resolved target's env). Every CLI error path runs its message through this ONCE
+   * the resolved profile's env). Every CLI error path runs its message through this ONCE
    * before writing it to stderr OR the structured stdout JSON, so a value echoed in a
    * rejected flag (`--timeout <secret>`, an unknown command, a bad `--only` profile) never
    * leaks verbatim on either stream.
    */
-  const redactCliError = (message: string): string => redactSecrets(message, effectiveSecretValues(targetEnv))
+  const redactCliError = (message: string): string => redactSecrets(message, effectiveSecretValues(profileEnv))
   // `parseArgs` throws on an unknown flag or a missing value: a CLI that answered a typo
   // with an uncaught stack trace is unusable, so report the first line of the problem
   // plus the usage and exit 2.
@@ -579,7 +579,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const first = redactCliError(raw)
     if (argvWantsExecJsonError(argv)) {
       const { writeExecJsonError } = await import('./commands/exec.js')
-      writeExecJsonError(first, 2, 'usage', { ...process.env, ...targetEnv })
+      writeExecJsonError(first, 2, 'usage', { ...process.env, ...profileEnv })
     }
     console.error(`${first}\n\n${USAGE}`)
     return 2
@@ -615,16 +615,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(safe)
     if (execJsonErrors) {
       const { writeExecJsonError } = await import('./commands/exec.js')
-      writeExecJsonError(safe, 2, 'usage', { ...process.env, ...targetEnv })
+      writeExecJsonError(safe, 2, 'usage', { ...process.env, ...profileEnv })
     }
     return 2
   }
   if (worktreeFlag !== undefined && (command === 'setup' || command === 'update' || command === 'doctor')) {
-    return usageFail('-w/--worktree is supported only for the interactive UI and target commands (tui, exec, probe, raw)')
+    return usageFail('-w/--worktree is supported only for the interactive UI and profile commands (tui, exec, probe, raw)')
   }
   if (command === 'setup') {
     // `setup` runs before any profile exists, so it resolves only DSH_HOME — never a
-    // target (resolveTarget reads profiles and config that may not exist yet).
+    // launch profile (resolveProfile reads profiles and config that may not exist yet).
     const { runSetup, SETUP_PROFILE_NAMES } = await import('./commands/setup.js')
     const only = values.only
     let profiles: SetupProfileName[] | undefined
@@ -647,7 +647,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   if (command === 'update') {
     // `update` upgrades the package itself: like `setup` it runs before any profile exists
-    // and needs no target (resolveTarget reads profiles and config that may not exist yet).
+    // and needs no launch profile (resolveProfile reads profiles and config that may not exist yet).
     const { runUpdate } = await import('./commands/update.js')
     return runUpdate({
       packageRoot: packageRoot(),
@@ -660,7 +660,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     })
   }
   if (command === 'doctor') {
-    // Offline diagnostics: runs before target resolution and never starts dsh/an overlay.
+    // Offline diagnostics: runs before profile resolution and never starts dsh/an overlay.
     const { runDoctor } = await import('./commands/doctor.js')
     return await runDoctor({
       json: values.json === true,
@@ -673,7 +673,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   // The value is written into the overlay patch and shown by `/diag` and `probe`,
   // so a password embedded in the URL is rejected rather than echoed.
   if (values.url !== undefined && urlHasCredentials(values.url.trim())) {
-    return usageFail('--url must not embed credentials (scheme://user:pass@host): pass them through the target environment instead')
+    return usageFail('--url must not embed credentials (scheme://user:pass@host): pass them through the profile environment instead')
   }
   // Flag validation before anything spawns `dsh`: a mistyped grant, budget or directory is a
   // usage error (exit 2), never a half-launched run in a different sandbox or budget.
@@ -712,9 +712,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
   }
   const effectiveCwd = worktree === undefined ? cwd : worktree.path
-  let target
+  let profile
   try {
-    target = resolveTarget({
+    profile = resolveProfile({
       ...(values.profile === undefined ? {} : { profile: values.profile }),
       ...(values.provider === undefined ? {} : { provider: values.provider }),
       ...(values.model === undefined ? {} : { model: values.model }),
@@ -725,9 +725,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   } catch (error) {
     return usageFail(error instanceof Error ? error.message : String(error))
   }
-  // A secret configured in the target's own environment (`config.toml` `[targets.*.env]`)
+  // A secret configured in the profile's own environment (`config.toml` `[profiles.*.env]`)
   // must be redacted from every later CLI error, not just an inherited one (v0.6.4 M07).
-  targetEnv = target.env
+  profileEnv = profile.env
   const { mode, ...bridge } = resolveConnectionMode(values.stock === true)
   const configOverrides = configOverridesFromFlags(values)
   const overrides = {
@@ -739,7 +739,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (command === 'probe') {
     const { runProbe } = await import('./commands/probe.js')
     return runProbe({
-      target,
+      profile,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
@@ -755,7 +755,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
     const { runRaw } = await import('./commands/raw.js')
     return runRaw({
-      target,
+      profile,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       prompt,
@@ -839,7 +839,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       return usageFail(error.message)
     }
     return runExec({
-      target,
+      profile,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
@@ -947,7 +947,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   try {
     const { connect } = await import('./dsh/connection.js')
     pendingConnection = connect({
-      target,
+      profile,
       mode,
       ...(bridge.bridgePath === undefined ? {} : { bridgePath: bridge.bridgePath }),
       ...overrides,
@@ -958,7 +958,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     void pendingConnection.catch(() => {})
     const { runTui } = await import('./tui.js')
     return await runTui({
-      target,
+      profile,
       mode,
       fullscreen: values.inline !== true,
       pendingConnection,

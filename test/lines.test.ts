@@ -737,7 +737,7 @@ describe('log grammar', () => {
     expect(lines.map(line => line.slice(2)).join('')).toBe('x'.repeat(90))
   })
   it('draws the welcome banner with the dsh wordmark', () => {
-    const items: Item[] = [{ id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0', dshVersion: '0.4.2' }]
+    const items: Item[] = [{ id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0', dshVersion: '0.4.2' }]
     const text = textOf(buildLogLines(stateWith(items), 90, false, p)).join('\n')
     expect(text).toContain('dsh-tui')
     expect(text).toContain('v0.0.0 · dsh v0.4.2')
@@ -748,7 +748,7 @@ describe('log grammar', () => {
     expect(text).toContain('██████╗')
     expect(text).toContain('╚══════╝')
     expect(text).not.toContain('⢰⠋⢳')
-    const aliased: Item[] = [{ id: 1, kind: 'banner', target: 'fast', profile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
+    const aliased: Item[] = [{ id: 1, kind: 'banner', profile: 'fast', dshProfile: 'flare', model: 'local-model', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0' }]
     const aliasedText = textOf(buildLogLines(stateWith(aliased), 90, false, p)).join('\n')
     expect(aliasedText).toContain('profile fast · dsh profile flare')
     // Without a server version the banner still shows dsh-tui's own version, never a placeholder.
@@ -757,7 +757,7 @@ describe('log grammar', () => {
   })
   it('coalesces the banner wordmark into quantized gradient stops', () => {
     const banner = (): Item => ({
-      id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0',
+      id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', effort: 'high', provider: 'flare', cwd: '/home/x/proj', version: '0.0.0',
     })
     const cells = logoRows(p)
     const logoText = cells.map(row => row.map(cell => cell.ch).join(''))
@@ -1873,7 +1873,7 @@ describe('one-row invariant at the root (Wave B1 part 2)', () => {
 
   it('clamps every banner row to the width', () => {
     const banner: Item = {
-      id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: `a-very-long-model-name-${'m'.repeat(40)}`,
+      id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: `a-very-long-model-name-${'m'.repeat(40)}`,
       effort: 'high', provider: 'flare', cwd: `/${'deep/'.repeat(30)}project`, version: '0.2.0',
     }
     for (const width of [100, 60, 40]) {
@@ -2364,7 +2364,7 @@ describe('collapsed Thought blocks skip body wrapping (v0.5.6 Phase 1, deliverab
 
 describe('banner styles, density and spineless whitespace (v0.6.3 Pass 2)', () => {
   const banner = (): Item => ({
-    id: 1, kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', effort: 'high',
+    id: 1, kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', effort: 'high',
     provider: 'flare', cwd: '/home/x/project', version: '0.6.2',
   })
 

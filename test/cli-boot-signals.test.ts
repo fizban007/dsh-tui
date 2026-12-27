@@ -58,7 +58,7 @@ function stubTty(): () => void {
   return () => { for (const step of undo.reverse()) step() }
 }
 
-/** A scratch DSH_HOME so target resolution never reads the developer's real profiles. */
+/** A scratch DSH_HOME so profile resolution never reads the developer's real profiles. */
 function scratchHome(): string {
   return mkdtempSync(join(tmpdir(), 'dsh-tui-bootsig-'))
 }

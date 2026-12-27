@@ -35,10 +35,10 @@ describe('footer (flare-code structure, freehand palette/flash)', () => {
     expect(text).toContain('? for shortcuts')
     expect(text.length).toBe(100)
   })
-  it('names the active target in the slash segment', () => {
-    const other = footerLine(stateWith({ target: 'other', profile: 'other' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+  it('names the active profile in the slash segment', () => {
+    const other = footerLine(stateWith({ profile: 'other', dshProfile: 'other' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
     expect(other.startsWith(' DSH  / other local-model')).toBe(true)
-    const long = footerLine(stateWith({ target: 'a-very-long-target-name' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
+    const long = footerLine(stateWith({ profile: 'a-very-long-target-name' }), p, 100, { text: '? for shortcuts', flash: false }).spans.map(span => span.text).join('')
     expect(long).toContain(' / a-very-long-tar… ')
   })
   it('adds the effort and hides the repo on narrower widths', () => {
@@ -556,7 +556,7 @@ describe('footer badges through the profile seam (review fix)', () => {
     const badgesText = withBadges.spans.map(span => span.text).join('')
     expect(badgesText).toContain(' · plan')
     expect(badgesText).toContain(' · 2 jobs')
-    // Left side: after the core identity spans (badge target, model, effort, repo) and
+    // Left side: after the core identity spans (badge profile, model, effort, repo) and
     // before the right-hand hint.
     expect(badgesText.indexOf(' · plan')).toBeGreaterThan(badgesText.indexOf('local-model'))
     expect(badgesText.indexOf(' · plan')).toBeLessThan(badgesText.indexOf('? for shortcuts'))
@@ -913,7 +913,7 @@ describe('popup height budget: choices and footer share the frame (H04)', () => 
     }
   })
 
-  it('paints a bounded slash menu with the footer inside the budget and no target on it', () => {
+  it('paints a bounded slash menu with the footer inside the budget and no profile on it', () => {
     const bounded = menuLines('/', p, 60, 0, undefined, undefined, undefined, 4)
     expect(bounded.length).toBe(4)
     expect(text(bounded).at(-1)).toContain('↑↓ for more')

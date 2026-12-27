@@ -179,11 +179,12 @@ describe('CLI help', () => {
       expect(await main(['--help'])).toBe(0)
       const help = log.mock.calls.flat().join('\n')
       expect(help).toContain('-p, --profile <name>')
-      // The default-target precedence is documented where the flag is: flag, env, config
+      // The default-profile precedence is documented where the flag is: flag, env, config
       // `default`, built-in fallback.
       expect(help).toContain('$DSH_TUI_PROFILE')
       expect(help).toContain('config default')
       expect(help).not.toContain('--target')
+      expect(help).not.toMatch(/\btarget\b/i)
       expect(help).not.toContain('--progress-updates')
       for (const flag of ['--allow-unsafe', '--no-agents-md', '--url <url>']) {
         expect(help).toContain(flag)
@@ -481,29 +482,29 @@ describe('CLI error redaction (v0.6.4 M07)', () => {
     expect(result.err).not.toContain(SECRET)
   })
 
-  it('redacts a secret configured in the resolved target env after resolveTarget', async () => {
-    // A `[targets.*.env]` secret lives only in config.toml, not in process.env: it joins
-    // the redaction list once `resolveTarget` succeeds, before the exec validation runs.
+  it('redacts a secret configured in the resolved profile env after resolveProfile', async () => {
+    // A `[profiles.*.env]` secret lives only in config.toml, not in process.env: it joins
+    // the redaction list once `resolveProfile` succeeds, before the exec validation runs.
     const root = mkdtempSync(join(tmpdir(), 'dsh-tui-cli-env-'))
     const xdg = join(root, 'xdg')
     mkdirSync(join(xdg, 'dsh-tui'), { recursive: true })
-    const targetSecret = 'TARGETSECRET9876543210'
+    const profileSecret = 'TARGETSECRET9876543210'
     writeFileSync(
       join(xdg, 'dsh-tui', 'config.toml'),
-      `[targets.secret-target]\nprofile = "dsh-tui"\nenv = { TARGET_API_KEY = "${targetSecret}" }\n`,
+      `[profiles.secret-profile]\ndshProfile = "dsh-tui"\nenv = { TARGET_API_KEY = "${profileSecret}" }\n`,
     )
     const result = await runCaptured(
-      ['-p', 'secret-target', 'exec', '--json', '--timeout', targetSecret, 'hi'],
+      ['-p', 'secret-profile', 'exec', '--json', '--timeout', profileSecret, 'hi'],
       { XDG_CONFIG_HOME: xdg },
     )
     expect(result.code).toBe(2)
     expect(result.err).toContain('[redacted]')
-    expect(result.err).not.toContain(targetSecret)
+    expect(result.err).not.toContain(profileSecret)
     expect(result.out).toContain('[redacted]')
-    expect(result.out).not.toContain(targetSecret)
+    expect(result.out).not.toContain(profileSecret)
     const record = JSON.parse(result.out.trim()) as { message: string; code: string }
     expect(record.code).toBe('usage')
-    expect(record.message).not.toContain(targetSecret)
+    expect(record.message).not.toContain(profileSecret)
   })
 })
 

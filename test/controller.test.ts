@@ -16,8 +16,9 @@ describe('SessionController', () => {
     const { connection, notify } = fakeConnection()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
-    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare', model: 'local-model', provider: 'flare', dshVersion: '9.9.9' })
-    expect(controller.getSnapshot().target).toBe('flare')
+    expect(controller.getSnapshot().items[0]).toMatchObject({ kind: 'banner', profile: 'flare', dshProfile: 'flare', model: 'local-model', provider: 'flare', dshVersion: '9.9.9' })
+    expect(controller.getSnapshot().profile).toBe('flare')
+    expect(controller.getSnapshot().dshProfile).toBe('flare')
     await controller.submit('hi')
     expect(controller.getSnapshot().items.find(item => item.kind === 'user')).toMatchObject({ kind: 'user', text: 'hi' })
     notify('session.status', { sessionId, status: 'running' })
@@ -1331,7 +1332,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(rewinding.connection.target as unknown as { cwd: string }).cwd = repo
+      ;(rewinding.connection.profile as unknown as { cwd: string }).cwd = repo
       ;(rewinding.connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork', 'permission/catalog'] },
       }
@@ -1408,9 +1409,12 @@ describe('SessionController', () => {
     stderrLines.push('warning: request failed with sk-secret-12345678')
     const rows = Object.fromEntries(controller.statusRows())
     expect(rows.Version).toBe('deepseek-harness-sdk-runtime 9.9.9')
+    expect(rows.Profile).toBe('flare (dsh profile flare, bridge)')
     expect(rows.Overlay).toContain('1 disabled · 2 inserted')
     expect(rows.Diagnostics).toContain('1 warning')
     const diag = Object.fromEntries(controller.diagnosticsRows())
+    expect(diag.Profile).toBe('flare (dsh profile flare)')
+    expect(diag.Target).toBeUndefined()
     expect(diag.Overlay).toContain('headless-runner')
     expect(diag.Bridge).toContain('v1')
     expect(diag.Stderr).toContain('1 line')
@@ -1662,7 +1666,7 @@ describe('SessionController', () => {
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       const controller = new SessionController(connection)
       const parent = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 2
@@ -1717,7 +1721,7 @@ describe('SessionController', () => {
     process.env.XDG_STATE_HOME = join(state, 'state')
     try {
       const { connection, notify } = fakeConnection()
-      ;(connection.target as { cwd: string }).cwd = repo
+      ;(connection.profile as { cwd: string }).cwd = repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       // The capture runs in the background, so wait for each one before changing the
@@ -1798,7 +1802,7 @@ describe('SessionController', () => {
     }
     try {
       const { connection, notify } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       notify('session.event', { sessionId, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
@@ -1837,7 +1841,7 @@ describe('SessionController', () => {
       // `/new` replaces the session: the capture started by the turn it ends is killed
       // instead of snapshotting a tree nobody will rewind to.
       const first = fakeConnection()
-      ;(first.connection.target as unknown as { cwd: string }).cwd = repo
+      ;(first.connection.profile as unknown as { cwd: string }).cwd = repo
       const replaced = new SessionController(first.connection)
       const oldSession = replaced.getSnapshot().sessionId
       first.notify('session.event', { sessionId: oldSession, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
@@ -1853,7 +1857,7 @@ describe('SessionController', () => {
 
       // Closing the controller cancels its capture too — and says nothing (it is gone).
       const second = fakeConnection()
-      ;(second.connection.target as unknown as { cwd: string }).cwd = repo
+      ;(second.connection.profile as unknown as { cwd: string }).cwd = repo
       const closing = new SessionController(second.connection)
       const closedSession = closing.getSnapshot().sessionId
       second.notify('session.event', { sessionId: closedSession, event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } })
@@ -1901,7 +1905,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -1987,7 +1991,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2060,7 +2064,7 @@ describe('SessionController', () => {
         ;(fake.connection as { capabilities: unknown }).capabilities = {
           dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
         }
-        ;(fake.connection.target as unknown as { cwd: string }).cwd = '/tmp'
+        ;(fake.connection.profile as unknown as { cwd: string }).cwd = '/tmp'
         const controller = new SessionController(fake.connection)
         const parent = controller.getSnapshot().sessionId
         ;(controller as unknown as { turnCount: number }).turnCount = 2
@@ -2134,7 +2138,7 @@ describe('SessionController', () => {
       ;(fake.connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
-      ;(fake.connection.target as unknown as { cwd: string }).cwd = '/tmp'
+      ;(fake.connection.profile as unknown as { cwd: string }).cwd = '/tmp'
       const controller = new SessionController(fake.connection)
       ;(controller as unknown as { turnCount: number }).turnCount = 2
       // Two overlapping background captures: turn 1's is slow, turn 2's finishes first.
@@ -2169,7 +2173,7 @@ describe('SessionController', () => {
       const { connection, notify } = fakeConnection()
       // A directory that is not a git work tree: the background captures record nothing,
       // so only the checkpoint this test saves by hand exists.
-      ;(connection.target as { cwd: string }).cwd = dir
+      ;(connection.profile as { cwd: string }).cwd = dir
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       expect(controller.rewindTargets()).toEqual([])
@@ -2207,7 +2211,7 @@ describe('SessionController', () => {
     process.env.XDG_STATE_HOME = join(dir, 'state')
     try {
       const { connection, notify } = fakeConnection()
-      ;(connection.target as { cwd: string }).cwd = dir
+      ;(connection.profile as { cwd: string }).cwd = dir
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       const completeTurn = async (text: string): Promise<void> => {
@@ -2401,7 +2405,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2554,7 +2558,7 @@ describe('SessionController', () => {
     process.env.XDG_STATE_HOME = join(state, 'state')
     try {
       const { connection, calls } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       // No `session/fork` in the advertised methods (the default fake bridge has none).
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
@@ -2600,7 +2604,7 @@ describe('SessionController', () => {
       // `sessionData` service. `/rewind 0` restores the working tree inside the session
       // and never forks, so the missing capability must not refuse it.
       const { connection, calls } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 1
@@ -2638,7 +2642,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2696,7 +2700,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2750,7 +2754,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2811,7 +2815,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2873,7 +2877,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -2961,7 +2965,7 @@ describe('SessionController', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -3616,7 +3620,7 @@ describe('session/query receipts and native command completions (review B01)', (
           },
         }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      ;(connection.profile as unknown as { cwd: string }).cwd = dir
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/cancel', 'session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -3709,7 +3713,7 @@ describe('rewind labels follow turn boundaries, not user messages (review B05)',
     process.env.XDG_STATE_HOME = join(dir, 'state')
     try {
       const { connection, notify } = fakeConnection({ 'session/steer': () => ({ steered: true }) })
-      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      ;(connection.profile as unknown as { cwd: string }).cwd = dir
       ;(connection as { capabilities: { dshTui: { methods: string[] } } }).capabilities.dshTui.methods.push('session/steer')
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
@@ -3754,7 +3758,7 @@ describe('rewind labels follow turn boundaries, not user messages (review B05)',
     process.env.XDG_STATE_HOME = join(dir, 'state')
     try {
       const { connection, notify } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = dir
+      ;(connection.profile as unknown as { cwd: string }).cwd = dir
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       const completeTurn = (): void => {
@@ -3877,7 +3881,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       const checkpointTree = (await gitTreeSnapshot(fx.repo)) ?? ''
 
       const { connection } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 1
@@ -3914,7 +3918,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       writeFileSync(join(fx.repo, 'a.txt'), 'edited by hand\n', 'utf8')
 
       const { connection } = fakeConnection()
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 1
@@ -3967,7 +3971,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4018,7 +4022,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4087,7 +4091,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4165,7 +4169,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
           'session/working-directory/get': () => ({ cwd: fx.repo }),
           'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
         })
-        ;(fake.connection.target as unknown as { cwd: string }).cwd = fx.repo
+        ;(fake.connection.profile as unknown as { cwd: string }).cwd = fx.repo
         const controller = new SessionController(fake.connection)
         const sessionId = controller.getSnapshot().sessionId
         ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4243,7 +4247,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4289,7 +4293,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4348,7 +4352,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 3
@@ -4416,7 +4420,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/working-directory/get': () => ({ cwd: fx.repo }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       const sessionId = controller.getSnapshot().sessionId
       ;(controller as unknown as { turnCount: number }).turnCount = 1
@@ -4482,7 +4486,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
       }, { methods: ['session/close', 'session/set-config', 'session/fork'] })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       const controller = new SessionController(connection)
       await controller.resumeSession('stock-session')
 
@@ -4534,7 +4538,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -4569,7 +4573,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
       'session/close': () => ({ closed: true }),
       'session/set-config': () => ({ selection: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
     }, { methods: ['session/close', 'session/set-config', 'session/fork'] })
-    ;(fake.connection.target as unknown as { cwd: string }).cwd = repo
+    ;(fake.connection.profile as unknown as { cwd: string }).cwd = repo
     return fake
   }
 
@@ -4631,7 +4635,7 @@ describe('rewind & checkpoint data-loss guards (review S05, S06, S07)', () => {
         'session/close': () => ({ closed: true }),
         'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       })
-      ;(connection.target as unknown as { cwd: string }).cwd = fx.repo
+      ;(connection.profile as unknown as { cwd: string }).cwd = fx.repo
       ;(connection as { capabilities: unknown }).capabilities = {
         dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
       }
@@ -4759,7 +4763,7 @@ describe('rewind refuses a pruned checkpoint tree before forking (review B11)', 
       'session/close': () => ({ closed: true }),
       'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
     })
-    ;(fake.connection.target as unknown as { cwd: string }).cwd = repo
+    ;(fake.connection.profile as unknown as { cwd: string }).cwd = repo
     ;(fake.connection as { capabilities: unknown }).capabilities = {
       dshTui: { version: 1, methods: ['session/close', 'session/set-config', 'session/history', 'session/fork'] },
     }
@@ -4826,28 +4830,28 @@ describe('rewind refuses a pruned checkpoint tree before forking (review B11)', 
 })
 
 /**
- * The connecting TUI shell (v0.6.2 Pass 2 P4): a `SessionController.pending(target)` exists
- * before `connect()` resolves. Its state names the target (`connecting: true`), the
+ * The connecting TUI shell (v0.6.2 Pass 2 P4): a `SessionController.pending(profile)` exists
+ * before `connect()` resolves. Its state names the profile (`connecting: true`), the
  * composer accepts input that queues and dispatches once `attach(connection)` adopts the
  * live connection, and a controller closed before the connection arrives never leaks it.
  */
 describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 P4)', () => {
   const pendingTarget = (overrides: Record<string, unknown> = {}): {
-    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+    name: string; dshProfile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
   } => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {}, ...overrides,
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {}, ...overrides,
   })
 
-  it('exists before any connection with a connecting state that names the target', () => {
+  it('exists before any connection with a connecting state that names the profile', () => {
     const controller = SessionController.pending(pendingTarget() as never)
     const state = controller.getSnapshot()
     expect(state.connecting).toBe(true)
-    expect(state.target).toBe('flare')
     expect(state.profile).toBe('flare')
+    expect(state.dshProfile).toBe('flare')
     expect(state.cwd).toBe('/tmp')
     // A provisional banner is there from the first frame (rendered in the live region
-    // while connecting) and the profile resolves by the target's profile name.
-    expect(state.items[0]).toMatchObject({ kind: 'banner', target: 'flare', profile: 'flare' })
+    // while connecting) and the profile extension resolves by the dsh profile name.
+    expect(state.items[0]).toMatchObject({ kind: 'banner', profile: 'flare', dshProfile: 'flare' })
     expect(state.items[0]).not.toHaveProperty('dshVersion')
     expect(state.bridgeMethods).toEqual([])
     expect(controller.profile.id).toBe('flare')
@@ -4975,9 +4979,9 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
   })
 
   it('re-resolves the profile capability-first and native commands on attach', async () => {
-    const controller = SessionController.pending(pendingTarget({ name: 'dsh-tui', profile: 'dsh-tui' }) as never)
+    const controller = SessionController.pending(pendingTarget({ name: 'dsh-tui', dshProfile: 'dsh-tui' }) as never)
     expect(controller.profile.id).toBe('dst')
-    const { connection } = fakeConnection({}, { target: { name: 'dsh-tui', profile: 'dsh-tui' } })
+    const { connection } = fakeConnection({}, { profile: { name: 'dsh-tui', dshProfile: 'dsh-tui' } })
     ;(connection as unknown as { rows: unknown }).rows = [
       { id: 'permission-presets', name: '@deepseek-ai/dsh-permission-presets', disabled: false, config: {} },
     ]
@@ -5234,9 +5238,9 @@ describe('connecting shell: SessionController.pending and attach (v0.6.2 Pass 2 
 
 describe('native command rows and command/done correlation (v0.6.5 review)', () => {
   const pendingTarget = (overrides: Record<string, unknown> = {}): {
-    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+    name: string; dshProfile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
   } => ({
-    name: 'flare', profile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {}, ...overrides,
+    name: 'flare', dshProfile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {}, ...overrides,
   })
   const queryTexts = (calls: unknown[][]): string[] =>
     calls.filter(call => call[0] === 'session/query')
@@ -5439,8 +5443,8 @@ describe('native command rows and command/done correlation (v0.6.5 review)', () 
 
 describe('v0.6.6 Piece 1: native-command steering, admission and completion correlation (G03, N13, A01)', () => {
   const target = (): {
-    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
-  } => ({ name: 'flare', profile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {} })
+    name: string; dshProfile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({ name: 'flare', dshProfile: 'flare', dshHome: '/tmp', cwd: '/tmp', patches: [], env: {} })
   const queryTexts = (calls: unknown[][]): string[] =>
     calls.filter(call => call[0] === 'session/query')
       .map(call => (call[1] as { contentBlocks?: Array<{ text?: string }> })?.contentBlocks?.[0]?.text ?? '')
@@ -5625,7 +5629,7 @@ describe('v0.6.6 Piece 1: native-command steering, admission and completion corr
 
   it('keeps a pending failed-resume restored draft when a steer is rejected (v0.6.6 Piece 1 review)', async () => {
     const pendingTargetLocal = (): {
-      name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+      name: string; dshProfile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
     } => target()
     const controller = SessionController.pending(pendingTargetLocal() as never)
     controller.registerStartupTask(async () => false)
@@ -5704,8 +5708,8 @@ describe('Shift+Tab permission switching (Piece 2B)', () => {
   }
   const PERMISSION_METHODS = [...FLARE_BRIDGE_METHODS, 'session/set-permission']
   const pendingTarget = (): {
-    name: string; profile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
-  } => ({ name: 'flare', profile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {} })
+    name: string; dshProfile: string; dshHome: string; cwd: string; patches: string[]; env: Record<string, string>
+  } => ({ name: 'flare', dshProfile: 'flare', dshHome: '/tmp/.dsh', cwd: '/tmp', patches: [], env: {} })
 
   const permissionFx = (
     setHandler: (params: any) => unknown = params => ({ preset: params.preset }),

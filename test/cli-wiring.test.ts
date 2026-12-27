@@ -20,7 +20,7 @@ vi.mock('../src/commands/raw.js', () => ({
 
 import { main } from '../src/cli.js'
 import { initializeParams } from '../src/dsh/connection.js'
-import type { ModelRoute, ResolvedTarget } from '../src/types.js'
+import type { ModelRoute, ResolvedProfile } from '../src/types.js'
 
 const ENV_KEYS = ['HOME', 'XDG_CONFIG_HOME', 'DSH_HOME', 'DSH_TUI_PROFILE'] as const
 let saved: Record<string, string | undefined> = {}
@@ -30,7 +30,7 @@ beforeEach(() => {
   saved = {}
   for (const key of ENV_KEYS) saved[key] = process.env[key]
   home = mkdtempSync(join(tmpdir(), 'dsh-tui-wire-'))
-  // A hermetic config home: `loadTargets` sees only the built-in targets.
+  // A hermetic config home: `loadProfiles` sees only the built-in targets.
   process.env.HOME = home
   process.env.XDG_CONFIG_HOME = join(home, '.config')
   process.env.DSH_HOME = join(home, '.dsh')
@@ -47,7 +47,7 @@ afterEach(() => {
 })
 
 describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
-  it('forwards --repo as the target cwd, --add-dir as additionalWritableRoots and --max-tokens into probe', async () => {
+  it('forwards --repo as the profile cwd, --add-dir as additionalWritableRoots and --max-tokens into probe', async () => {
     const work = join(home, 'work')
     const extra = join(home, 'extra')
     mkdirSync(work)
@@ -56,7 +56,7 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
     expect(code).toBe(0)
     expect(captured.probe).toHaveLength(1)
     const options = captured.probe[0]!
-    expect(options.target.cwd).toBe(realpathSync(work))
+    expect(options.profile.cwd).toBe(realpathSync(work))
     // Repeated --add-dir values collapse to one canonical physical directory.
     expect(options.additionalWritableRoots).toEqual([realpathSync(extra)])
     expect(options.maxTokens).toBe(2048)
@@ -71,7 +71,7 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
     expect(withFlags).toBe(0)
     const rawOptions = captured.raw.at(-1)!
     expect(rawOptions.prompt).toBe('hello')
-    expect(rawOptions.target.cwd).toBe(realpathSync(work))
+    expect(rawOptions.profile.cwd).toBe(realpathSync(work))
     expect(rawOptions.additionalWritableRoots).toEqual([realpathSync(extra)])
     expect(rawOptions.maxTokens).toBe(512)
 
@@ -102,9 +102,9 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
   })
 
   it('carries maxTokens into initialize params only when a budget was given', () => {
-    const target: ResolvedTarget = { name: 'flare', profile: 'flare', dshHome: '/h/.dsh', cwd: '/work', patches: [], env: {} }
+    const profile: ResolvedProfile = { name: 'flare', dshProfile: 'flare', dshHome: '/h/.dsh', cwd: '/work', patches: [], env: {} }
     const route: ModelRoute = { provider: 'flare', model: 'local-model', reasoningEffort: 'high' }
-    expect(initializeParams(target, route)).toEqual({
+    expect(initializeParams(profile, route)).toEqual({
       cwd: '/work',
       provider: 'flare',
       model: 'local-model',
@@ -112,7 +112,7 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
       approvalRequests: true,
       capabilities: { userQuestions: true },
     })
-    expect(initializeParams(target, route, { maxTokens: 4096 })).toEqual({
+    expect(initializeParams(profile, route, { maxTokens: 4096 })).toEqual({
       cwd: '/work',
       provider: 'flare',
       model: 'local-model',
@@ -122,13 +122,13 @@ describe('Wave 4A flag wiring (--repo, --add-dir, --max-tokens)', () => {
       capabilities: { userQuestions: true },
     })
     // No effort and no budget: neither key is sent.
-    const bare = initializeParams(target, { provider: 'p', model: 'm' })
+    const bare = initializeParams(profile, { provider: 'p', model: 'm' })
     expect('reasoningEffort' in bare).toBe(false)
     expect('maxTokens' in bare).toBe(false)
   })
 })
 
-describe('default target resolution in the CLI (flag > DSH_TUI_PROFILE > config default > dsh-tui)', () => {
+describe('default profile resolution in the CLI (flag > DSH_TUI_PROFILE > config default > dsh-tui)', () => {
   /** Write one config.toml into this test's hermetic config home. */
   function writeConfig(body: string): void {
     const dir = join(home, '.config', 'dsh-tui')
@@ -137,32 +137,32 @@ describe('default target resolution in the CLI (flag > DSH_TUI_PROFILE > config 
   }
 
   it('passes the config default, DSH_TUI_PROFILE and -p through to the command in order', async () => {
-    writeConfig('default = "flare"\n[targets.quick]\nprofile = "custom"\nmodel = "fast"\n')
+    writeConfig('default = "flare"\n[profiles.quick]\ndshProfile = "custom"\nmodel = "fast"\n')
     delete process.env.DSH_TUI_PROFILE
 
     // 1. Config default when nothing overrides it.
     expect(await main(['probe', '--json'])).toBe(0)
-    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'flare', profile: 'flare' })
+    expect(captured.probe.at(-1)!.profile).toMatchObject({ name: 'flare', dshProfile: 'flare' })
 
-    // 2. DSH_TUI_PROFILE beats the config default (and a custom target carries its spec).
+    // 2. DSH_TUI_PROFILE beats the config default (and a custom profile carries its spec).
     process.env.DSH_TUI_PROFILE = 'quick'
     expect(await main(['probe', '--json'])).toBe(0)
-    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'quick', profile: 'custom', model: 'fast' })
+    expect(captured.probe.at(-1)!.profile).toMatchObject({ name: 'quick', dshProfile: 'custom', model: 'fast' })
 
     // 3. -p beats DSH_TUI_PROFILE.
     expect(await main(['probe', '-p', 'dsh-tui', '--json'])).toBe(0)
-    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+    expect(captured.probe.at(-1)!.profile).toMatchObject({ name: 'dsh-tui', dshProfile: 'dsh-tui' })
 
     // A blank env var falls through to the config default again.
     process.env.DSH_TUI_PROFILE = '   '
     expect(await main(['probe', '--json'])).toBe(0)
-    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'flare', profile: 'flare' })
+    expect(captured.probe.at(-1)!.profile).toMatchObject({ name: 'flare', dshProfile: 'flare' })
   })
 
   it('falls back to dsh-tui when the config names no default and no env var is set', async () => {
-    writeConfig('[targets.quick]\nprofile = "custom"\n')
+    writeConfig('[profiles.quick]\ndshProfile = "custom"\n')
     delete process.env.DSH_TUI_PROFILE
     expect(await main(['probe', '--json'])).toBe(0)
-    expect(captured.probe.at(-1)!.target).toMatchObject({ name: 'dsh-tui', profile: 'dsh-tui' })
+    expect(captured.probe.at(-1)!.profile).toMatchObject({ name: 'dsh-tui', dshProfile: 'dsh-tui' })
   })
 })

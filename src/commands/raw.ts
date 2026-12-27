@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { BRIDGE_METHODS } from '../core/bridge-contract.js'
 import { connect } from '../dsh/connection.js'
 import type { ConnectionMode } from '../dsh/connection.js'
-import type { ConfigOverrides, ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, ResolvedProfile } from '../types.js'
 
 export interface RawOptions {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
@@ -138,7 +138,7 @@ export async function runRaw(options: RawOptions): Promise<number> {
   let connection
   try {
     connection = await connect({
-      target: options.target,
+      profile: options.profile,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),

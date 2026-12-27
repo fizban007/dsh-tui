@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { compileCacheDir, dshCliVersion, dshProcessEnv, enableCompileCache, resolveCompileCache } from '../src/dsh/spawn.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 
-const BASE_TARGET: ResolvedTarget = { name: 'stub', profile: 'stub', dshHome: '/h', cwd: '/repo', patches: [], env: {} }
+const BASE_TARGET: ResolvedProfile = { name: 'stub', dshProfile: 'stub', dshHome: '/h', cwd: '/repo', patches: [], env: {} }
 
 describe('V8 compile cache for dst and its dsh children (v0.6.2 Pass 1, P0)', () => {
   it('forwards the shared compile cache directory to the spawned dsh', () => {

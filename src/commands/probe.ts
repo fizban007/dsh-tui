@@ -1,9 +1,9 @@
 import { connect } from '../dsh/connection.js'
 import type { ConnectionMode } from '../dsh/connection.js'
-import type { ConfigOverrides, ResolvedTarget } from '../types.js'
+import type { ConfigOverrides, ResolvedProfile } from '../types.js'
 
 export interface ProbeOptions {
-  target: ResolvedTarget
+  profile: ResolvedProfile
   mode: ConnectionMode
   bridgePath?: string
   configOverrides?: ConfigOverrides
@@ -19,7 +19,7 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
   let connection
   try {
     connection = await connect({
-      target: options.target,
+      profile: options.profile,
       mode: options.mode,
       ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
       ...(options.configOverrides === undefined ? {} : { configOverrides: options.configOverrides }),
@@ -52,10 +52,10 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
   try {
     const caps = active.capabilities as { dshTui?: { version?: number; methods?: string[] } } | undefined
     const report = {
-      target: options.target.name,
-      profile: options.target.profile,
+      profile: options.profile.name,
+      dshProfile: options.profile.dshProfile,
       mode: options.mode,
-      cwd: options.target.cwd,
+      cwd: options.profile.cwd,
       route: active.route,
       serverInfo: active.serverInfo,
       bridge: caps?.dshTui ?? null,
@@ -71,7 +71,7 @@ export async function runProbe(options: ProbeOptions): Promise<number> {
     if (options.json) {
       console.log(JSON.stringify(report, null, 2))
     } else {
-      console.log(`target:     ${report.target} (profile ${report.profile}, ${report.mode})`)
+      console.log(`profile:    ${report.profile} (dsh profile ${report.dshProfile}, ${report.mode})`)
       console.log(`cwd:        ${report.cwd}`)
       console.log(`route:      ${report.route.provider}/${report.route.model}${report.route.reasoningEffort === undefined ? '' : ` · effort ${report.route.reasoningEffort}`}`)
       console.log(`server:     ${report.serverInfo.name ?? '?'} ${report.serverInfo.version ?? ''}`.trimEnd())

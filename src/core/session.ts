@@ -47,7 +47,7 @@ export interface SessionSpan {
 
 /** One entry of the transcript: everything the session has shown so far. */
 export type Item =
-  | { id: number; kind: 'banner'; target: string; profile?: string; model: string; effort?: string; provider: string; cwd: string; version: string; dshVersion?: string }
+  | { id: number; kind: 'banner'; profile: string; dshProfile?: string; model: string; effort?: string; provider: string; cwd: string; version: string; dshVersion?: string }
   | { id: number; kind: 'user'; text: string }
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: SessionSpan[][] }
@@ -333,8 +333,8 @@ export interface RewindTarget {
  */
 export interface SessionState<P = unknown> {
   sessionId: string
-  target: string
   profile: string
+  dshProfile: string
   cwd: string
   title: string
   route: ModelRoute
@@ -351,8 +351,8 @@ export interface SessionState<P = unknown> {
   switching: boolean
   /**
    * True while the interactive shell is up before `connect()` has resolved (v0.6.2
-   * Pass 2 P4): `state.target`, `state.profile` and `state.cwd` already name the target
-   * being connected to, the composer is editable, and a prompt or slash command submitted
+   * Pass 2 P4): `state.profile`, `state.dshProfile` and `state.cwd` already name the
+   * profile being connected to, the composer is editable, and a prompt or slash command submitted
    * now is queued and dispatched once the connection attaches (after any startup
    * resume/continue). Absent (or false) once the connection is live.
    */

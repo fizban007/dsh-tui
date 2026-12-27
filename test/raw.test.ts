@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { rawExitCode, rawFinishIsComplete, rawFinishIsTruncated, runRaw } from '../src/commands/raw.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 
 /**
  * A stand-in `dsh` binary for `raw`. It answers `--dump-config` and `initialize`,
@@ -93,9 +93,9 @@ let dir = ''
 let stub = ''
 let previousBin: string | undefined
 
-function target(env: Record<string, string> = {}): ResolvedTarget {
+function profile(env: Record<string, string> = {}): ResolvedProfile {
   return {
-    name: 'stub', profile: 'stub', dshHome: join(dir, 'dsh-home'), cwd: dir,
+    name: 'stub', dshProfile: 'stub', dshHome: join(dir, 'dsh-home'), cwd: dir,
     patches: [], env,
   }
 }
@@ -134,7 +134,7 @@ describe('raw completion', () => {
     // Before the fix the completion promise never settled: the top-level await
     // stayed pending, node exited 13 and the overlay temp dir was left behind.
     const result = await Promise.race([
-      captureConsole(() => runRaw({ target: target({ STUB_MODE: 'crash' }), mode: 'stock', prompt: 'hi', json: false, yes: false })),
+      captureConsole(() => runRaw({ profile: profile({ STUB_MODE: 'crash' }), mode: 'stock', prompt: 'hi', json: false, yes: false })),
       new Promise<'timeout'>(resolve => { setTimeout(() => { resolve('timeout') }, 4000) }),
     ])
     expect(result).not.toBe('timeout')
@@ -145,7 +145,7 @@ describe('raw completion', () => {
   }, 10_000)
 
   it('still reports a completed turn and exits 0', async () => {
-    const result = await captureConsole(() => runRaw({ target: target({ STUB_MODE: 'complete' }), mode: 'stock', prompt: 'hi', json: false, yes: false }))
+    const result = await captureConsole(() => runRaw({ profile: profile({ STUB_MODE: 'complete' }), mode: 'stock', prompt: 'hi', json: false, yes: false }))
     expect(result.code).toBe(0)
     expect(result.out).toContain('[completed] finish=stop')
     expect(result.out).toContain('done')
@@ -154,7 +154,7 @@ describe('raw completion', () => {
 
   it('exits nonzero on a truncated answer (finish=length) so automation sees the truncation (B08)', async () => {
     const truncated = await captureConsole(() => runRaw({
-      target: target({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: false, yes: false,
+      profile: profile({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: false, yes: false,
     }))
     expect(truncated.code).toBe(1)
     expect(truncated.out).toContain('partial answer')
@@ -163,7 +163,7 @@ describe('raw completion', () => {
 
     // The bridge's own vocabulary: a `turn/end` with dsh's `max-tokens` reason kind.
     const maxTokens = await captureConsole(() => runRaw({
-      target: target({ STUB_MODE: 'maxtokens' }), mode: 'stock', prompt: 'hi', json: false, yes: false,
+      profile: profile({ STUB_MODE: 'maxtokens' }), mode: 'stock', prompt: 'hi', json: false, yes: false,
     }))
     expect(maxTokens.code).toBe(1)
     // dsh's `max-tokens` reason is the truncation case, so the notice names it as such.
@@ -172,7 +172,7 @@ describe('raw completion', () => {
 
   it('opts a token-limited answer back into exit 0 with --allow-truncated', async () => {
     const allowed = await captureConsole(() => runRaw({
-      target: target({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: false, yes: false, allowTruncated: true,
+      profile: profile({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: false, yes: false, allowTruncated: true,
     }))
     expect(allowed.code).toBe(0)
     // The answer is still printed and the finish line still names the truncation; only
@@ -183,7 +183,7 @@ describe('raw completion', () => {
 
     // The opt-in covers truncation only: a child that died mid-turn still fails.
     const crashed = await captureConsole(() => runRaw({
-      target: target({ STUB_MODE: 'crash' }), mode: 'stock', prompt: 'hi', json: false, yes: false, allowTruncated: true,
+      profile: profile({ STUB_MODE: 'crash' }), mode: 'stock', prompt: 'hi', json: false, yes: false, allowTruncated: true,
     }))
     expect(crashed.code).toBe(1)
     expect(crashed.err).toContain('dsh child exited')
@@ -191,7 +191,7 @@ describe('raw completion', () => {
 
   it('keeps the exit nonzero in --json mode when the answer is truncated', async () => {
     const result = await captureConsole(() => runRaw({
-      target: target({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: true, yes: false,
+      profile: profile({ STUB_MODE: 'truncated' }), mode: 'stock', prompt: 'hi', json: true, yes: false,
     }))
     expect(result.code).toBe(1)
     // JSON mode prints only the raw notification lines; the human notice stays out.

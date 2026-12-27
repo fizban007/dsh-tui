@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { availableNativeCommands, defaultRouteFromDump, readProfileDump } from '../src/dsh/profile.js'
 import { dshBin } from '../src/dsh/spawn.js'
 import { writeOverlay } from '../src/launch/overlay.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 
 const available = spawnSync(dshBin(), ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0
 
@@ -34,18 +34,18 @@ function rowBlocks(raw: string): Map<string, string[]> {
 
 describe.skipIf(!available)('real dsh --dump-config', () => {
   let home: string
-  let target: ResolvedTarget
+  let profile: ResolvedProfile
   beforeAll(() => {
     home = mkdtempSync(join(tmpdir(), 'dsh-tui-real-'))
-    target = { name: 'headless', profile: 'headless', dshHome: home, cwd: home, patches: [], env: {} }
+    profile = { name: 'headless', dshProfile: 'headless', dshHome: home, cwd: home, patches: [], env: {} }
   })
   afterAll(() => { rmSync(home, { recursive: true, force: true }) })
 
   it('B3: a one-key override leaves the rest of each row exactly as dsh composed it', () => {
-    const before = readProfileDump(target)
+    const before = readProfileDump(profile)
     // Rows with nested maps (`permission.presets`), `!!js` scalars and a row-level
     // `inject:` (`sandbox-policy`), and plain typed numbers (`session-title`).
-    const overlay = writeOverlay(target, before.rows, {
+    const overlay = writeOverlay(profile, before.rows, {
       mode: 'stock',
       configOverrides: {
         'session-title': { maxTitleBytes: 120 },
@@ -54,7 +54,7 @@ describe.skipIf(!available)('real dsh --dump-config', () => {
       },
     })
     try {
-      const after = readProfileDump({ ...target, patches: [overlay.path] })
+      const after = readProfileDump({ ...profile, patches: [overlay.path] })
       const was = rowBlocks(before.raw)
       const now = rowBlocks(after.raw)
       const expected = (id: string, edit: (lines: string[]) => string[]): void => {
@@ -75,14 +75,14 @@ describe.skipIf(!available)('real dsh --dump-config', () => {
     }
   })
 
-  it('B4: inspection sees a target patch that changes the route and disables plan mode', () => {
-    const plain = readProfileDump(target)
+  it('B4: inspection sees a profile patch that changes the route and disables plan mode', () => {
+    const plain = readProfileDump(profile)
     expect(availableNativeCommands(plain.rows).has('/plan')).toBe(true)
     const route = defaultRouteFromDump(plain.rows)
     expect(route).toBeDefined()
 
     const patchDir = mkdtempSync(join(tmpdir(), 'dsh-tui-patch-'))
-    const patch = join(patchDir, 'target.patch.yml')
+    const patch = join(patchDir, 'profile.patch.yml')
     writeFileSync(patch, [
       '- id: agent-default-model',
       '  config:',
@@ -93,7 +93,7 @@ describe.skipIf(!available)('real dsh --dump-config', () => {
       '',
     ].join('\n'), 'utf8')
     try {
-      const patched = readProfileDump({ ...target, patches: [patch] })
+      const patched = readProfileDump({ ...profile, patches: [patch] })
       expect(defaultRouteFromDump(patched.rows)).toEqual({ provider: 'patched-provider', model: 'patched-model' })
       expect(availableNativeCommands(patched.rows).has('/plan')).toBe(false)
     } finally {

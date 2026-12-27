@@ -11,7 +11,7 @@ import { resetTuiExiting } from '../src/ui/shutdown.js'
 import { BUILTIN_THEMES, PALETTES, type ThemeMeta } from '../src/ui/theme.js'
 import { savePreferences, type TuiPreferences } from '../src/state/preferences.js'
 import type { Connection } from '../src/dsh/connection.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 import { makeFakeConnection } from './support/fixtures.js'
 
 /**
@@ -23,9 +23,9 @@ import { makeFakeConnection } from './support/fixtures.js'
  * signal or a failed connect.
  */
 
-const target: ResolvedTarget = {
+const profile: ResolvedProfile = {
   name: 'flare',
-  profile: 'flare',
+  dshProfile: 'flare',
   cwd: '/tmp',
   dshHome: '/tmp/.dsh',
   patches: [],
@@ -126,7 +126,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const connection = deferred<Connection>()
     const { mounts, renderApp } = fakeRenderApp()
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => 'dark',
@@ -164,7 +164,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       // banner is hydrated IN PLACE (same item id, same mount — no Ink remount).
       const fake = makeFakeConnection({
         'session/query': (params) => { queries.push(params); return { kind: 'prompt', messageId: 'm1' } },
-      }, { target })
+      }, { profile })
       connection.resolve(fake.connection)
       await waitFor(() => controller.getSnapshot().connecting !== true && queries.length === 1)
       expect(queries[0]?.contentBlocks?.[0]).toEqual({ type: 'text', text: 'early prompt' })
@@ -189,7 +189,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       path: '/state/dsh-tui/worktrees/repo/ci', branch: 'dst/ci', name: 'ci', repoRoot: '/repo', reused: false,
     }
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => 'dark',
@@ -201,7 +201,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       const controller = mounts[0]!.controller
       const notices = controller.getSnapshot().items.filter(item => item.kind === 'notice')
       expect(notices.some(item => (item as { text?: string }).text?.includes(`Worktree created: ${worktree.path} (branch dst/ci)`))).toBe(true)
-      const fake = makeFakeConnection({}, { target })
+      const fake = makeFakeConnection({}, { profile })
       connection.resolve(fake.connection)
       await waitFor(() => controller.getSnapshot().connecting !== true)
       mounts[0]!.handle.unmount?.()
@@ -217,7 +217,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const connection = deferred<Connection>()
     const { mounts, renderApp } = fakeRenderApp()
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       connect: (() => {
         order.push('connect')
@@ -233,7 +233,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       await waitFor(() => mounts.length === 1)
       // The connection started before the probe ran: they overlapped instead of serialising.
       expect(order).toEqual(['connect', 'probe'])
-      const fake = makeFakeConnection({}, { target })
+      const fake = makeFakeConnection({}, { profile })
       connection.resolve(fake.connection)
       await waitFor(() => mounts[0]!.controller.getSnapshot().connecting !== true)
       mounts[0]!.handle.unmount?.()
@@ -249,7 +249,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     const connection = deferred<Connection>()
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => 'dark',
@@ -275,7 +275,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     const connection = deferred<Connection>()
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => {
@@ -300,7 +300,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const { mounts, renderApp } = fakeRenderApp()
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => 'dark',
@@ -308,7 +308,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     })
     try {
       await waitFor(() => mounts.length === 1)
-      const fake = makeFakeConnection({}, { target })
+      const fake = makeFakeConnection({}, { profile })
       const closeSpy = vi.fn(async () => {})
       ;(fake.connection as unknown as { close: () => Promise<void> }).close = closeSpy
       process.emit('SIGTERM', 'SIGTERM' as never)
@@ -334,7 +334,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
       connection.reject(Object.assign(new Error('connect was aborted'), { name: 'AbortError' }))
     })
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       abortConnect,
@@ -367,7 +367,7 @@ describe('runTui parallel startup and the connecting shell (v0.6.2 Pass 2 P2 + P
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     let captured: AbortSignal | undefined
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       connect: ((options: { signal?: AbortSignal }) => {
         captured = options.signal
@@ -484,7 +484,7 @@ describe('v0.6.3 audit fixes: DSH_TUI_THEME registry and OSC 11 probe gating', (
     let finish: () => void = () => {}
     let unmount: (() => void) | undefined
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: probe as unknown as Parameters<typeof runTui>[0]['probeTheme'],
@@ -496,7 +496,7 @@ describe('v0.6.3 audit fixes: DSH_TUI_THEME registry and OSC 11 probe gating', (
       },
     })
     await waitFor(() => props.length === 1)
-    const fake = makeFakeConnection({}, { target })
+    const fake = makeFakeConnection({}, { profile })
     connection.resolve(fake.connection)
     const controller = props[0]!.controller as SessionController
     await waitFor(() => controller.getSnapshot().connecting !== true)
@@ -563,7 +563,7 @@ describe('startup resume/continue selection failures hold early prompts back (v0
     const connection = deferred<Connection>()
     const { mounts, renderApp } = fakeRenderApp()
     const run = runTui({
-      target,
+      profile,
       mode: 'stock',
       pendingConnection: connection.promise,
       probeTheme: async () => 'dark',
@@ -581,7 +581,7 @@ describe('startup resume/continue selection failures hold early prompts back (v0
         queries.push(params)
         return { kind: 'prompt', messageId: 'm1' }
       },
-    }, { target })
+    }, { profile })
     connection.resolve(fake.connection)
     await waitFor(() => controller.getSnapshot().connecting !== true)
     await tick()
@@ -691,7 +691,7 @@ describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
       const connection = deferred<Connection>()
       const { mounts, renderApp } = fakeRenderApp()
       const run = runTui({
-        target, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
+        profile, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
       })
       await waitFor(() => mounts.length === 1)
       const controller = mounts[0]!.controller
@@ -708,7 +708,7 @@ describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
             ? { kind: 'command', execution: { commandId: 'cmd-perm' } }
             : { kind: 'prompt', messageId: 'm1' }
         },
-      }, { target })
+      }, { profile })
       connection.resolve(fake.connection)
       await waitFor(() => controller.getSnapshot().connecting !== true)
       const sessionId = controller.getSnapshot().sessionId
@@ -738,7 +738,7 @@ describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
       const connection = deferred<Connection>()
       const { mounts, renderApp } = fakeRenderApp()
       const run = runTui({
-        target, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
+        profile, mode: 'stock', pendingConnection: connection.promise, probeTheme: async () => 'dark', renderApp,
         resumeSessionId: 'missing-session',
       })
       await waitFor(() => mounts.length === 1)
@@ -752,7 +752,7 @@ describe('v0.6.5 startup queue ordering and parked restore (N03, N11)', () => {
           queries.push(String(params?.contentBlocks?.[0]?.text ?? ''))
           return { kind: 'prompt', messageId: 'm1' }
         },
-      }, { target })
+      }, { profile })
       connection.resolve(fake.connection)
       await waitFor(() => controller.getSnapshot().connecting !== true)
       await tick()

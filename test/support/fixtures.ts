@@ -4,7 +4,7 @@
  * The test suite used to carry its own copy of the same three builders in every file
  * that needed them — a `SessionState` skeleton (`stateWith`), a profile host
  * (`fakeHost`) and a fake bridge connection (`fakeConnection`). They had drifted
- * apart (different session ids, targets, routes, capability lists), so the shared
+ * apart (different session ids, profiles, routes, capability lists), so the shared
  * shapes live here once and each file supplies only the defaults it actually cares
  * about.
  *
@@ -19,14 +19,14 @@ import type { Item, SessionState } from '../../src/ui/controller.js'
 
 /**
  * A complete `SessionState` skeleton: the Flare-profile defaults most renderer
- * tests want (session `s`, target/profile `flare`, the local Flare route, idle,
+ * tests want (session `s`, profile/dshProfile `flare`, the local Flare route, idle,
  * no bridge methods, no items). Anything the test cares about is passed as `extra`.
  */
 export function makeSessionState(extra: Partial<SessionState> = {}): SessionState {
   return {
     sessionId: 's',
-    target: 'flare',
     profile: 'flare',
+    dshProfile: 'flare',
     cwd: '/tmp',
     title: '',
     route: { provider: 'flare', model: 'local-model' },
@@ -127,8 +127,8 @@ export const FLARE_BRIDGE_METHODS: readonly string[] = [
 export interface FakeConnectionOptions {
   /** Capability methods the bridge advertises (`capabilities.dshTui.methods`). */
   methods?: readonly string[]
-  /** Overrides merged over the default target (Flare profile, `/tmp`, its `API_KEY`). */
-  target?: Partial<Connection['target']>
+  /** Overrides merged over the default profile (Flare profile, `/tmp`, its `API_KEY`). */
+  profile?: Partial<Connection['profile']>
   /** Overrides merged over the default overlay summary. */
   overlaySummary?: Partial<Connection['overlaySummary']>
 }
@@ -144,7 +144,7 @@ export interface FakeConnection {
 }
 
 /**
- * A fake bridge connection for `SessionController` tests: a Flare-profile target,
+ * A fake bridge connection for `SessionController` tests: a Flare-profile connection,
  * the advertised capability methods, a recording `request`, notification/request
  * dispatch hooks, a stderr ring and an exit hook.
  *
@@ -160,10 +160,10 @@ export function makeFakeConnection(
   let exitHandler: ((exit: ConnectionExit) => void) | undefined
   const calls: Array<[string, unknown]> = []
   const stderrLines: string[] = []
-  const target = {
-    name: 'flare', profile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [],
+  const profile = {
+    name: 'flare', dshProfile: 'flare', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [],
     env: { API_KEY: 'sk-secret-12345678' },
-    ...options.target,
+    ...options.profile,
   }
   const overlaySummary = {
     disabled: ['headless-runner (@deepseek-ai/dsh-headless)'],
@@ -172,7 +172,7 @@ export function makeFakeConnection(
     ...options.overlaySummary,
   }
   const connection = {
-    target,
+    profile,
     route: { provider: 'flare', model: 'local-model' },
     // A Flare-profile bridge: the advertised `flare/*` verb is what resolves the Flare
     // profile extension (`src/profiles/resolve.ts`), and the worker/trunk progress

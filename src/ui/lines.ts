@@ -129,7 +129,7 @@ export type { LogContext } from '../profiles/types.js'
  * The startup banner in the requested {@link BannerStyle}.
  *
  * `full` draws the logo wordmark beside the metadata block, `compact` is one clamped
- * metadata row (`dsh-tui` · target/profile · cwd) for short terminals, and `hidden` emits
+ * metadata row (`dsh-tui` · profile · cwd) for short terminals, and `hidden` emits
  * no rows at all — the composer then leaves no spacer behind for a block that drew nothing.
  */
 function bannerLines(
@@ -144,9 +144,9 @@ function bannerLines(
       { text: '  ' },
       { text: BRAND_NAME, bold: true },
       { text: ' · ', dim: true },
-      { text: item.target, bold: true, color: 'accent' },
-      // An alias target that points at another dsh profile names it, as on the full banner.
-      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · dsh profile ${item.profile}`, dim: true }] : []),
+      { text: item.profile, bold: true, color: 'accent' },
+      // An aliased profile that points at another dsh profile names it, as on the full banner.
+      ...(item.dshProfile !== undefined && item.dshProfile !== item.profile ? [{ text: ` · dsh profile ${item.dshProfile}`, dim: true }] : []),
       { text: ' · ', dim: true },
       { text: shortPath(item.cwd), dim: true },
     ]
@@ -166,10 +166,10 @@ function bannerLines(
     [],
     [
       { text: 'profile ', dim: true },
-      { text: item.target, bold: true, color: 'accent' },
-      // An alias target that points at another dsh profile names it as the dsh profile, so
+      { text: item.profile, bold: true, color: 'accent' },
+      // An aliased profile that points at another dsh profile names it as the dsh profile, so
       // the row does not read `profile fast · profile flare`.
-      ...(item.profile !== undefined && item.profile !== item.target ? [{ text: ` · dsh profile ${item.profile}`, dim: true }] : []),
+      ...(item.dshProfile !== undefined && item.dshProfile !== item.profile ? [{ text: ` · dsh profile ${item.dshProfile}`, dim: true }] : []),
     ],
     [{ text: [item.model, item.effort ?? 'default', item.provider].filter(part => part.length > 0).join(' · '), dim: true }],
     [{ text: shortPath(item.cwd), dim: true }],

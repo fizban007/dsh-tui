@@ -19,7 +19,7 @@ export interface ProfileKindInput {
   bridgeMethods?: readonly string[]
   /** Composed profile rows from `dsh --dump-config`. */
   rows?: readonly DshRow[]
-  /** The target's dsh profile name (fallback only). */
+  /** The dsh profile name (fallback only). */
   profile?: string
 }
 

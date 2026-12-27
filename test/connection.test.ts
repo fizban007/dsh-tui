@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { connect } from '../src/dsh/connection.js'
-import type { ResolvedTarget } from '../src/types.js'
+import type { ResolvedProfile } from '../src/types.js'
 
 /**
  * Aborting `connect()` (v0.6.2 startup audit H1/H2): a signal or an exit while the shell is
@@ -25,7 +25,7 @@ const DUMP_OUTPUT = [
 interface ConnectFixture {
   dir: string
   dshHome: string
-  target: ResolvedTarget
+  profile: ResolvedProfile
   pidFile: string
   argvFile: string
   spawnCount: () => number
@@ -76,7 +76,7 @@ setTimeout(() => {}, 60_000)
   return {
     dir,
     dshHome,
-    target: { name: 'stub', profile: 'stub', dshHome, cwd: dir, patches: [], env: {} },
+    profile: { name: 'stub', dshProfile: 'stub', dshHome, cwd: dir, patches: [], env: {} },
     pidFile,
     argvFile,
     spawnCount,
@@ -107,7 +107,7 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
     const fx = makeFixture()
     try {
       const controller = new AbortController()
-      const pending = connect({ target: fx.target, mode: 'stock', signal: controller.signal })
+      const pending = connect({ profile: fx.profile, mode: 'stock', signal: controller.signal })
       pending.catch(() => {})
       for (let attempt = 0; attempt < 800 && !existsSync(fx.pidFile); attempt += 1) {
         await new Promise(resolve => { setTimeout(resolve, 5) })
@@ -143,7 +143,7 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
     try {
       const controller = new AbortController()
       controller.abort()
-      await expect(connect({ target: fx.target, mode: 'stock', signal: controller.signal }))
+      await expect(connect({ profile: fx.profile, mode: 'stock', signal: controller.signal }))
         .rejects.toMatchObject({ name: 'AbortError' })
       expect(fx.spawnCount()).toBe(0)
     } finally {
@@ -157,7 +157,7 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
       // A server that never answers initialize: fail it with a short abort so the test is
       // bounded, and check the abort path is what ended it rather than a spawn error.
       const controller = new AbortController()
-      const pending = connect({ target: fx.target, mode: 'stock', signal: controller.signal })
+      const pending = connect({ profile: fx.profile, mode: 'stock', signal: controller.signal })
       for (let attempt = 0; attempt < 800 && !existsSync(fx.pidFile); attempt += 1) {
         await new Promise(resolve => { setTimeout(resolve, 5) })
       }
@@ -177,7 +177,7 @@ describe('connect() abort (v0.6.2 startup audit H1/H2)', () => {
         hup: process.listenerCount('SIGHUP'),
       }
       const controller = new AbortController()
-      const pending = connect({ target: fx.target, mode: 'stock', signal: controller.signal })
+      const pending = connect({ profile: fx.profile, mode: 'stock', signal: controller.signal })
       pending.catch(() => {})
       for (let attempt = 0; attempt < 800 && !existsSync(fx.pidFile); attempt += 1) {
         await new Promise(resolve => { setTimeout(resolve, 5) })

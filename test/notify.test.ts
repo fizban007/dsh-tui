@@ -437,7 +437,7 @@ describe('App/controller notification integration', () => {
       env: {}, isTTY: true, write: (sequence: string) => { writes.push(sequence) },
     }
     const app = render(React.createElement(App, {
-      controller, targetName: 'test', fullscreen: options.fullscreen === true,
+      controller, profileName: 'test', fullscreen: options.fullscreen === true,
       initialPreferences: options.initialPreferences ?? {},
       persistPreferences: options.persistPreferences ?? (() => ({ ok: true })),
       notificationOptions,
@@ -459,7 +459,7 @@ describe('App/controller notification integration', () => {
   }
 
   it('fires on live turn completion and turn failure, using the configured protocol and cwd title', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/notify-project' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/notify-project' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'osc777' } })
@@ -480,7 +480,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('resolves auto via the injected terminal environment (OSC 9 for iTerm)', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, {
@@ -496,7 +496,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('notifies on new approvals, deduplicated by approval.id, without raw commands or secrets', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'osc9' } })
@@ -530,7 +530,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('notifies once for a blocking user question and dedupes by its controller id', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'osc9' } })
@@ -565,7 +565,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('never fires while notify is off or stdout is not a TTY', async () => {
-    const offFake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const offFake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const offController = new SessionController(offFake.connection)
     const offSession = offController.getSnapshot().sessionId
     const off = mountApp(offController, { initialPreferences: { notify: 'off' } })
@@ -577,7 +577,7 @@ describe('App/controller notification integration', () => {
     await tick()
 
     // Capture.isTTY is false: isTTY is left unset so the App's stdout TTY gate governs.
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const writes: string[] = []
@@ -608,7 +608,7 @@ describe('App/controller notification integration', () => {
       'session/working-directory/get': () => ({ cwd: '/tmp/proj' }),
       'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       'session/close': () => ({ closed: true }),
-    }, { target: { cwd: '/tmp/proj' } })
+    }, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'osc777' } })
     await tick()
@@ -636,7 +636,7 @@ describe('App/controller notification integration', () => {
       'session/resume': () => ({}),
       'session/set-config': () => ({ selection: { provider: 'flare', model: 'local-model' } }),
       'session/close': () => ({ closed: true }),
-    }, { target: { cwd: '/tmp/proj' }, methods: [...FLARE_BRIDGE_METHODS, 'session/fork'] })
+    }, { profile: { cwd: '/tmp/proj' }, methods: [...FLARE_BRIDGE_METHODS, 'session/fork'] })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'bel' } })
@@ -657,7 +657,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('suppresses the idle transition after a user Esc cancel, while a later live turn still notifies', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, stdin, writes } = mountApp(controller, { initialPreferences: { notify: 'bel' } })
@@ -682,7 +682,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('suppresses an aborted turn when the controller is cancelled outside Esc', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const sessionId = controller.getSnapshot().sessionId
     const { app, writes } = mountApp(controller, { initialPreferences: { notify: 'bel' } })
@@ -699,7 +699,7 @@ describe('App/controller notification integration', () => {
   })
 
   it('/config exposes a Notifications row that cycles and persists all modes live', async () => {
-    const fake = makeFakeConnection({}, { target: { cwd: '/tmp/proj' } })
+    const fake = makeFakeConnection({}, { profile: { cwd: '/tmp/proj' } })
     const controller = new SessionController(fake.connection)
     const saved: Array<Record<string, unknown>> = []
     const { app, stdin, stdout } = mountApp(controller, {

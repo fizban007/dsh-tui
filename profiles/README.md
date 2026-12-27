@@ -1,7 +1,7 @@
 # dsh profiles
 
 These are the source assets for the `flare` and `dsh-tui` profiles that
-`dst -p flare` and `dst -p dsh-tui` (`dsh-tui` is the default target)
+`dst -p flare` and `dst -p dsh-tui` (`dsh-tui` is the default profile)
 run against.
 
 `dst setup` installs working copies into `$DSH_HOME/profiles` (default
