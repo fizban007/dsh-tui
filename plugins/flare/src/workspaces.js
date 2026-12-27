@@ -1914,9 +1914,14 @@ function resolveLinkedGitDirs(repoRoot) {
   /** @type {string[]} */
   const external = [];
   const addExternal = (dir) => {
-    if (external.length >= MAX_EXTERNAL_GIT_DIRS) return;
     if (isInsideRoot(repoRoot, dir, true)) return;
-    if (!external.includes(dir)) external.push(dir);
+    if (external.some(other => isInsideRoot(other, dir, true))) return;
+    for (let index = external.length - 1; index >= 0; index -= 1) {
+      const other = external[index];
+      if (isInsideRoot(dir, other, true)) external.splice(index, 1);
+    }
+    if (external.length >= MAX_EXTERNAL_GIT_DIRS) return;
+    external.push(dir);
   };
   /** Resolve an existing directory through `realpathSync`; undefined when absent/not a dir. */
   const realDirectory = (candidate) => {
@@ -2392,6 +2397,7 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
 async function copyFreshGitTree(upperDir, liveDir, repoRoot, relDir) {
   const entries = await fsp.readdir(upperDir, { withFileTypes: true });
   for (const entry of entries) {
+    if (entry.name === '.wh..wh..opq' || entry.name.startsWith('.wh.')) continue;
     const upperPath = path.join(upperDir, entry.name);
     const rel = `${relDir}/${entry.name}`;
     const dest = path.join(liveDir, entry.name);
@@ -4629,13 +4635,12 @@ export class OverlayWorkspace {
   }
 
   /**
-   * Promote the brand-new `.git` directory a worker created with `git init` in a plain
-   * non-git checkout into the live repository.
+   * Copy the brand-new upper `.git` tree into the live `.git` directory the caller already
+   * claimed with a non-recursive `mkdir` before applying working-tree files.
    *
-   * The live `.git` path is claimed with a non-recursive `mkdir`: if another process
-   * created a `.git` entry concurrently, `EEXIST` fails closed instead of overwriting it.
-   * The upper tree is then copied without following symlinks. A failed copy removes the
-   * half-created live `.git` directory and reports a structural conflict.
+   * The upper tree is copied without following symlinks. A failure leaves the cleanup to
+   * the caller (which removes the claimed/partial `.git` directory) and reports a
+   * structural conflict noting that the live `.git` is kept absent.
    *
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
@@ -4643,29 +4648,12 @@ export class OverlayWorkspace {
     const liveRootGit = path.join(this.repoRoot, '.git');
     const upperRootGit = path.join(this.upper, '.git');
     try {
-      // Non-recursive: `EEXIST` means a `.git` entry appeared concurrently and wins.
-      await fsp.mkdir(liveRootGit);
-    } catch (error) {
-      if (error?.code === 'EEXIST') {
-        return {
-          ok: false,
-          reason: 'git conflict — the live repository gained a .git entry while this worker ran; kept the live checkout untouched',
-        };
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        ok: false,
-        reason: `git conflict — the worker's new .git directory could not be promoted (${message}); kept the live checkout untouched`,
-      };
-    }
-    try {
       await copyFreshGitTree(upperRootGit, liveRootGit, this.repoRoot, '.git');
     } catch (error) {
-      await fsp.rm(liveRootGit, { recursive: true, force: true }).catch(() => {});
       const message = error instanceof Error ? error.message : String(error);
       return {
         ok: false,
-        reason: `git conflict — the worker's new .git directory could not be promoted (${message}); kept the live checkout untouched`,
+        reason: `git conflict — the worker's new .git directory could not be promoted (${message}); kept the live .git absent`,
       };
     }
     return { ok: true };
@@ -4866,6 +4854,8 @@ export class OverlayWorkspace {
     const gitManaged = upperGit.hasMutations
       && this.gitRefBaseSnapshot === true && this.gitHeadBase !== undefined;
     let promoteFreshGit = false;
+    let claimedFreshRootGit = false;
+    let promotedFreshRootGit = false;
     if (upperGit.hasMutations && !gitManaged) {
       const upperGitStat = await lstatOrUndefined(path.join(this.upper, '.git'));
       const liveRootGitAbsent = await lstatOrUndefined(path.join(this.repoRoot, '.git')) === undefined;
@@ -4937,6 +4927,26 @@ export class OverlayWorkspace {
         if (upperGit.hasObjects) await this.copyUpperGitObjects();
       } else if (upperGit.hasObjects && !promoteFreshGit) {
         await this.copyUpperGitObjects();
+      }
+      if (promoteFreshGit) {
+        // Claim the live `.git` path with a non-recursive `mkdir` BEFORE any working-tree
+        // apply or walk: if a `.git` entry appeared concurrently (EEXIST) or the claim fails,
+        // return with `modified_paths: []` so the live checkout truly is untouched.
+        try {
+          await fsp.mkdir(path.join(this.repoRoot, '.git'));
+          claimedFreshRootGit = true;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const reason = error?.code === 'EEXIST'
+            ? 'git conflict — the live repository gained a .git entry while this worker ran; kept the live checkout untouched'
+            : `git conflict — the worker's new .git directory could not be claimed (${message}); kept the live checkout untouched`;
+          return {
+            changes,
+            modified_paths: [],
+            conflicts: [{ rel: '.git/HEAD', kind: 'structural', reason, candidates: [] }],
+            unpreserved: true,
+          };
+        }
       }
     const pendingUpperPaths = await this.listPendingUpperPaths();
     // The change set is applied by the shared engine — the same code path the parallel
@@ -5094,12 +5104,29 @@ export class OverlayWorkspace {
       for (const entry of entries) {
         const rel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
         if (isGitSegment(entry.name)) {
-          if (relDir.length > 0) nestedGitRepos.add(relDir);
+          if (relDir.length > 0) {
+            const upperGitPath = path.join(dir, entry.name);
+            const upperGitStat = await lstatOrUndefined(upperGitPath);
+            if (upperGitStat?.isDirectory() === true) {
+              // OverlayFS stat-cache refreshes from `git status` / `git diff` copy up only
+              // `.git/index` (and transiently `index.lock`): treat that benign directory as
+              // untouched instead of reporting a skipped nested-repo git mutation.
+              const gitEntries = await fsp.readdir(upperGitPath).catch(() => undefined);
+              const benignRefresh = gitEntries !== undefined
+                && gitEntries.every(name => name === 'index' || name === 'index.lock');
+              if (!benignRefresh) nestedGitRepos.add(relDir);
+            } else {
+              // Any non-directory entry (whiteout char device, regular file, symlink) is a
+              // real nested `.git` mutation and must still surface the notice.
+              nestedGitRepos.add(relDir);
+            }
+          }
           continue;
         }
         if (entry.name === '.wh..wh..opq') continue;
         if (relDir.length > 0 && entry.name.startsWith('.wh.') && isGitSegment(entry.name.slice(4))) {
           nestedGitRepos.add(relDir);
+          continue;
         }
         const upperPath = path.join(dir, entry.name);
         const dest = path.join(this.repoRoot, rel);
@@ -5355,10 +5382,11 @@ export class OverlayWorkspace {
         conflicts.push({
           rel: '.git/HEAD',
           kind: 'structural',
-          reason: promoted.reason ?? 'git conflict — the worker\'s new .git directory could not be promoted; kept the live checkout untouched',
+          reason: promoted.reason ?? 'git conflict — the worker\'s new .git directory could not be promoted; kept the live .git absent',
           candidates: [],
         });
       } else {
+        promotedFreshRootGit = true;
         // The promoted `.git` is now the live state this workspace's baseline describes:
         // re-anchor so a later apply sees the new repository as already applied.
         this.hadRootGitAtOpen = true;
@@ -5392,6 +5420,11 @@ export class OverlayWorkspace {
     } finally {
       // Always hand `.git/index.lock` back if this apply took it (v0.6.6 G10).
       await releaseApplyIndexLock();
+      if (claimedFreshRootGit && !promotedFreshRootGit) {
+        // A claim that never became a complete promoted repository is removed so a failed
+        // merge/promotion leaves no empty or partial `.git` directory in the live checkout.
+        await fsp.rm(path.join(this.repoRoot, '.git'), { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 }

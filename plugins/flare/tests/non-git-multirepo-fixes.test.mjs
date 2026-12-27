@@ -113,6 +113,40 @@ test('nested .git mutations are skipped with a clear notice while regular nested
   }
 });
 
+test('nested git status and diff stat-cache refreshes apply cleanly without a false git conflict', async (t) => {
+  const parent = await tempDir('flare-nested-git-status-');
+  const repoA = path.join(parent, 'repo-a');
+  try {
+    await fs.mkdir(repoA);
+    await fs.writeFile(path.join(repoA, 'a.txt'), 'base\n');
+    git(repoA, ['init', '-q']);
+    git(repoA, ['add', '-A']);
+    git(repoA, ['commit', '-qm', 'init']);
+    const headBefore = await fs.readFile(path.join(repoA, '.git', 'HEAD'));
+    const indexBefore = await fs.readFile(path.join(repoA, '.git', 'index'));
+
+    const workspace = makeWorkspace(parent);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const wrote = await workspace.write('repo-a/a.txt', 'worker change\n');
+    assert.equal(wrote.isError, false, wrote.content);
+    const status = await workspace.shell('cd repo-a && git status --short && git diff --stat', '.', 30);
+    assert.equal(status.isError, false, status.content);
+
+    // The benign OverlayFS stat-cache refresh copies up only the nested index.
+    const upperNestedGit = await fs.readdir(path.join(workspace.upper, 'repo-a', '.git'));
+    assert.deepEqual(upperNestedGit, ['index']);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], 'a nested git status/diff refresh is not a git conflict');
+    assert.deepEqual(applied.modified_paths, ['repo-a/a.txt']);
+    assert.equal(await fs.readFile(path.join(repoA, 'a.txt'), 'utf8'), 'worker change\n');
+    assert.deepEqual(await fs.readFile(path.join(repoA, '.git', 'HEAD')), headBefore, 'live nested HEAD is untouched');
+    assert.deepEqual(await fs.readFile(path.join(repoA, '.git', 'index')), indexBefore, 'live nested index is untouched');
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
 test('a read-only scout in a multi-repo parent cannot mutate an external linked worktree gitdir', async (t) => {
   const main = await tempDir('flare-linked-main-');
   const parent = await tempDir('flare-linked-parent-');
@@ -169,6 +203,78 @@ test('a modify workspace can git init in a plain non-git directory and land both
     assert.equal(git(repo, ['ls-tree', '--name-only', 'HEAD']).trim(), 'README.md');
     assert.equal(git(repo, ['status', '--porcelain']), '', 'the promoted repo is clean');
   } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init fails closed when a live .git appears before applyToRepo', async (t) => {
+  const repo = await tempDir('flare-plain-git-race-before-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      'git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init',
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+    assert.equal(workspace.hadRootGitAtOpen, false);
+
+    // A concurrent process creates the live `.git` before the worker's overlay is applied.
+    await fs.mkdir(path.join(repo, '.git'));
+    await fs.writeFile(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/live\n');
+    const applied = await workspace.applyToRepo();
+    assert.equal(applied.unpreserved, true);
+    assert.deepEqual(applied.modified_paths, [], 'no regular working-tree file lands on a failed fresh init');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.equal(await fs.readFile(path.join(repo, '.git', 'HEAD'), 'utf8'), 'ref: refs/heads/live\n');
+    await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init claim refuses an EEXIST race before touching regular files', async (t) => {
+  const repo = await tempDir('flare-plain-git-race-eexist-');
+  const realMkdir = fs.mkdir;
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      'git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init',
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const liveGit = path.join(repo, '.git');
+    fs.mkdir = async (target, options) => {
+      if (String(target) === liveGit) {
+        // Simulate another process winning the race between the lstat check and the claim.
+        await realMkdir.call(fs, liveGit);
+        throw Object.assign(new Error('EEXIST: file already exists, mkdir'), { code: 'EEXIST' });
+      }
+      return realMkdir.call(fs, target, options);
+    };
+    let applied;
+    try {
+      applied = await workspace.applyToRepo();
+    } finally {
+      fs.mkdir = realMkdir;
+    }
+
+    assert.equal(applied.unpreserved, true);
+    assert.deepEqual(applied.modified_paths, []);
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/HEAD');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.match(conflict.reason, /gained a \.git entry while this worker ran/);
+    assert.match(conflict.reason, /kept the live checkout untouched/);
+    assert.equal((await fs.lstat(liveGit)).isDirectory(), true);
+    assert.deepEqual(await fs.readdir(liveGit), [], 'the concurrently created live .git is left untouched');
+    await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
+  } finally {
+    fs.mkdir = realMkdir;
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
