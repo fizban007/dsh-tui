@@ -17,6 +17,7 @@ import { BUILTIN_THEMES, FREEHAND_RAIL, PALETTES, SPINELESS_RAIL, type Palette }
 import type { FileCandidate } from '../src/core/files.js'
 import type { Item, SessionState } from '../src/ui/controller.js'
 import type { ProfileExtension } from '../src/profiles/types.js'
+import { PLUGIN_SYMBOL_LEGEND } from '../src/core/plugins-ui.js'
 import { stateWith } from './support/fixtures.js'
 import { ciBudget } from './support/timing.js'
 
@@ -412,6 +413,23 @@ describe('picker (freehand picker_body)', () => {
     expect(selected).toBeDefined()
     expect(selected?.spans.every(span => span.bg === 'band')).toBe(true)
     expect(out.at(-1)).toBe(' ↑↓ move · enter select · esc cancel · type to filter')
+  })
+  it('draws the /plugins two-line subtitle, legend and Tab-sort key hint', () => {
+    const pluginPicker: Picker = {
+      action: 'plugins', title: 'Plugins',
+      subtitle: `dsh-tui · 4 plugins · 2 bundles · live HMR · sort: Status\n${PLUGIN_SYMBOL_LEGEND}`,
+      rows: [
+        { label: '[●] [bundle] @alex/dsh-emacs', detail: 'custom · profile · bridge', value: 'bundle:@alex/dsh-emacs' },
+        { label: '[●] [bundle] tool-todo', detail: 'official · @deepseek-ai/dsh-base', value: 'plugin:include:tool-todo' },
+      ],
+      index: 0, filter: '', filterable: true,
+    }
+    const out = text(pickerLines(pluginPicker, p, 120).lines)
+    expect(out.some(line => line.includes('sort: Status'))).toBe(true)
+    expect(out.some(line => line.includes(PLUGIN_SYMBOL_LEGEND))).toBe(true)
+    expect(out.at(-1)).toBe(' ↑↓ move · Enter toggle · Tab sort · Esc close · type to filter')
+    const filtered = text(pickerLines({ ...pluginPicker, filter: 'custom' }, p, 120).lines)
+    expect(filtered.at(-1)).toBe(' ↑↓ move · Enter toggle · Tab sort · Esc close · filter: custom')
   })
   it('reports which picker line belongs to which row for click handling', () => {
     const { lines, lineRows } = pickerLines(picker, p, 100)

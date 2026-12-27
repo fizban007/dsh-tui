@@ -12,7 +12,9 @@ import { effectiveRows, pickerLines, pickerShown } from '../src/ui/chrome.js'
 import { PALETTES } from '../src/ui/theme.js'
 import {
   PLUGIN_PICKER_VALUES, PLUGIN_RECONNECT_NEW_NOTICE, PLUGIN_RECONNECT_RESUMED_NOTICE,
-  PLUGIN_RESTART_REMINDER, filterPluginPickerRows, parsePluginPickerValue, pluginBundleStatusBadge,
+  PLUGIN_RESTART_REMINDER, PLUGIN_SORT_MODES, PLUGIN_SYMBOL_LEGEND,
+  filterPluginPickerRows, isOfficialBundle, isOfficialPlugin, nextPluginSortMode,
+  parsePluginPickerValue, pluginBundleStatusBadge, pluginSortLabel,
   pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginEnabledHint, pluginFailureHint,
   pluginLockedHint, pluginMutationHint, pluginNotInstalledHint, pluginOverriddenHint,
   pluginPickerRowMatches, pluginPickerRows, pluginPickerValueForBundle, pluginPickerValueForPlugin,
@@ -140,6 +142,92 @@ function sampleList(overrides: Partial<PluginsListResult> = {}): PluginsListResu
     ],
     ...overrides,
   }
+}
+
+function sortFixture(): PluginsListResult {
+  return sampleList({
+    bundles: [
+      bundle({
+        name: '@alex/dsh-zeta', title: 'Zeta bundle', description: 'Third-party enabled bundle',
+        official: false, enabled: true, installed: true, availability: 'profile',
+        tier: 'optional', readOnlyReason: undefined, rowIds: [],
+      }),
+      bundle({
+        name: '@deepseek-ai/dsh-base', title: 'Base', description: 'Stock enabled bundle',
+      }),
+      bundle({
+        name: '@alex/dsh-alpha', title: 'Alpha bundle', description: 'Third-party disabled bundle',
+        official: false, enabled: false, installed: true, availability: 'profile',
+        tier: 'optional', readOnlyReason: undefined, rowIds: [],
+      }),
+      bundle({
+        name: '@deepseek-ai/dsh-off', title: 'Off bundle', description: 'Stock disabled bundle',
+        official: true, enabled: false, installed: true, availability: 'installation',
+        tier: 'optional', readOnlyReason: undefined, rowIds: [],
+      }),
+      bundle({
+        name: '@deepseek-ai/dsh-broken', title: 'Broken bundle', description: 'Stock failed bundle',
+        official: true, enabled: false, installed: true, availability: 'installation',
+        tier: 'optional', readOnlyReason: undefined, rowIds: [], error: 'boom',
+      }),
+      bundle({
+        name: '@deepseek-ai/dsh-new', title: 'New bundle', description: 'Stock missing bundle',
+        official: true, enabled: false, installed: false, availability: 'missing',
+        tier: 'optional', readOnlyReason: undefined, rowIds: [],
+      }),
+    ],
+    plugins: [
+      plugin({
+        id: 'include:z-custom-on', patchId: 'z-custom-on', name: '@alex/dsh-z-custom-on',
+        title: 'Z custom on', description: 'Third-party active plugin',
+        enabled: true, phase: 'active', tier: 'optional', source: '@alex/dsh-zeta',
+      }),
+      plugin({
+        id: 'include:a-custom-off', patchId: 'a-custom-off', name: 'a-custom-off',
+        title: 'A custom off', description: 'Third-party disabled plugin',
+        enabled: false, phase: 'disabled', tier: 'optional', source: 'profile',
+      }),
+      plugin({
+        id: 'include:m-custom-load', patchId: 'm-custom-load', name: 'm-custom-load',
+        title: 'M custom loading', description: 'Third-party pending plugin',
+        enabled: false, phase: 'pending', tier: 'optional', source: 'profile',
+      }),
+      plugin({
+        id: 'include:b-custom-confirm', patchId: 'b-custom-confirm', name: '@alex/dsh-b-confirm',
+        title: 'B custom confirm', description: 'Third-party confirm plugin',
+        enabled: true, phase: 'active', tier: 'confirm', confirmReason: 'model route',
+        source: 'profile',
+      }),
+      plugin({
+        id: 'include:c-official-on', patchId: 'c-official-on', name: '@deepseek-ai/dsh-c-on',
+        title: 'C official on', description: 'Stock active plugin',
+        enabled: true, phase: 'active', tier: 'optional', source: '@deepseek-ai/dsh-base',
+      }),
+      plugin({
+        id: 'include:d-official-off', patchId: 'd-official-off', name: '@deepseek-ai/dsh-d-off',
+        title: 'D official off', description: 'Stock disabled plugin',
+        enabled: false, phase: 'disabled', tier: 'optional', source: '@deepseek-ai/dsh-base',
+      }),
+      plugin({
+        id: 'include:e-official-fail', patchId: 'e-official-fail', name: '@deepseek-ai/dsh-e-fail',
+        title: 'E official fail', description: 'Stock failed plugin',
+        enabled: true, phase: 'failed', tier: 'optional', error: 'bad',
+        source: '@deepseek-ai/dsh-base',
+      }),
+      plugin({
+        id: 'include:core-custom', patchId: 'core-custom', name: 'core-custom',
+        title: 'Core custom', description: 'Third-party locked core',
+        tier: 'locked', readOnlyReason: 'tui-required', enabled: false, phase: 'disabled',
+        source: 'profile',
+      }),
+      plugin({
+        id: 'include:core-official-a', patchId: 'core-official-a', name: '@deepseek-ai/dsh-core-a',
+        title: 'Core official', description: 'Stock locked core',
+        tier: 'locked', readOnlyReason: 'tui-required', enabled: true, phase: 'active',
+        source: '@deepseek-ai/dsh-base',
+      }),
+    ],
+  })
 }
 
 describe('plugins-ui row formatting and grouping', () => {
@@ -329,11 +417,13 @@ describe('plugins-ui row formatting and grouping', () => {
 
   it('builds subtitles, hints, notices and the safe Cancel-default disable confirmation', () => {
     const list = sampleList()
-    expect(pluginsPickerSubtitle(list)).toBe('dsh-tui · 6 plugins · 3 bundles · live HMR')
+    expect(pluginsPickerSubtitle(list)).toBe(
+      `dsh-tui · 6 plugins · 3 bundles · live HMR · sort: Status\n${PLUGIN_SYMBOL_LEGEND}`,
+    )
     expect(pluginsPickerSubtitle({ ...list, hmrActive: false }))
-      .toBe('dsh-tui · 6 plugins · 3 bundles · restart required')
+      .toBe(`dsh-tui · 6 plugins · 3 bundles · restart required · sort: Status\n${PLUGIN_SYMBOL_LEGEND}`)
     expect(pluginsPickerSubtitle({ ...list, writable: false, hmrActive: false }))
-      .toBe('dsh-tui · 6 plugins · 3 bundles · read-only')
+      .toBe(`dsh-tui · 6 plugins · 3 bundles · read-only · sort: Status\n${PLUGIN_SYMBOL_LEGEND}`)
     expect(pluginsPickerSubtitle(list, { restartPending: true })).toContain('saved changes await restart')
     expect(pluginsPickerSubtitle({ ...list, truncated: { plugins: true } })).toContain('truncated')
 
@@ -390,6 +480,239 @@ describe('plugins-ui row formatting and grouping', () => {
     expect(pluginDisplayId(plugin())).toBe('tool-todo')
   })
 
+  it('exports ordered sort modes, cycling helpers and the complete symbol legend', () => {
+    expect(PLUGIN_SORT_MODES).toEqual(['status', 'name', 'type', 'origin'])
+    expect(PLUGIN_SORT_MODES.map(mode => pluginSortLabel(mode))).toEqual([
+      'Status', 'Name', 'Type', 'Custom / Official',
+    ])
+    expect(PLUGIN_SYMBOL_LEGEND).toBe(
+      '[●] enabled · [○] disabled · [~] loading · [!] failed · [↗] not installed · [⚠] confirm to disable',
+    )
+    expect(nextPluginSortMode('status')).toBe('name')
+    expect(nextPluginSortMode('name')).toBe('type')
+    expect(nextPluginSortMode('type')).toBe('origin')
+    expect(nextPluginSortMode('origin')).toBe('status')
+    expect(nextPluginSortMode('status', -1)).toBe('origin')
+    expect(nextPluginSortMode('origin', -1)).toBe('type')
+    expect(nextPluginSortMode('name', -1)).toBe('status')
+  })
+
+  it('formats a two-line subtitle with the active sort label and an unclipped legend', () => {
+    const list = sortFixture()
+    for (const mode of PLUGIN_SORT_MODES) {
+      const subtitle = pluginsPickerSubtitle(list, { sort: mode })
+      const lines = subtitle.split('\n')
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toBe(`dsh-tui · 9 plugins · 6 bundles · live HMR · sort: ${pluginSortLabel(mode)}`)
+      expect(lines[1]).toBe(PLUGIN_SYMBOL_LEGEND)
+      for (const symbol of ['[●]', '[○]', '[~]', '[!]', '[↗]', '[⚠]']) {
+        expect(lines[1]).toContain(symbol)
+      }
+    }
+    const restarting = pluginsPickerSubtitle(list, { sort: 'origin', restartPending: true })
+    expect(restarting.split('\n')[0]).toBe(
+      'dsh-tui · 9 plugins · 6 bundles · live HMR · sort: Custom / Official · saved changes await restart',
+    )
+    expect(restarting.split('\n')[1]).toBe(PLUGIN_SYMBOL_LEGEND)
+    const truncated = pluginsPickerSubtitle({ ...list, truncated: { bundles: true } }, { sort: 'name' })
+    expect(truncated.split('\n')[0]).toBe(
+      'dsh-tui · 9 plugins · 6 bundles · live HMR · sort: Name · truncated',
+    )
+    const longProfile = pluginsPickerSubtitle({ ...list, profileName: 'p'.repeat(400) }, { sort: 'status' })
+    expect(longProfile.split('\n')[0]?.length).toBeLessThanOrEqual(200)
+    expect(longProfile.split('\n')[1]).toBe(PLUGIN_SYMBOL_LEGEND)
+  })
+
+  it('sorts all four modes deterministically while pinning restart at top and core at bottom', () => {
+    const list = sortFixture()
+    const P = pluginPickerValueForPlugin
+    const B = pluginPickerValueForBundle
+    const expected: Record<(typeof PLUGIN_SORT_MODES)[number], { main: string[]; core: string[] }> = {
+      status: {
+        main: [
+          B('@alex/dsh-zeta'),
+          B('@deepseek-ai/dsh-base'),
+          P('include:b-custom-confirm'),
+          P('include:c-official-on'),
+          P('include:z-custom-on'),
+          P('include:m-custom-load'),
+          B('@deepseek-ai/dsh-broken'),
+          P('include:e-official-fail'),
+          B('@alex/dsh-alpha'),
+          B('@deepseek-ai/dsh-off'),
+          P('include:a-custom-off'),
+          P('include:d-official-off'),
+          B('@deepseek-ai/dsh-new'),
+        ],
+        core: [P('include:core-official-a'), P('include:core-custom')],
+      },
+      name: {
+        main: [
+          B('@alex/dsh-alpha'),
+          B('@alex/dsh-zeta'),
+          B('@deepseek-ai/dsh-base'),
+          B('@deepseek-ai/dsh-broken'),
+          B('@deepseek-ai/dsh-new'),
+          B('@deepseek-ai/dsh-off'),
+          P('include:a-custom-off'),
+          P('include:b-custom-confirm'),
+          P('include:c-official-on'),
+          P('include:d-official-off'),
+          P('include:e-official-fail'),
+          P('include:m-custom-load'),
+          P('include:z-custom-on'),
+        ],
+        core: [P('include:core-custom'), P('include:core-official-a')],
+      },
+      type: {
+        main: [
+          B('@alex/dsh-zeta'),
+          B('@deepseek-ai/dsh-base'),
+          B('@deepseek-ai/dsh-broken'),
+          B('@alex/dsh-alpha'),
+          B('@deepseek-ai/dsh-off'),
+          B('@deepseek-ai/dsh-new'),
+          P('include:a-custom-off'),
+          P('include:c-official-on'),
+          P('include:d-official-off'),
+          P('include:e-official-fail'),
+          P('include:m-custom-load'),
+          P('include:z-custom-on'),
+          P('include:b-custom-confirm'),
+        ],
+        core: [P('include:core-custom'), P('include:core-official-a')],
+      },
+      origin: {
+        main: [
+          B('@alex/dsh-zeta'),
+          P('include:b-custom-confirm'),
+          P('include:z-custom-on'),
+          B('@alex/dsh-alpha'),
+          P('include:a-custom-off'),
+          P('include:m-custom-load'),
+          B('@deepseek-ai/dsh-base'),
+          P('include:c-official-on'),
+          B('@deepseek-ai/dsh-broken'),
+          B('@deepseek-ai/dsh-new'),
+          B('@deepseek-ai/dsh-off'),
+          P('include:d-official-off'),
+          P('include:e-official-fail'),
+        ],
+        core: [P('include:core-custom'), P('include:core-official-a')],
+      },
+    }
+    for (const mode of PLUGIN_SORT_MODES) {
+      const rows = pluginPickerRows(list, { showCore: true, restartPending: true, sort: mode })
+      const expectedValues = [
+        PLUGIN_PICKER_VALUES.restart,
+        ...expected[mode].main,
+        PLUGIN_PICKER_VALUES.coreToggle,
+        ...expected[mode].core,
+      ]
+      expect(rows.map(row => row.value), mode).toEqual(expectedValues)
+      expect(rows[0]?.value).toBe(PLUGIN_PICKER_VALUES.restart)
+      const toggleIndex = rows.findIndex(row => row.value === PLUGIN_PICKER_VALUES.coreToggle)
+      expect(toggleIndex).toBe(rows.length - expected[mode].core.length - 1)
+      expect(rows.slice(toggleIndex + 1).map(row => row.value)).toEqual(expected[mode].core)
+
+      const collapsed = pluginPickerRows(list, { restartPending: true, sort: mode })
+      expect(collapsed[0]?.value).toBe(PLUGIN_PICKER_VALUES.restart)
+      expect(collapsed.at(-1)?.value).toBe(PLUGIN_PICKER_VALUES.coreToggle)
+    }
+  })
+
+  it('classifies custom vs official rows and supports origin/kind/install filtering', () => {
+    expect(isOfficialBundle(bundle({ official: true }))).toBe(true)
+    expect(isOfficialBundle(bundle({ name: '@alex/dsh-emacs', official: false }))).toBe(false)
+    const officialSet = new Set(['@deepseek-ai/dsh-base'])
+    expect(isOfficialPlugin(plugin(), officialSet)).toBe(true)
+    expect(isOfficialPlugin(plugin({ name: '@alex/dsh-custom', source: '@alex/dsh-zeta' }), officialSet)).toBe(false)
+    expect(isOfficialPlugin(plugin({ name: 'plain-tool', source: '@deepseek-ai/dsh-base' }), officialSet)).toBe(true)
+    expect(isOfficialPlugin(plugin({ name: 'plain-tool', source: 'profile' }), officialSet)).toBe(false)
+    expect(isOfficialPlugin(
+      plugin({ name: 'plain-tool', source: '@deepseek-ai/dsh-base' }),
+      [bundle({ name: '@deepseek-ai/dsh-base', official: true })],
+    )).toBe(true)
+    expect(isOfficialPlugin(
+      plugin({ name: 'plain-tool', source: '@alex/dsh-zeta' }),
+      [bundle({ name: '@alex/dsh-zeta', official: false })],
+    )).toBe(false)
+
+    const list = sortFixture()
+    const P = pluginPickerValueForPlugin
+    const B = pluginPickerValueForBundle
+    const rows = pluginPickerRows(list, { showCore: true })
+    const byValue = new Map(rows.map(row => [row.value, row]))
+    const customBundle = byValue.get(B('@alex/dsh-zeta'))
+    expect(customBundle?.label).toContain('[●] [bundle] @alex/dsh-zeta')
+    expect(customBundle?.label).toContain('[custom]')
+    expect(customBundle?.detail).toContain('custom')
+    expect(customBundle?.keywords).toContain('custom')
+    expect(customBundle?.keywords).toContain('bundle')
+    expect(customBundle?.keywords).toContain('installed')
+    const officialBundle = byValue.get(B('@deepseek-ai/dsh-base'))
+    expect(officialBundle?.label).toContain('[●] [bundle] @deepseek-ai/dsh-base [locked]')
+    expect(officialBundle?.label).not.toContain('[custom]')
+    expect(officialBundle?.detail).toContain('official')
+    expect(officialBundle?.keywords).toContain('official')
+    expect(officialBundle?.keywords).toContain('bundle')
+    expect(officialBundle?.keywords).toContain('installed')
+    const missingBundle = byValue.get(B('@deepseek-ai/dsh-new'))
+    expect(missingBundle?.detail).toContain('not installed')
+    expect(missingBundle?.keywords).toContain('not installed')
+    expect(missingBundle?.keywords).toContain('bundle')
+    expect(missingBundle?.keywords).toContain('official')
+
+    const customPlugin = byValue.get(P('include:z-custom-on'))
+    expect(customPlugin?.label).toContain('[custom]')
+    expect(customPlugin?.detail).toContain('custom')
+    expect(customPlugin?.keywords).toContain('plugin')
+    expect(customPlugin?.keywords).toContain('custom')
+    expect(customPlugin?.keywords).toContain('installed')
+    const officialPlugin = byValue.get(P('include:c-official-on'))
+    expect(officialPlugin?.label).not.toContain('[custom]')
+    expect(officialPlugin?.detail).toContain('official')
+    expect(officialPlugin?.keywords).toContain('plugin')
+    expect(officialPlugin?.keywords).toContain('official')
+    expect(officialPlugin?.keywords).toContain('bundle')
+
+    const search = (query: string): string[] => filterPluginPickerRows(rows, query).map(row => row.value)
+    expect(search('custom')).toEqual([
+      B('@alex/dsh-zeta'),
+      P('include:b-custom-confirm'),
+      P('include:z-custom-on'),
+      P('include:m-custom-load'),
+      B('@alex/dsh-alpha'),
+      P('include:a-custom-off'),
+      P('include:core-custom'),
+    ])
+    expect(search('official')).toEqual([
+      B('@deepseek-ai/dsh-base'),
+      P('include:c-official-on'),
+      B('@deepseek-ai/dsh-broken'),
+      P('include:e-official-fail'),
+      B('@deepseek-ai/dsh-off'),
+      P('include:d-official-off'),
+      B('@deepseek-ai/dsh-new'),
+      P('include:core-official-a'),
+    ])
+    expect(search('not installed')).toEqual([B('@deepseek-ai/dsh-new')])
+    expect(search('installed')).toContain(B('@deepseek-ai/dsh-base'))
+    expect(search('installed')).toContain(P('include:z-custom-on'))
+    expect(search('installed')).not.toContain(B('@deepseek-ai/dsh-new'))
+    expect(search('bundle')).toEqual(expect.arrayContaining([
+      B('@alex/dsh-zeta'),
+      B('@deepseek-ai/dsh-base'),
+      B('@deepseek-ai/dsh-new'),
+    ]))
+    expect(search('plugin')).toEqual(expect.arrayContaining([
+      P('include:z-custom-on'),
+      P('include:c-official-on'),
+      P('include:core-custom'),
+    ]))
+    expect(search('plugin')).not.toContain(B('@deepseek-ai/dsh-base'))
+  })
+
   it('registers /plugins under Setup gated on plugins/list (profile-agnostic)', () => {
     const setup = COMMAND_GROUPS.find(group => group.group === 'Setup')
     expect(setup?.commands.map(command => command.name)).toContain('/plugins')
@@ -426,6 +749,12 @@ function latestFrame(stdout: Capture): string {
 
 function frameWith(stdout: Capture, needle: string): string {
   return [...stdout.frames()].reverse().find(chunk => chunk.includes(needle)) ?? ''
+}
+
+/** The current picker's banded row line (selection marker `❯`), ANSI-stripped. */
+function selectedPickerLine(frame: string): string | undefined {
+  const plain = frame.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+  return plain.split('\n').find(line => line.includes('❯ '))
 }
 
 function fakeStdin(): PassThrough {
@@ -571,8 +900,8 @@ describe('mounted App /plugins interaction', () => {
       await runCommand(stdin, '/plugins')
       let frame = frameWith(stdout, 'Plugins')
       expect(frame).toContain('Plugins')
-      expect(frame).toContain('[●] @deepseek-ai/dsh-base [locked]')
-      expect(frame).toContain('[↗] @deepseek-ai/dsh-missing-bundle')
+      expect(frame).toContain('[●] [bundle] @deepseek-ai/dsh-base [locked]')
+      expect(frame).toContain('[↗] [bundle] @deepseek-ai/dsh-missing-bundle')
       expect(frame).toContain('[●] [bundle] tool-todo')
       expect(frame).toContain('[●] [⚠] [profile] agent-default-model')
       expect(frame).toContain('▸ Show Core (locked) plugins (2)')
@@ -598,6 +927,100 @@ describe('mounted App /plugins interaction', () => {
       stdin.write('\x1b')
       await tick()
       expect(latestFrame(stdout)).not.toContain('Plugins')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  })
+
+  it('cycles sort modes with Tab and Shift+Tab while keeping filter, highlight, legend and hint in sync', async () => {
+    const backend = makeBackend()
+    const controller = new SessionController(backend.fake.connection)
+    const { app, stdin, stdout } = mount(controller)
+    try {
+      await tick()
+      await runCommand(stdin, '/plugins')
+      let frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('dsh-tui · 6 plugins · 3 bundles · live HMR · sort: Status')
+      expect(frame).toContain(PLUGIN_SYMBOL_LEGEND)
+      expect(frame).toContain('↑↓ move · Enter toggle · Tab sort · Esc close · type to filter')
+      expect(selectedPickerLine(frame)).toContain('@deepseek-ai/dsh-base')
+
+      await typeFilter(stdin, 'tool')
+      frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('filter: tool')
+      expect(frame).not.toContain('[bundle] @deepseek-ai/dsh-base')
+      expect(selectedPickerLine(frame)).toContain('tool-todo')
+
+      const pressAndCheck = async (input: string, expectedSort: string): Promise<void> => {
+        stdin.write(input)
+        await tick()
+        const current = frameWith(stdout, 'Plugins')
+        expect(current).toContain(`sort: ${expectedSort}`)
+        expect(current).toContain(`Sorted by ${expectedSort} (Tab to cycle)`)
+        expect(current).toContain('Tab sort')
+        expect(current).toContain('filter: tool')
+        expect(current).not.toContain('[bundle] @deepseek-ai/dsh-base')
+        expect(selectedPickerLine(current)).toContain('tool-todo')
+        expect(current).toContain(PLUGIN_SYMBOL_LEGEND)
+      }
+
+      await pressAndCheck('\t', 'Name')
+      await pressAndCheck('\t', 'Type')
+      await pressAndCheck('\t', 'Custom / Official')
+      await pressAndCheck('\t', 'Status')
+      await pressAndCheck('\x1b[Z', 'Custom / Official')
+      await pressAndCheck('\x1b[Z', 'Type')
+
+      // Tab never toggles a row or fires a plugin mutation.
+      expect(backend.calls.plugin).toEqual([])
+      expect(backend.calls.bundle).toEqual([])
+
+      // Reopening resets the sort mode to Status, clears the filter and sort hint.
+      stdin.write('\x1b')
+      await tick()
+      await runCommand(stdin, '/plugins')
+      frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('sort: Status')
+      expect(frame).not.toContain('Sorted by ')
+      expect(frame).toContain('type to filter')
+      expect(selectedPickerLine(frame)).toContain('@deepseek-ai/dsh-base')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  })
+
+  it('keeps the active sort mode and selection across a picker refresh', async () => {
+    const backend = makeBackend()
+    const controller = new SessionController(backend.fake.connection)
+    const { app, stdin, stdout } = mount(controller)
+    try {
+      await tick()
+      await runCommand(stdin, '/plugins')
+      stdin.write('\t')
+      await tick()
+      stdin.write('\t')
+      await tick()
+      stdin.write('\t')
+      await tick()
+      expect(frameWith(stdout, 'Plugins')).toContain('sort: Custom / Official')
+
+      await typeFilter(stdin, 'tool')
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\x1b[B')
+      await tick()
+      stdin.write('\r')
+      await tick()
+      await tick()
+      expect(backend.calls.plugin).toEqual([{ entryId: 'include:tool-todo', enabled: false }])
+      const frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('sort: Custom / Official')
+      expect(frame).toContain('filter: tool')
+      expect(frame).toContain('Disabled tool-todo (live)')
+      expect(frame).toContain('[○] [bundle] tool-todo')
+      expect(selectedPickerLine(frame)).toContain('tool-todo')
     } finally {
       app.unmount()
       await tick()
@@ -742,7 +1165,7 @@ describe('mounted App /plugins interaction', () => {
       expect(backend.calls.bundle).toEqual([{ name: '@deepseek-ai/dsh-exp-bundle', enabled: true }])
       const frame = frameWith(stdout, 'Plugins')
       expect(frame).toContain('Enabled @deepseek-ai/dsh-exp-bundle (live)')
-      expect(frame).toContain('[●] @deepseek-ai/dsh-exp-bundle')
+      expect(frame).toContain('[●] [bundle] @deepseek-ai/dsh-exp-bundle')
     } finally {
       app.unmount()
       await tick()

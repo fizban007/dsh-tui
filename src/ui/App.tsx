@@ -10,11 +10,11 @@ import {
 import { parseUiControlRequest } from '../core/ui-control.js'
 import type { PluginMutationResult, PluginsListResult } from '../bridge/plugins.js'
 import {
-  PLUGIN_PICKER_VALUES, PLUGIN_RESTART_REMINDER, parsePluginPickerValue,
+  PLUGIN_PICKER_VALUES, PLUGIN_RESTART_REMINDER, nextPluginSortMode, parsePluginPickerValue,
   pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginFailureHint, pluginLockedHint,
   pluginMutationHint, pluginNotInstalledHint, pluginPickerRows, pluginPickerValueForPlugin,
-  pluginReconnectNotice, pluginReadOnlyHint, pluginsPickerSubtitle, sanitizePluginText,
-  type PluginHint,
+  pluginReconnectNotice, pluginReadOnlyHint, pluginSortLabel, pluginsPickerSubtitle, sanitizePluginText,
+  type PluginHint, type PluginSortMode,
 } from '../core/plugins-ui.js'
 import { contextRows, type SessionContextReport } from '../core/context.js'
 import { assistantReplyText } from '../core/copy.js'
@@ -101,6 +101,7 @@ function typeError(error: unknown): string {
 interface PluginsUiState {
   showCore: boolean
   restartPending: boolean
+  sort: PluginSortMode
   hint?: PluginHint
 }
 
@@ -906,7 +907,7 @@ export function App({
    */
   const pluginsListRef = useRef<PluginsListResult | undefined>(undefined)
   const [pluginsUiState, setPluginsUiState] = useState<PluginsUiState>({
-    showCore: false, restartPending: false,
+    showCore: false, restartPending: false, sort: 'status',
   })
   const pluginsUiRef = useRef(pluginsUiState)
   pluginsUiRef.current = pluginsUiState
@@ -2182,8 +2183,12 @@ export function App({
       ...(options.restartPending === undefined ? {} : { restartPending: options.restartPending }),
       hint: options.hint,
     })
-    const rows = pluginPickerRows(list, { showCore: nextUi.showCore, restartPending: nextUi.restartPending })
-    const subtitle = pluginsPickerSubtitle(list, { restartPending: nextUi.restartPending })
+    const rows = pluginPickerRows(list, {
+      showCore: nextUi.showCore,
+      restartPending: nextUi.restartPending,
+      sort: nextUi.sort,
+    })
+    const subtitle = pluginsPickerSubtitle(list, { restartPending: nextUi.restartPending, sort: nextUi.sort })
     const hintFields = options.hint === undefined
       ? { hint: undefined, hintTone: undefined }
       : { hint: options.hint.text, hintTone: options.hint.tone }
@@ -2318,11 +2323,12 @@ export function App({
       if (!clearPendingPicker(token)) return
       pluginsListRef.current = list
       const restartPending = pluginsUiRef.current.restartPending
-      updatePluginsUi({ showCore: false, restartPending, hint: undefined })
-      const rows = pluginPickerRows(list, { showCore: false, restartPending })
+      const sort: PluginSortMode = 'status'
+      updatePluginsUi({ showCore: false, restartPending, sort, hint: undefined })
+      const rows = pluginPickerRows(list, { showCore: false, restartPending, sort })
       setPicker({
         action: 'plugins', title: 'Plugins',
-        subtitle: pluginsPickerSubtitle(list, { restartPending }),
+        subtitle: pluginsPickerSubtitle(list, { restartPending, sort }),
         rows, index: 0, filter: '', filterable: true,
       })
     } catch (error) {
@@ -2695,11 +2701,19 @@ export function App({
         if (live === undefined || live.action !== 'plugins' || list === undefined) return
         const showCore = !pluginsUiRef.current.showCore
         updatePluginsUi({ showCore, hint: undefined })
-        const rows = pluginPickerRows(list, { showCore, restartPending: pluginsUiRef.current.restartPending })
+        const sort = pluginsUiRef.current.sort
+        const restartPending = pluginsUiRef.current.restartPending
+        const rows = pluginPickerRows(list, {
+          showCore,
+          restartPending,
+          sort,
+        })
+        const subtitle = pluginsPickerSubtitle(list, { restartPending, sort })
         const selected = rows.findIndex(candidate => candidate.value === PLUGIN_PICKER_VALUES.coreToggle)
         setPicker({
           ...live,
           rows,
+          subtitle,
           // Expanding/collapsing the Core group clears a search filter that would keep the
           // group's rows hidden; selection stays on the Core toggle row.
           filter: '',
@@ -4944,15 +4958,20 @@ export function App({
     // Shift+Tab cycles the session's permission preset (never Alt+Tab). It is claimed before
     // every other key handler, but a modal owns the keyboard while open and consumes it.
     if (key.tab && key.shift && !key.meta && !key.ctrl && key.eventType !== 'release') {
-      const live = controller.getSnapshot()
-      const panel = ui.getPanel()
-      const modalOwnsKeyboard = diffOverlay !== undefined
-        || ui.get().picker !== undefined
-        || ui.get().pendingPickerToken !== null
-        || panel === 'picker' || panel === 'search' || panel === 'help'
-        || state.pendingApproval !== undefined || live.pendingApproval !== undefined
-      if (!modalOwnsKeyboard) cyclePermissionFromKeyboard()
-      return
+      const picker = ui.get().picker
+      // The /plugins picker owns Shift+Tab for reverse sort cycling; let it reach the picker
+      // key handler below instead of consuming it here.
+      if (diffOverlay !== undefined || picker?.action !== 'plugins') {
+        const live = controller.getSnapshot()
+        const panel = ui.getPanel()
+        const modalOwnsKeyboard = diffOverlay !== undefined
+          || picker !== undefined
+          || ui.get().pendingPickerToken !== null
+          || panel === 'picker' || panel === 'search' || panel === 'help'
+          || state.pendingApproval !== undefined || live.pendingApproval !== undefined
+        if (!modalOwnsKeyboard) cyclePermissionFromKeyboard()
+        return
+      }
     }
     if (diffOverlay !== undefined) {
       // `/diff` owns the keyboard while it is open: the composer, the pickers and the turn
@@ -5145,6 +5164,33 @@ export function App({
           setLiveQuestion(undefined)
           controller.cancelQuestion()
         } else setPicker(undefined)
+        return
+      }
+      if (key.tab && !key.ctrl && !key.meta && key.eventType !== 'release' && pickerNow.action === 'plugins') {
+        const list = pluginsListRef.current
+        if (list === undefined) return
+        const selectedValue = pluginPickerSelectedValue(pickerNow)
+        const nextSort = nextPluginSortMode(pluginsUiRef.current.sort, key.shift ? -1 : 1)
+        const hint: PluginHint = {
+          text: `Sorted by ${pluginSortLabel(nextSort)} (Tab to cycle)`,
+          tone: 'dim',
+        }
+        const nextUi = updatePluginsUi({ sort: nextSort, hint })
+        const rows = pluginPickerRows(list, {
+          showCore: nextUi.showCore,
+          restartPending: nextUi.restartPending,
+          sort: nextUi.sort,
+        })
+        const subtitle = pluginsPickerSubtitle(list, { restartPending: nextUi.restartPending, sort: nextUi.sort })
+        const nextPicker: Picker = {
+          ...pickerNow, rows, subtitle, hint: hint.text, hintTone: hint.tone, filter: pickerNow.filter,
+        }
+        const shown = pickerShown(nextPicker)
+        const found = selectedValue === undefined
+          ? -1
+          : shown.find(index => rows[index]?.value === selectedValue) ?? -1
+        const index = found >= 0 ? found : shown[0] ?? 0
+        setPicker({ ...nextPicker, index })
         return
       }
       if (key.upArrow || (key.ctrl && chunk === 'p')) { move(-1); return }
