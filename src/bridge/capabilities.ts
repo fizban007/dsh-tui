@@ -31,7 +31,7 @@
  * provider service (`flare.runBtw` / `flare.cancelBtw`), so a provider-only profile
  * (`llm-flare` without `flare-agent`) advertises `flare/allow-session`,
  * `flare/discover-servers` and `flare/set-endpoint` but neither `flare/btw` nor
- * `flare/btw-cancel`.
+ * `flare/btw-cancel` nor `flare/interrupt-tool`.
  */
 
 import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
@@ -60,6 +60,7 @@ export type BridgeServiceName =
   | 'flare'
   | 'flareBtw'
   | 'flareBtwCancel'
+  | 'flareInterruptTool'
   | 'flareAnswerFormat'
   | 'subagents'
   | 'agents'
@@ -82,6 +83,11 @@ export interface BridgeServiceAvailability {
   flareBtw?: boolean
   /** The mounted Flare provider also exposes `cancelBtw` (the Flare agent plugin is loaded). */
   flareBtwCancel?: boolean
+  /**
+   * The mounted Flare provider also exposes `interruptActiveTool` (the Flare agent plugin
+   * is loaded): the staged-Esc tool interrupt can preserve a running worker's overlay.
+   */
+  flareInterruptTool?: boolean
   /**
    * The mounted Flare provider also exposes `setAnswerFormat` (native structured output:
    * `dst exec --output-json/--output-schema/--output-lark`). Probed as a callable so an
@@ -150,6 +156,10 @@ const METHODS: readonly MethodEntry[] = [
   // Endpoint discovery and switching need the Flare provider, but no session: a fresh
   // TUI can pick a server before its first prompt.
   { method: 'flare/discover-servers', needs: 'flare' },
+  // Stage-one Esc for running Flare workers: served by the agent plugin's
+  // `interruptActiveTool` on the provider service, so a provider-only profile does not
+  // advertise it.
+  { method: 'flare/interrupt-tool', needs: ['flare', 'flareInterruptTool'] },
   // Native structured output (`dst exec --output-json/--output-schema/--output-lark`): the
   // provider service carries `setAnswerFormat`, so the verb is gated on that function beside
   // the `flare` service itself.
@@ -278,6 +288,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flare: flare !== undefined,
     flareBtw: hasFunction(flare, 'runBtw'),
     flareBtwCancel: hasFunction(flare, 'cancelBtw'),
+    flareInterruptTool: hasFunction(flare, 'interruptActiveTool'),
     flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
     subagents: serviceOf('subagents') !== undefined,
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),

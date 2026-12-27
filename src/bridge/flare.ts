@@ -32,6 +32,7 @@ export const FLARE_METHODS = [
   'flare/btw',
   'flare/btw-cancel',
   'flare/discover-servers',
+  'flare/interrupt-tool',
   'flare/set-answer-format',
   'flare/set-endpoint',
 ] as const
@@ -51,6 +52,7 @@ export async function flareRequest(host: FlareBridgeHost, method: string, params
     case 'flare/btw': return await runBtw(host, params)
     case 'flare/btw-cancel': return await cancelBtw(host, params)
     case 'flare/discover-servers': return await discoverServers(host, params)
+    case 'flare/interrupt-tool': return await interruptTool(host, params)
     case 'flare/set-answer-format': return await setAnswerFormat(host, params)
     case 'flare/set-endpoint': return await setEndpoint(host, params)
     default: throw new Error(`unhandled flare method ${method}`)
@@ -108,6 +110,44 @@ export async function cancelBtw(host: FlareBridgeHost, params: any): Promise<any
   if (!host.hasSession(sessionId)) return { cancelled: 0 }
   const result = flare.cancelBtw({ sessionId, ...(callId === undefined ? {} : { callId }) })
   return { cancelled: typeof result?.cancelled === 'number' ? result.cancelled : 0 }
+}
+
+/**
+ * `flare/interrupt-tool`: stage-one Esc for a running Flare worker — cancel only its active
+ * tool while preserving the worker's CoW overlay, so the worker can continue next round.
+ * Served by the Flare agent plugin (`interruptActiveTool` on the provider service).
+ */
+export async function interruptTool(host: FlareBridgeHost, params: any): Promise<any> {
+  const sessionId = params?.sessionId
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new TypeError('sessionId must be a non-empty string')
+  }
+  const flare = host.flare()
+  if (flare === undefined || typeof flare.interruptActiveTool !== 'function') {
+    throw new Error('flare/interrupt-tool needs the flare provider and flare-agent in this profile')
+  }
+  if (!host.hasSession(sessionId)) return { interrupted: false }
+  const result = await flare.interruptActiveTool(sessionId)
+  return { interrupted: result === true }
+}
+
+/**
+ * Route one trunk steering message to every active Flare worker in the session. The
+ * bridge's `session/steer` still calls the trunk agent's own `steer`; this lets a running
+ * worker receive the same guidance at its next tool-result boundary. Returns how many
+ * workers queued it (0 on a non-Flare profile or a bare provider).
+ */
+export function steerActiveFlareWorkers(flare: any, sessionId: string, text: string): number {
+  if (flare === undefined || typeof flare.steerActiveWorkers !== 'function') return 0
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return 0
+  const clean = typeof text === 'string' ? text.trim() : ''
+  if (clean.length === 0) return 0
+  try {
+    const count = flare.steerActiveWorkers(sessionId, clean)
+    return typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
+  } catch {
+    return 0
+  }
 }
 
 /**

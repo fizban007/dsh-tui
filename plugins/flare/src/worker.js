@@ -39,6 +39,12 @@ const MAX_INLINE_DIFF_BYTES = 12 * 1024;
 export const READ_ONLY_TOOL_ERROR = 'Refused: session permission mode is read-only.';
 /** Summary when a modify worker discards its overlay because the session turned read-only. */
 export const READ_ONLY_DISCARD_SUMMARY = 'session switched to read-only while the modify worker was running; overlay changes were discarded rather than written to disk';
+/**
+ * Tool-result text when the user interrupted the worker's active tool: the tool is
+ * cancelled, its row is an error, and the worker keeps its workspace (and its overlay)
+ * alive for the next round instead of ending the turn.
+ */
+export const WORKER_TOOL_INTERRUPTED_RESULT = 'Interrupted by user: active tool was cancelled while preserving the workspace overlay. Check any user steering message or adjust your approach.';
 
 /** Code points kept of a running worker's trailing reasoning preview. */
 export const WORKER_REASONING_TAIL_CHARS = 512;
@@ -174,6 +180,23 @@ function toolResultMessage(callId, name, content, isError = false, imageUrls = [
       },
     }],
   };
+}
+
+/**
+ * One signal that aborts when the outer worker signal or a round's tool controller fires.
+ * The tool controller alone is aborted by a staged Esc (`interruptTools()`), so a running
+ * shell child dies while the worker, its continuation and its overlay stay alive.
+ *
+ * @param {AbortSignal | undefined} outer full-worker abort signal
+ * @param {AbortController} controller per-round tool controller
+ * @returns {AbortSignal} linked tool signal
+ */
+function linkToolSignal(outer, controller) {
+  if (outer === undefined || outer === null) return controller.signal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([outer, controller.signal]);
+  if (outer.aborted) controller.abort(outer.reason);
+  else outer.addEventListener('abort', () => controller.abort(outer.reason), { once: true });
+  return controller.signal;
 }
 
 function clampSummary(text, maxChars) {
@@ -1093,6 +1116,7 @@ export async function runWorker({
   onProgress,
   onSummary,
   onImagePins = undefined,
+  onControl = undefined,
   maxRounds = MAX_ROUNDS,
   btwTrailing = [],
   btwToolNames = undefined,
@@ -1240,6 +1264,54 @@ export async function runWorker({
   let roundLimitNudgeSent = false;
   let loopBreakBaseLen;
   let currentContIsAppend = false;
+  /**
+   * Per-round tool cancellation, separate from the outer full-worker `signal`. A staged Esc
+   * aborts only this controller: the running tool dies and reports an error result, while
+   * the outer signal stays live so the worker continues with its overlay intact.
+   */
+  let roundToolController;
+  let roundToolSignal;
+  let activeToolRunning = false;
+  let toolInterrupted = false;
+  /** User steering received while the worker runs, drained at the next tool-result boundary. */
+  const pendingSteers = [];
+  /** Format and drain queued steering into a tool-result section (prefix-stable, no user delta). */
+  const drainSteerBlock = () => {
+    if (pendingSteers.length === 0) return '';
+    return pendingSteers.splice(0).map(text => `[User steer]: ${text}`).join('\n\n');
+  };
+  /** The error tool result an interrupted tool reports to the model's next round. */
+  const interruptedToolOutcome = (name) => ({
+    content: WORKER_TOOL_INTERRUPTED_RESULT,
+    summary: `${name} (interrupted)`,
+    isError: true,
+  });
+  const hasRunningTool = () => activeToolRunning
+    && roundToolController !== undefined
+    && !roundToolController.signal.aborted
+    && roundToolSignal?.aborted !== true;
+  /**
+   * Worker control handle exposed while the worker is active (and released in `finally`):
+   * the bridge's `flare/interrupt-tool` interrupts only the active tool, and `session/steer`
+   * queues user guidance for the next tool-result boundary.
+   */
+  const control = {
+    hasRunningTool,
+    interruptTools() {
+      if (!hasRunningTool()) return false;
+      toolInterrupted = true;
+      roundToolController.abort(new Error('user interrupted active tool'));
+      return true;
+    },
+    enqueueSteer(text) {
+      if (typeof text !== 'string') return false;
+      const clean = text.trim();
+      if (clean.length === 0) return false;
+      pendingSteers.push(clean);
+      return true;
+    },
+  };
+  let releaseControl;
   const progressGuard = new WorkerProgressGuard();
   const deleted = new Set();
   const client = service.client;
@@ -1425,6 +1497,14 @@ export async function runWorker({
   };
 
   try {
+    if (typeof onControl === 'function') {
+      try {
+        const release = onControl(control);
+        if (typeof release === 'function') releaseControl = release;
+      } catch {
+        /* a control observer must never interrupt a worker */
+      }
+    }
     // A `modify` worker runs inside an overlayfs edit workspace (its writes are applied
     // when it finishes): the flag rides the first event so a lane can label the run.
     emitProgress({ phase: 'start', round: 0, overlayfs: kind === 'modify', startedAt: Date.now() });
@@ -1436,6 +1516,9 @@ export async function runWorker({
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
         break;
       }
+      roundToolController = new AbortController();
+      roundToolSignal = linkToolSignal(signal, roundToolController);
+      toolInterrupted = false;
       emitProgress({ phase: 'round', round: round + 1 });
       currentRound = round + 1;
       const requireExactPrefix = loopBreaksUsed === 0
@@ -1744,8 +1827,11 @@ export async function runWorker({
         };
         let outcome;
         const toolStartedAt = Date.now();
+        activeToolRunning = true;
         try {
-          if (kind === 'modify'
+          if (toolInterrupted && roundToolSignal?.aborted === true) {
+            outcome = interruptedToolOutcome(call.name);
+          } else if (kind === 'modify'
             && (call.name === 'write' || call.name === 'edit' || call.name === 'shell')
             && readOnlyNow()) {
             outcome = {
@@ -1754,16 +1840,24 @@ export async function runWorker({
               isError: true,
             };
           } else {
-            outcome = await executeWorkspaceTool(workspace, capabilities, call, signal, onShellOutput);
+            outcome = await executeWorkspaceTool(workspace, capabilities, call, roundToolSignal, onShellOutput);
+          }
+          if (toolInterrupted && roundToolSignal?.aborted === true) {
+            outcome = interruptedToolOutcome(call.name);
           }
         } catch (error) {
-          // The call threw: its row reports the failure instead of a spinner that never ends.
-          finishToolProgress(round + 1, toolId, call.name, toolSummary, {
-            durationMs: Date.now() - toolStartedAt,
-            isError: true,
-          });
-          throw error;
+          if (toolInterrupted && signal?.aborted !== true) {
+            outcome = interruptedToolOutcome(call.name);
+          } else {
+            // The call threw: its row reports the failure instead of a spinner that never ends.
+            finishToolProgress(round + 1, toolId, call.name, toolSummary, {
+              durationMs: Date.now() - toolStartedAt,
+              isError: true,
+            });
+            throw error;
+          }
         } finally {
+          activeToolRunning = false;
           flushLiveOutput();
         }
         const toolDurationMs = Math.max(0, Date.now() - toolStartedAt);
@@ -1805,8 +1899,13 @@ export async function runWorker({
           ...(typeof outcome.exitCode === 'number' ? { exitCode: outcome.exitCode } : {}),
           isError: outcomeIsError,
         });
+        // Drain queued user steering at this tool-result boundary. It rides the tool result
+        // (and the eager single-shell append stream) instead of adding a user delta message,
+        // so the Helios continuation prefix stays exact.
+        const steerBlock = drainSteerBlock();
         if (appendQueue !== undefined) {
           if (!outcomeIsError && readOnlyTrailer.length > 0) appendQueue.push(readOnlyTrailer, true);
+          if (steerBlock.length > 0) appendQueue.push(`\n\n${steerBlock}`, true);
           appendQueue.end();
           const appendResponse = await appendPromise;
           appendQueue = undefined;
@@ -1827,6 +1926,7 @@ export async function runWorker({
         }
         let content = outcome.content;
         if (readOnlyTrailer.length > 0) content += readOnlyTrailer;
+        if (steerBlock.length > 0) content += `\n\n${steerBlock}`;
         if (readonlyTerminate !== undefined) terminated = readonlyTerminate;
         if (!usedAppended) {
           nextDeltas.push(toolResultMessage(
@@ -2085,6 +2185,13 @@ export async function runWorker({
     }
     return formatScoutOutput(false, `worker error: ${error?.message ?? String(error)}`, [], 0);
   } finally {
+    try {
+      releaseControl?.();
+    } catch {
+      /* a control release must never break worker cleanup */
+    }
+    releaseControl = undefined;
+    activeToolRunning = false;
     // Every exit — success, failure, cancellation, an unexpected throw — clears the live
     // thinking preview and its throttle timer: nothing may keep a thinking row (or a
     // pending timer) alive after the worker is gone.

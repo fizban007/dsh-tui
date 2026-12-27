@@ -6,11 +6,13 @@ import {
   discoverServers,
   FLARE_METHODS,
   flareRequest,
+  interruptTool,
   isFlareMethod,
   parseFlareAnswerFormat,
   runBtw,
   setAnswerFormat,
   setEndpoint,
+  steerActiveFlareWorkers,
   subscribeTrunkProgress,
   subscribeWorkerProgress,
   type FlareBridgeHost,
@@ -54,11 +56,13 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
       'flare/btw',
       'flare/btw-cancel',
       'flare/discover-servers',
+      'flare/interrupt-tool',
       'flare/set-answer-format',
       'flare/set-endpoint',
     ])
     expect(isFlareMethod('flare/btw')).toBe(true)
     expect(isFlareMethod('flare/discover-servers')).toBe(true)
+    expect(isFlareMethod('flare/interrupt-tool')).toBe(true)
     expect(isFlareMethod('flare/set-answer-format')).toBe(true)
     expect(isFlareMethod('flare/set-endpoint')).toBe(true)
     expect(isFlareMethod('session/fork')).toBe(false)
@@ -168,6 +172,62 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
     // gets its own explanation even for a session this connection does not hold.
     await expect(flareRequest(host({}, {}), 'flare/btw-cancel', { sessionId: 'elsewhere' }))
       .rejects.toThrow('flare/btw-cancel needs the flare provider and flare-agent in this profile')
+  })
+
+  it('interrupts only active worker tools, preserving the provider-only and sessionless paths', async () => {
+    // Bad ids fail first even when no provider is mounted.
+    await expect(flareRequest(host(undefined), 'flare/interrupt-tool', { sessionId: '' }))
+      .rejects.toThrow('sessionId must be a non-empty string')
+    await expect(flareRequest(host(undefined), 'flare/interrupt-tool', { sessionId: 's1' }))
+      .rejects.toThrow('flare/interrupt-tool needs the flare provider and flare-agent in this profile')
+    await expect(flareRequest(host({}), 'flare/interrupt-tool', { sessionId: 's1' }))
+      .rejects.toThrow('flare/interrupt-tool needs the flare provider and flare-agent in this profile')
+    // A provider hook without a held session is a clean `interrupted: false` no-op.
+    const interruptActiveTool = vi.fn(() => true)
+    const sessionless = host({ interruptActiveTool }, {})
+    await expect(flareRequest(sessionless, 'flare/interrupt-tool', { sessionId: 'elsewhere' }))
+      .resolves.toEqual({ interrupted: false })
+    expect(interruptActiveTool).not.toHaveBeenCalled()
+    // A held session forwards the id and reports the boolean result only.
+    const withSession = host({ interruptActiveTool })
+    await expect(flareRequest(withSession, 'flare/interrupt-tool', { sessionId: 's1' }))
+      .resolves.toEqual({ interrupted: true })
+    expect(interruptActiveTool).toHaveBeenCalledWith('s1')
+    const noRunningTool = host({ interruptActiveTool: vi.fn(async () => false) })
+    await expect(flareRequest(noRunningTool, 'flare/interrupt-tool', { sessionId: 's1' }))
+      .resolves.toEqual({ interrupted: false })
+    const weirdReply = host({ interruptActiveTool: vi.fn(() => 'yes') })
+    await expect(interruptTool(weirdReply, { sessionId: 's1' })).resolves.toEqual({ interrupted: false })
+  })
+
+  it('routes trunk steer text to active Flare workers without breaking non-Flare profiles', () => {
+    const steerActiveWorkers = vi.fn(() => 2)
+    expect(steerActiveFlareWorkers({ steerActiveWorkers }, 's1', '  focus on tests  ')).toBe(2)
+    expect(steerActiveWorkers).toHaveBeenCalledWith('s1', 'focus on tests')
+    // Missing provider/hook, bad session ids, blank text and malformed replies all yield 0.
+    expect(steerActiveFlareWorkers(undefined, 's1', 'focus')).toBe(0)
+    expect(steerActiveFlareWorkers({}, 's1', 'focus')).toBe(0)
+    expect(steerActiveFlareWorkers({ steerActiveWorkers }, '', 'focus')).toBe(0)
+    expect(steerActiveFlareWorkers({ steerActiveWorkers }, 's1', '   ')).toBe(0)
+    expect(steerActiveWorkers).toHaveBeenCalledTimes(1)
+    const failing = { steerActiveWorkers: () => { throw new Error('boom') } }
+    expect(steerActiveFlareWorkers(failing, 's1', 'focus')).toBe(0)
+    for (const reply of [undefined, null, -1, '2', Number.NaN]) {
+      expect(steerActiveFlareWorkers({ steerActiveWorkers: () => reply }, 's1', 'focus')).toBe(0)
+    }
+    expect(steerActiveFlareWorkers({ steerActiveWorkers: () => 1.5 }, 's1', 'focus')).toBe(1)
+  })
+
+  it('session/steer still calls the trunk agent.steer and routes the text to Flare workers (source guard)', () => {
+    const source = readFileSync(new URL('../src/bridge/plugin.ts', import.meta.url), 'utf8')
+    const start = source.indexOf('private async steerSession')
+    const end = source.indexOf('\n  /** Resolve a Cordis service', start)
+    const body = source.slice(start, end)
+    const trunk = body.indexOf('agent.steer(')
+    const route = body.indexOf('steerActiveFlareWorkers(')
+    expect(trunk).toBeGreaterThan(-1)
+    expect(route).toBeGreaterThan(trunk)
+    expect(body).toContain('return { steered: true }')
   })
 
   it('subscribes to the provider hooks and disposes the way the provider asks', () => {

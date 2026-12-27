@@ -539,6 +539,31 @@ function linkSignals(signal, controller) {
 export function apply(ctx, config) {
   const workingDirectory = ctx.get('workingDirectory');
   /**
+   * Active worker control handles by session id: the bridge's staged Esc interrupts the
+   * active tool of the running worker(s) in that session, and `session/steer` queues its
+   * text for delivery at the next worker tool-result boundary. Every handle is released by
+   * `runWorker`'s `finally`, so a settled or cancelled worker can never be steered again.
+   */
+  const activeWorkerControls = new Map();
+  const registerWorkerControl = (sessionId, control) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return () => {};
+    let controls = activeWorkerControls.get(sessionId);
+    if (controls === undefined) {
+      controls = new Set();
+      activeWorkerControls.set(sessionId, controls);
+    }
+    controls.add(control);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = activeWorkerControls.get(sessionId);
+      if (current === undefined) return;
+      current.delete(control);
+      if (current.size === 0) activeWorkerControls.delete(sessionId);
+    };
+  };
+  /**
    * The configured (trusted) endpoint from the profile: `llm-flare.baseURL`. The shared
    * screener is pinned to it for good — a `/servers` switch to some other (possibly
    * hostile, mDNS-advertised) server must never be the one that decides whether an
@@ -988,6 +1013,7 @@ export function apply(ctx, config) {
                 kind,
               });
             },
+            onControl: control => registerWorkerControl(session.id, control),
             onSummary: meta => record(meta),
             onImagePins: (pins) => {
               hydratedImages = pins;
@@ -1036,6 +1062,42 @@ export function apply(ctx, config) {
      * footer can show `perm …+unsafe` instead of an invisible second safety axis.
      */
     flareService.allowUnsafe = config.allowUnsafe === true;
+
+    /**
+     * Stage-one Esc: interrupt the active tool of every running Flare worker in the
+     * session, leaving the worker, its continuation and its CoW overlay alive. Returns
+     * whether at least one running tool was actually interrupted.
+     * @param {string} sessionId
+     * @returns {boolean}
+     */
+    flareService.interruptActiveTool = (sessionId) => {
+      const controls = activeWorkerControls.get(sessionId);
+      if (controls === undefined) return false;
+      let interrupted = false;
+      for (const control of [...controls]) {
+        if (control.interruptTools() === true) interrupted = true;
+      }
+      return interrupted;
+    };
+    /**
+     * Queue steering text for every active Flare worker in the session. Each worker
+     * delivers it with its next tool result (`[User steer]: ...`), so `session/steer`
+     * still reaches the trunk agent while a running worker also sees the guidance.
+     * @param {string} sessionId
+     * @param {string} text
+     * @returns {number} how many active workers queued the message
+     */
+    flareService.steerActiveWorkers = (sessionId, text) => {
+      const clean = typeof text === 'string' ? text.trim() : '';
+      if (clean.length === 0) return 0;
+      const controls = activeWorkerControls.get(sessionId);
+      if (controls === undefined) return 0;
+      let steered = 0;
+      for (const control of [...controls]) {
+        if (control.enqueueSteer(clean) === true) steered += 1;
+      }
+      return steered;
+    };
 
     /** In-flight `/btw` runs, keyed by session + call id, so the user can cancel them (flare-code Esc). */
     const btwRuns = new Map();
@@ -1201,6 +1263,7 @@ export function apply(ctx, config) {
               kind: 'btw',
             });
           },
+          onControl: control => registerWorkerControl(session.id, control),
           onSummary: meta => record(meta),
         });
         // A cancelled run resolves with the worker's "cancelled" summary; surface it as a cancel.

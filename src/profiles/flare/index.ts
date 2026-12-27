@@ -526,6 +526,21 @@ export const flareProfile: ProfileExtension = {
     const cancelled = await cancelBtw(controller.profileHost)
     return cancelled ? { flash: 'btw cancelled' } : {}
   },
+  async interruptActiveTool(state, controller) {
+    const snapshot = typeof controller.getSnapshot === 'function' ? controller.getSnapshot() : state
+    if (!(snapshot.inFlight || snapshot.status === 'running')) return undefined
+    if (!Array.isArray(snapshot.bridgeMethods) || !snapshot.bridgeMethods.includes('flare/interrupt-tool')) return undefined
+    const host = controller.profileHost
+    if (host === undefined || typeof host.request !== 'function') return undefined
+    try {
+      const result = await host.request('flare/interrupt-tool', { sessionId: snapshot.sessionId }) as { interrupted?: unknown } | undefined
+      if (result?.interrupted !== true) return undefined
+      return { flash: 'Interrupted active tool (workspace preserved — press Esc again to stop turn)' }
+    } catch {
+      // A failed stage-one interrupt falls through to the core's full turn cancel.
+      return undefined
+    }
+  },
   isActivityAnimating: state => runningBtw(state) !== undefined || hasRunningWorkerLane(state),
   onNotification(method, params, host) {
     if (method === 'dsh-tui/worker-progress') {

@@ -150,7 +150,7 @@ Key `dst exec` flags:
 - `Ctrl+A`/`Home`, `Ctrl+E`/`End`, `Ctrl+K` line editing · `Alt+←`/`Ctrl+←`, `Alt+→`/`Ctrl+→`, `Alt+B`/`Alt+F` word jumps · `Alt+D` delete word forward
 - `Ctrl+W` delete word back · `Ctrl+Z` undo draft (bounded, coalesced typing) · `Alt+S` stash/swap/restore draft (auto-restores a stashed draft after submit) · `Ctrl+G` edit in `$EDITOR`
 - `Ctrl+O` expand/collapse tools & worker traces · `Ctrl+T` expand/collapse thinking · `Alt+P` model picker · `Alt+↑`/`Alt+↓` jump turns · `Ctrl+F` transcript search
-- `Esc` cancel (`/btw` first, then active turn) · `Esc Esc` on empty idle prompt opens rewind picker
+- `Esc` cancel (`/btw` first; Flare workers interrupt the active tool first, then a second `Esc` stops the turn) · `Esc Esc` on empty idle prompt opens rewind picker
 - `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty
 
 **Mouse:** click thinking/tool blocks, worker lanes, `/btw` cards, or user prompt arrows to fold/expand; drag to select and copy via OSC 52; wheel scrolls transcripts and modals; right-edge timeline rail jumps directly to turns; `/mouse` releases mouse capture to the terminal.

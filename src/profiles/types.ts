@@ -307,6 +307,15 @@ export interface ProfileExtension {
    * handle it.
    */
   onEscape?(state: SessionState, controller: ProfileController): Promise<EscapeResult | undefined> | EscapeResult | undefined
+  /**
+   * Give the profile a chance to consume an Esc while the main turn is busy before the
+   * core stops the whole turn: e.g. interrupt only the active profile tool while keeping
+   * its workspace alive for the next step. Return an {@link EscapeResult} when the key was
+   * consumed (with an optional flash), or `undefined` to fall through to the core's full
+   * `controller.cancel()` (a second Esc, a turn with no active tool, or a profile without
+   * a staged interrupt). Core vocabulary only: no profile-specific names.
+   */
+  interruptActiveTool?(state: SessionState, controller: ProfileController): Promise<EscapeResult | undefined> | EscapeResult | undefined
   /** Whether the activity animation must run even though no main turn is busy. */
   isActivityAnimating?(state: SessionState): boolean
   /** Handle a bridge notification; return true when the profile consumed it. */

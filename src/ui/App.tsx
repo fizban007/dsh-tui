@@ -40,7 +40,7 @@ import {
 } from './chrome.js'
 import { applyRail, computeRail, railColumns, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine, type SearchMatch } from './search.js'
-import type { ApprovalCustomization, ProfileController, ProfileExtension } from '../profiles/types.js'
+import type { ApprovalCustomization, EscapeResult, ProfileController, ProfileExtension } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
   type SelectionPoint, type TextSelection,
@@ -4109,7 +4109,26 @@ export function App({
           if (escaped.flash !== undefined) showFlash(escaped.flash, 2)
           return
         }
-        if (busy) { lastEsc.current = undefined; notifyTrackerRef.current?.cancelTurn(); void controller.cancel(); return }
+        if (busy) {
+          lastEsc.current = undefined
+          // A profile may consume Esc by interrupting only its active tool while keeping
+          // its workspace alive (Flare's staged Esc). Only a fall-through stops the turn:
+          // the profile gets the first chance, then a second Esc or an idle-tool turn
+          // cancels the whole turn as before.
+          let interrupted: EscapeResult | undefined
+          try {
+            interrupted = await profile?.interruptActiveTool?.(state, controller)
+          } catch {
+            interrupted = undefined
+          }
+          if (interrupted !== undefined) {
+            if (interrupted.flash !== undefined) showFlash(interrupted.flash, 2)
+            return
+          }
+          notifyTrackerRef.current?.cancelTurn()
+          void controller.cancel()
+          return
+        }
         if (ui.get().input.length > 0) {
           lastEsc.current = undefined
           clearDraftWithUndo()

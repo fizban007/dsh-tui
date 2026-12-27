@@ -207,7 +207,7 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
         nextItemId: () => 100,
         request,
       }
-      return { profileHost: host } as unknown as SessionController
+      return { profileHost: host, getSnapshot: () => current } as unknown as SessionController
     }
 
     // No `/btw` card: Esc is the core's (stop the turn / clear the input).
@@ -244,6 +244,80 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     const noCapability = stateWith({ items: [btw('running')] })
     expect(await flareProfile.onEscape?.(noCapability, controllerFor(noCapability, async () => ({ cancelled: 0 }))))
       .toEqual({})
+  })
+
+  it('interrupts only a running worker tool on the first Esc, otherwise falling through', async () => {
+    const makeController = (snapshot: SessionState, request: (method: string, params?: unknown) => Promise<unknown>): SessionController => {
+      const host: ProfileNotificationHost = {
+        get state() { return snapshot },
+        set() { /* not needed */ },
+        addNotice() { /* not needed */ },
+        append() { /* not needed */ },
+        nextItemId: () => 100,
+        request,
+      }
+      return { profileHost: host, getSnapshot: () => snapshot } as unknown as SessionController
+    }
+    const busy = stateWith({
+      sessionId: 's1',
+      status: 'running',
+      inFlight: true,
+      bridgeMethods: ['flare/interrupt-tool', 'flare/btw-cancel'],
+    })
+
+    // Capable bridge with a running tool: consume Esc with the stage-one flash.
+    const requests: Array<[string, unknown]> = []
+    const interrupted = await flareProfile.interruptActiveTool?.(busy, makeController(busy, async (method, params) => {
+      requests.push([method, params])
+      return { interrupted: true }
+    }))
+    expect(requests).toEqual([['flare/interrupt-tool', { sessionId: 's1' }]])
+    expect(interrupted).toEqual({ flash: 'Interrupted active tool (workspace preserved — press Esc again to stop turn)' })
+
+    // No running worker tool (the bridge reports false): fall through to the full cancel.
+    let calls = 0
+    const falseReply = await flareProfile.interruptActiveTool?.(busy, makeController(busy, async () => {
+      calls += 1
+      return { interrupted: false }
+    }))
+    expect(calls).toBe(1)
+    expect(falseReply).toBeUndefined()
+
+    // Idle or not busy: never ask the bridge.
+    const idle = stateWith({ status: 'idle', inFlight: false, bridgeMethods: ['flare/interrupt-tool'] })
+    let idleCalls = 0
+    expect(await flareProfile.interruptActiveTool?.(idle, makeController(idle, async () => {
+      idleCalls += 1
+      return { interrupted: true }
+    }))).toBeUndefined()
+    expect(idleCalls).toBe(0)
+
+    // Without the advertised capability (provider-only / older bridge): fall through.
+    const noCapability = stateWith({ status: 'running', inFlight: true, bridgeMethods: ['flare/btw-cancel'] })
+    let noCapCalls = 0
+    expect(await flareProfile.interruptActiveTool?.(noCapability, makeController(noCapability, async () => {
+      noCapCalls += 1
+      return { interrupted: true }
+    }))).toBeUndefined()
+    expect(noCapCalls).toBe(0)
+
+    // A failed RPC falls through to stopping the whole turn rather than trapping Esc.
+    expect(await flareProfile.interruptActiveTool?.(busy, makeController(busy, async () => {
+      throw new Error('bridge gone')
+    }))).toBeUndefined()
+
+    // The hook reads the live snapshot: a stale idle render does not suppress a now-busy
+    // session's stage-one interrupt.
+    const stale = stateWith({ status: 'idle', inFlight: false })
+    let liveCalls = 0
+    expect(await flareProfile.interruptActiveTool?.(stale, makeController(busy, async () => {
+      liveCalls += 1
+      return { interrupted: true }
+    }))).toEqual({ flash: 'Interrupted active tool (workspace preserved — press Esc again to stop turn)' })
+    expect(liveCalls).toBe(1)
+
+    // The standard DST profile has no staged interrupt: its Esc stays the core's cancel.
+    expect(dstProfile.interruptActiveTool).toBeUndefined()
   })
 
   it('treats scout/audit/modify as lane tools with worker arg summaries and failure envelopes', () => {
@@ -287,9 +361,11 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     // `flare/*` surface.
     const capabilities = bridgeCapabilities({
       sessionData: true, permissionPresets: true, agentPresets: true,
-      flare: true, flareBtw: true, flareBtwCancel: true,
+      flare: true, flareBtw: true, flareBtwCancel: true, flareInterruptTool: true,
     })
-    expect(capabilities.methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/btw', 'flare/btw-cancel']))
+    expect(capabilities.methods).toEqual(expect.arrayContaining([
+      'flare/allow-session', 'flare/btw', 'flare/btw-cancel', 'flare/interrupt-tool',
+    ]))
     expect(capabilities.notifications).toEqual(['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'])
     // Provider-only (`flare-agent` disabled): the other `flare/*` verbs stay advertised and
     // the two side-question verbs are left out (review S08).
@@ -299,6 +375,7 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     expect(providerOnly.methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint']))
     expect(providerOnly.methods).not.toContain('flare/btw')
     expect(providerOnly.methods).not.toContain('flare/btw-cancel')
+    expect(providerOnly.methods).not.toContain('flare/interrupt-tool')
   })
 
   it('offers /preset only when the bridge advertises preset/list', () => {
@@ -406,7 +483,7 @@ describe('core isolation: the core never knows Flare', () => {
     const chrome = srcOf('ui/chrome.ts')
     const lines = srcOf('ui/lines.ts')
     const controller = srcOf('ui/controller.ts')
-    for (const hook of ['isActivityAnimating', 'onEscape', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand', 'dockLines']) {
+    for (const hook of ['isActivityAnimating', 'onEscape', 'interruptActiveTool', 'busyPlaceholder', 'customizeApproval', 'handleApprovalChoice', 'handleCommand', 'dockLines']) {
       expect(app, `App must go through profile.${hook}`).toContain(hook)
     }
     expect(srcOf('profiles/types.ts')).toContain('dockLines?')

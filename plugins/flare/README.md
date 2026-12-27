@@ -136,6 +136,15 @@ thread registers only `scout`, `audit`, and `modify`:
   three-way merge overlapping text edits and write conflict markers through
   `git merge-file`; failed or cancelled workers roll back without touching the
   repository.
+- **Staged `Esc` and steering:** the first `Esc` while a worker tool is running
+  (`shell`, `grep`, …) interrupts only that tool — its child is killed, the worker
+  returns an `is_error` tool result, and its copy-on-write overlay survives for the
+  next round. A second `Esc` (or `Esc` while no worker tool is running) stops the
+  whole turn and discards the overlay as before. A trunk steer (`session/steer`,
+  Enter while busy) is still delivered to the main agent and is also queued to active
+  workers, where it is appended to the next tool result as `[User steer]: …` (or to
+  the eager single-shell `Append` stream) so the Helios continuation prefix stays
+  exact.
 - **One apply engine for single and parallel modify:** `OverlayWorkspace.applyToRepo()`
   runs the change set through the same `mergeModifyWorkspaces` core the parallel merge
   uses (with the workspace as its single sibling) and walks the raw upper layer only for

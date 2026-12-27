@@ -4219,7 +4219,13 @@ export class OverlayWorkspace {
     // ancestor, the deletion scopes and each path's own base from the pre-command snapshot,
     // the way a file-tool write records its base before the copy-up (Round-3 R11, Round-4
     // T09/T15). A read-only workspace records nothing — it never applies (Round-5 U23).
-    if (!this.readOnly) await this.recordUpperAncestors(preCommand);
+    // A snapshot cancelled by the abort (`preCommand === undefined`) is not a base: when
+    // the command itself was aborted before it could run (an interrupted tool), skip the
+    // post-command walk instead of falling back to the live repository and recording
+    // bogus bases over the existing upper layer.
+    if (!this.readOnly && !(preCommand === undefined && (result.aborted || signal?.aborted === true))) {
+      await this.recordUpperAncestors(preCommand);
+    }
     const text = stripAnsi(result.stdout.toString('utf8'));
     let trailer;
     if (result.timedOut) trailer = `\n[timed out after ${timeout}s; exit code: 124]`;

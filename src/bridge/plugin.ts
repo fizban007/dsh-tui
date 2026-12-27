@@ -7,8 +7,9 @@
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
  * `agentPresets`, `dst/btw` needs `sessionData` plus `agents`, the `flare/*` surface needs
  * the Flare provider, and the Flare side-question verbs additionally need the agent plugin
- * mounted on it — `flare/btw` and `flare/btw-cancel` are advertised per verb from the
- * provider's `runBtw` / `cancelBtw` functions).
+ * mounted on it — `flare/btw`, `flare/btw-cancel` and `flare/interrupt-tool` are
+ * advertised per verb from the provider's `runBtw` / `cancelBtw` / `interruptActiveTool`
+ * functions).
  * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
  * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
  * this plugin is still subscribed.
@@ -21,7 +22,9 @@ import { pathToFileURL } from 'node:url'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
-import { clearFlareSessionState, flareRequest, isFlareMethod, type FlareBridgeHost } from './flare.js'
+import {
+  clearFlareSessionState, flareRequest, isFlareMethod, steerActiveFlareWorkers, type FlareBridgeHost,
+} from './flare.js'
 import { forkStoredSession } from './fork.js'
 import { resolveSetPermissionRequest, setSessionPermission } from './permission.js'
 import { createHistoryLogCache, readSessionHistory } from './history.js'
@@ -223,6 +226,9 @@ class BridgeServer extends BaseServer {
       throw new TypeError('session/steer needs at least one non-blank text block')
     }
     agent.steer(createUserMessage({ content, source: { kind: 'user' } }))
+    // A running Flare worker receives the same steer at its next tool-result boundary,
+    // riding the tool result so its Helios continuation prefix stays unchanged.
+    steerActiveFlareWorkers(this.service('flare'), params.sessionId, content.map((block: any) => block.text).join('\n\n'))
     return { steered: true }
   }
 

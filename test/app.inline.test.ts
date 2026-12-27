@@ -1043,9 +1043,18 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
   // Ink buffers a lone ESC until its escape-sequence timeout flushes it, so the key needs
   // longer than the 20 ms `tick` used for plain text.
   const keySettle = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 250) })
-  const mountWithStdin = (controller: SessionController, stdin: PassThrough): { app: ReturnType<typeof render>; stdout: Capture } => {
+  const mountWithStdin = (
+    controller: SessionController,
+    stdin: PassThrough,
+    extra: {
+      notificationOptions?: { env?: NodeJS.ProcessEnv; isTTY?: boolean; write?: (sequence: string) => void }
+    } = {},
+  ): { app: ReturnType<typeof render>; stdout: Capture } => {
     const stdout = new Capture()
-    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+    const app = render(React.createElement(App, {
+      controller, targetName: 'test', fullscreen: false,
+      ...(extra.notificationOptions === undefined ? {} : { notificationOptions: extra.notificationOptions }),
+    }), {
       stdout: stdout as unknown as NodeJS.WritableStream,
       stdin: stdin as unknown as NodeJS.ReadableStream,
       stderr: new Capture() as unknown as NodeJS.WritableStream,
@@ -1110,6 +1119,108 @@ describe('Esc and Ctrl+C consumption through the profile seam (review fix)', () 
     app.unmount()
     await tick()
     expect(cancels).toBe(1)
+  })
+
+  it('stage one of Flare Esc interrupts the active tool without cancelling the turn or suppressing its notification', async () => {
+    let hookCalls = 0
+    let cancels = 0
+    const writes: string[] = []
+    const { controller, set } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    ;(controller as unknown as { profile?: unknown }).profile = {
+      id: 'flare',
+      interruptActiveTool: async () => {
+        hookCalls += 1
+        return { flash: 'Interrupted active tool (workspace preserved — press Esc again to stop turn)' }
+      },
+    }
+    const stdin = fakeStdin()
+    const { app, stdout } = mountWithStdin(controller, stdin, {
+      notificationOptions: { env: { TERM_PROGRAM: 'iTerm.app' }, isTTY: true, write: sequence => { writes.push(sequence) } },
+    })
+    await tick()
+    stdin.write('\x1b')
+    await keySettle()
+    expect(hookCalls).toBe(1)
+    expect(cancels).toBe(0)
+    // Stage one left the turn alive, so the normal completion notification still fires
+    // (cancelTurn was not called; a full Esc cancel would have suppressed it).
+    set(baseState(
+      [{ id: 1, kind: 'user', text: 'q' }, { id: 2, kind: 'turn-end', outcome: 'completed' }],
+      { status: 'idle', inFlight: false, programOutcome: { state: 'done' } },
+    ))
+    await tick()
+    expect(writes.some(sequence => sequence.includes('Turn complete'))).toBe(true)
+    app.unmount()
+    await tick()
+    expect(stdout.text()).toContain('Interrupted active tool (workspace preserved')
+  })
+
+  it('stage two Esc falls through to the full turn cancel when no worker tool is running', async () => {
+    let hookCalls = 0
+    let cancels = 0
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    ;(controller as unknown as { profile?: unknown }).profile = {
+      id: 'flare',
+      interruptActiveTool: async () => {
+        hookCalls += 1
+        return hookCalls === 1
+          ? { flash: 'Interrupted active tool (workspace preserved — press Esc again to stop turn)' }
+          : undefined
+      },
+    }
+    const stdin = fakeStdin()
+    const { app } = mountWithStdin(controller, stdin)
+    await tick()
+    stdin.write('\x1b')
+    await keySettle()
+    expect(hookCalls).toBe(1)
+    expect(cancels).toBe(0)
+    stdin.write('\x1b')
+    await keySettle()
+    expect(hookCalls).toBe(2)
+    expect(cancels).toBe(1)
+    app.unmount()
+    await tick()
+  })
+
+  it('a non-capable profile keeps single-stage Esc cancellation', async () => {
+    let cancels = 0
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+    const stdin = fakeStdin()
+    const { app } = mountWithStdin(controller, stdin)
+    await tick()
+    stdin.write('\x1b')
+    await keySettle()
+    expect(cancels).toBe(1)
+    app.unmount()
+    await tick()
+  })
+
+  it('Ctrl+C still cancels the whole turn immediately without asking for a staged tool interrupt', async () => {
+    let hookCalls = 0
+    let cancels = 0
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }]))
+    ;(controller as unknown as { cancel?: () => Promise<void> }).cancel = async () => { cancels += 1 }
+    ;(controller as unknown as { profile?: unknown }).profile = {
+      id: 'flare',
+      interruptActiveTool: async () => {
+        hookCalls += 1
+        return { flash: 'should not run' }
+      },
+    }
+    const stdin = fakeStdin()
+    const { app } = mountWithStdin(controller, stdin)
+    await tick()
+    stdin.write('\x03')
+    await keySettle()
+    expect(hookCalls).toBe(0)
+    expect(cancels).toBe(1)
+    app.unmount()
+    await tick()
   })
 })
 

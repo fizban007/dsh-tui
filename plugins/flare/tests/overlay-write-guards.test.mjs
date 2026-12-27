@@ -970,6 +970,45 @@ test('a writable shell stops its base snapshot at an abort (U23)', async (t) => 
   }
 });
 
+test('an aborted shell snapshot leaves earlier overlay edits intact and applies them cleanly', async (t) => {
+  const repo = await makeRepo();
+  await writeFiles(repo, {
+    'a.txt': 'a\n',
+    'b.txt': 'b\n',
+    'c.txt': 'c\n',
+  });
+  const workspace = makeWorkspace(repo);
+  if (!(await requireOverlayShell(t, workspace))) {
+    await fs.rm(repo, { recursive: true, force: true });
+    return;
+  }
+  // An earlier tool round wrote the overlay file and recorded its base.
+  const wrote = await workspace.write('early.txt', 'kept\n');
+  assert.equal(wrote.isError, false, wrote.content);
+  const controller = new AbortController();
+  const originalReadFile = fs.readFile;
+  fs.readFile = async function abortingSnapshotRead(target, ...rest) {
+    if (String(target).startsWith(repo)) controller.abort();
+    return await originalReadFile.call(this, target, ...rest);
+  };
+  try {
+    const ran = await workspace.shell('echo late > late.txt', '.', 30, controller.signal);
+    assert.equal(ran.isError, true, ran.content);
+    assert.match(ran.content, /cancelled/);
+    // The cancelled snapshot did not record bogus live-repository bases over the upper
+    // layer, and the aborted command never ran.
+    assert.equal(await fs.readFile(path.join(workspace.upper, 'early.txt'), 'utf8'), 'kept\n');
+    assert.equal(await exists(path.join(workspace.upper, 'late.txt')), false);
+    assert.equal(workspace.baseSnapshots.has('early.txt'), true);
+    await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, 'early.txt'), 'utf8'), 'kept\n');
+    await assert.rejects(fs.stat(path.join(repo, 'late.txt')), { code: 'ENOENT' });
+  } finally {
+    fs.readFile = originalReadFile;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
 test('a huge file stops loading between chunks once the shell is aborted (U23)', async (t) => {
   const repo = await makeRepo();
   await writeFiles(repo, { 'g.txt': 'unrelated\n' });
