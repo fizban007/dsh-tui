@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { Box, Static, Text, useApp, useInput, usePaste, useStdin, useStdout } from 'ink'
 import { menuMatches, parseSlash, resolveCommand, isNativeCommand, type CommandSpec } from '../core/commands.js'
 import { BRIDGE_METHODS } from '../core/bridge-contract.js'
+import { contextRows, type SessionContextReport } from '../core/context.js'
 import { assistantReplyText } from '../core/copy.js'
 import { activeMention, listWorkspaceFiles, rankFileCandidates, type FileCandidate, type MentionToken } from '../core/files.js'
 import { editInExternalEditor } from '../core/editor.js'
@@ -2321,6 +2322,28 @@ export function App({
     switch (name) {
       case '/help': controller.addInfo(helpCommandLines(width, nativeCommands, extraCommands, capabilities, shortcuts)); break
       case '/status': controller.addInfo(statusInfoLines(controller.statusRows())); break
+      case '/context': {
+        // Prefer the bridge's loaded-context report when advertised; fall back to the
+        // live session telemetry on a stock SDK server or an older bridge.
+        const liveState = controller.getSnapshot()
+        let report: SessionContextReport | undefined
+        if (liveState.bridgeMethods.includes(BRIDGE_METHODS.sessionContext)) {
+          const host = controller.profileHost
+          if (typeof host?.request === 'function') {
+            try {
+              const raw = await host.request(BRIDGE_METHODS.sessionContext, { sessionId: liveState.sessionId })
+              if (raw !== null && typeof raw === 'object') report = raw as SessionContextReport
+            } catch {
+              report = undefined
+            }
+          }
+        }
+        const current = controller.getSnapshot()
+        // A session switch during the request must not paint the old session's breakdown.
+        if (current.sessionId !== liveState.sessionId) break
+        controller.addInfo(statusInfoLines(contextRows(report, current)))
+        break
+      }
       case '/export': {
         // Read the live session, not the painted frame: while connecting the provisional
         // session still names the launch directory and a UUID the startup resume replaces

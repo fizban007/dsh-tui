@@ -14,8 +14,8 @@ When you launch `dst` (or `dsh-tui`), it never modifies `$DSH_HOME/profiles/<nam
 
 `src/bridge/` extends the stock `dsh` SDK JSON-RPC server with TUI-oriented verbs and live streaming notifications:
 
-- **Core session & model verbs:** `session/cancel`, `session/close`, `session/steer`, `session/list`, `session/set-config`, `session/set-permission`, `session/history` (paged), `session/fork`, `llm/catalog`, `llm/model`, `permission/catalog`, `preset/list`, `preset/select`.
-- **Optional profile verbs:** `dst/btw`, `dst/btw-cancel` (read-only forked side questions on standard `dsh` profiles); `flare/allow-session`, `flare/btw`, `flare/btw-cancel`, `flare/discover-servers`, `flare/set-endpoint`, `flare/set-answer-format` (Flare profile).
+- **Core session & model verbs:** `session/cancel`, `session/close`, `session/steer`, `session/list`, `session/set-config`, `session/set-permission`, `session/history` (paged), `session/context` (bounded loaded-context report), `session/fork`, `llm/catalog`, `llm/model`, `permission/catalog`, `preset/list`, `preset/select`.
+- **Optional profile verbs:** `dst/btw`, `dst/btw-cancel` (read-only forked side questions on standard `dsh` profiles); `dst/skills`, `dst/mcp` (capability-gated skill and MCP manager views on standard `dsh` profiles); `flare/allow-session`, `flare/btw`, `flare/btw-cancel`, `flare/discover-servers`, `flare/set-endpoint`, `flare/set-answer-format` (Flare profile).
 - **Streaming notifications:** `dsh-tui/stream` (token deltas), `dsh-tui/subagent-progress`, `dsh-tui/worker-progress`, and `dsh-tui/trunk-progress`.
 
 Every optional verb and notification is capability-gated (`src/bridge/capabilities.ts`): the bridge advertises and wires a verb only when the active profile mounts the Cordis service it requires (e.g., `sessionData`, `permissionPresets`, `agentPresets`, `subagents`, `flare`). Stock-server mode (`--stock`) degrades cleanly without requiring bridge-only features.

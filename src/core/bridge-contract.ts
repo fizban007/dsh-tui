@@ -39,6 +39,8 @@ export const BRIDGE_METHODS = {
   sessionSetConfig: 'session/set-config',
   /** Page through a session's persisted event log. */
   sessionHistory: 'session/history',
+  /** Report a bounded loaded-context breakdown for one active session. */
+  sessionContext: 'session/context',
   /** Fork a stored session into a seeded child. */
   sessionFork: 'session/fork',
   /** List the models the provider offers. */
@@ -66,6 +68,7 @@ export const CORE_BRIDGE_METHODS: readonly BridgeMethod[] = [
   BRIDGE_METHODS.sessionList,
   BRIDGE_METHODS.sessionSetConfig,
   BRIDGE_METHODS.sessionHistory,
+  BRIDGE_METHODS.sessionContext,
   BRIDGE_METHODS.sessionFork,
   BRIDGE_METHODS.llmCatalog,
   BRIDGE_METHODS.llmModel,

@@ -20,6 +20,7 @@ import {
 } from './render.js'
 import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
 import { createDstExecEvents } from './exec-events.js'
+import { showDstMcp, showDstSkills } from './ecosystem.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -45,6 +46,8 @@ export const dstProfile: ProfileExtension = {
   commands: [
     { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
     { name: '/todos', about: 'show the current session todo checklist', group: 'Session', kind: 'local' },
+    { name: '/skills', about: 'list loaded skills (/skills [filter])', group: 'Session', kind: 'local', requires: 'dst/skills' },
+    { name: '/mcp', about: 'show configured MCP servers and their status', group: 'Session', kind: 'local', requires: 'dst/mcp' },
   ],
   shortcutOverrides: {
     esc: 'stop the model or /btw',
@@ -122,6 +125,14 @@ export const dstProfile: ProfileExtension = {
   handleCommand(name, _raw, args, controller) {
     if (name === '/btw') {
       void askDstBtw(controller.profileHost, args)
+      return true
+    }
+    if (name === '/skills') {
+      void showDstSkills(controller, args)
+      return true
+    }
+    if (name === '/mcp') {
+      void showDstMcp(controller)
       return true
     }
     if (name !== '/todos') return false

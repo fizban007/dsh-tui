@@ -1,7 +1,7 @@
 /**
  * dsh-tui bridge plugin — the stock SDK JSON-RPC server plus the session verbs the TUI needs:
- * session/cancel, session/close, session/list, session/set-config, session/history, session/fork,
- * session/set-permission.
+ * session/cancel, session/close, session/list, session/set-config, session/history, session/context,
+ * session/fork, session/set-permission.
  * What `initialize` advertises is decided in `./capabilities.ts`: a verb or notification
  * whose optional profile service is not mounted is left out (`session/fork` needs
  * `sessionData`, `permission/catalog` needs `permissionPresets`, `preset/*` needs
@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
+import { collectSessionContext } from './context.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
 import {
   clearFlareSessionState, flareRequest, isFlareMethod, steerActiveFlareWorkers, type FlareBridgeHost,
@@ -199,6 +200,7 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionList: return this.listSessions(params)
       case BRIDGE_METHODS.sessionSetConfig: return this.setSessionConfig(params)
       case BRIDGE_METHODS.sessionHistory: return this.sessionHistory(params)
+      case BRIDGE_METHODS.sessionContext: return await this.sessionContext(params)
       case BRIDGE_METHODS.sessionFork: return this.forkSession(params)
       case BRIDGE_METHODS.llmCatalog: return this.modelCatalog(params)
       case BRIDGE_METHODS.llmModel: return this.modelInfo(params)
@@ -230,6 +232,18 @@ class BridgeServer extends BaseServer {
     // riding the tool result so its Helios continuation prefix stays unchanged.
     steerActiveFlareWorkers(this.service('flare'), params.sessionId, content.map((block: any) => block.text).join('\n\n'))
     return { steered: true }
+  }
+
+  /**
+   * `session/context`: bounded loaded-context breakdown for the active session, generic
+   * across profiles. Optional instructions/skills/MCP summaries are included only when
+   * those services/plugins are mounted in the active composition.
+   */
+  private async sessionContext(params: any): Promise<any> {
+    return await collectSessionContext({
+      ctx: this.ctxRef,
+      agentFor: async (sessionId: unknown) => (await this.ensureRecord(sessionId)).handle.agent,
+    }, params)
   }
 
   /** Resolve a Cordis service without tripping its inject guard when the service is absent. */

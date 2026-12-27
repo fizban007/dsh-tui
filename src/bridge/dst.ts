@@ -12,7 +12,8 @@
  * `dst/btw` and `dst/btw-cancel` run an ephemeral, in-memory, read-only forked agent
  * off the live session's completed turns (without writing to disk or mutating the parent
  * transcript), relaying its tool calls on `dsh-tui/subagent-progress` and returning the
- * assistant's final answer.
+ * assistant's final answer. `dst/skills` and `dst/mcp` expose bounded read-only views of
+ * the mounted DSH skill registry and MCP server manager (no file reads, no config secrets).
  *
  * Kept apart from `./plugin.ts` (and free of any dsh import) so it can be tested
  * against a fake Cordis context: the plugin hands in its own `ctx` and only wires the
@@ -20,6 +21,10 @@
  * mount it (Flare) gets no listener and no advertised channel.
  */
 import { randomUUID } from 'node:crypto'
+import type { ContextMcpServer, ContextSkill } from '../core/context.js'
+import {
+  hasFunction, MAX_SKILLS, normalizeSkillSummary, readMcpServers, serviceOf, skillLookupFor,
+} from './context.js'
 
 /** One normalized subagent-progress event, as the TUI's DST profile consumes it. */
 export interface SubagentProgressEvent {
@@ -53,23 +58,6 @@ interface ChildRun {
   runId: string
   provider?: string
   startedAt: number
-}
-
-/**
- * Resolve a Cordis service without tripping its inject guard when it is absent. Mirrors
- * the bridge's own probe: `ctx.get` inside a try/catch first, then a guarded property
- * read.
- */
-function serviceOf(ctx: any, name: string): any {
-  try {
-    const value = ctx?.get?.(name)
-    if (value !== undefined) return value
-  } catch { /* fall through */ }
-  try {
-    return ctx?.[name]
-  } catch {
-    return undefined
-  }
 }
 
 /** Whether this profile mounts the `subagents` service the stream relays. */
@@ -261,11 +249,80 @@ export function subscribeSubagentProgress(
 export const DST_METHODS = [
   'dst/btw',
   'dst/btw-cancel',
+  'dst/skills',
+  'dst/mcp',
 ] as const
 
 /** Whether a method name belongs to the DST bridge surface. */
 export function isDstMethod(method: string): boolean {
   return (DST_METHODS as readonly string[]).includes(method)
+}
+
+/** Host subset the read-only ecosystem listing verbs need. */
+export interface DstEcosystemHost {
+  ctx: any
+  /** Resolve the active session's live agent (for agent-scoped skills and MCP tools). */
+  agentFor?: (sessionId: unknown) => Promise<any> | any
+}
+
+/**
+ * `dst/skills`: bounded, read-only summaries from the mounted DSH skill registry
+ * (`ctx.skills.list`/`snapshot` in 0.3.x and 0.4.0-rc.1). The registry does the discovery;
+ * only sanitized name/description/source strings leave the bridge.
+ */
+export async function listDstSkills(host: DstEcosystemHost, params: any): Promise<{ skills: ContextSkill[] }> {
+  const skills = serviceOf(host.ctx, 'skills')
+  if (!hasFunction(skills, 'list') && !hasFunction(skills, 'snapshot')) {
+    throw new Error('dst/skills needs the skills service in this profile')
+  }
+  let agent: any
+  const sessionId = params?.sessionId
+  if (typeof sessionId === 'string' && sessionId.length > 0 && typeof host.agentFor === 'function') {
+    try {
+      agent = await Promise.resolve(host.agentFor(sessionId))
+    } catch {
+      agent = undefined
+    }
+  }
+  const lookup = skillLookupFor(host.ctx, agent, agent?.session)
+  let listed: any
+  try {
+    listed = hasFunction(skills, 'list')
+      ? await Promise.resolve(skills.list(lookup))
+      : await Promise.resolve(skills.snapshot(lookup))
+  } catch {
+    return { skills: [] }
+  }
+  const entries = Array.isArray(listed) ? listed : Array.isArray(listed?.skills) ? listed.skills : []
+  const result: ContextSkill[] = []
+  for (const entry of entries) {
+    if (result.length >= MAX_SKILLS) break
+    const summary = normalizeSkillSummary(entry)
+    if (summary !== undefined) result.push(summary)
+  }
+  return { skills: result }
+}
+
+/**
+ * `dst/mcp`: bounded, read-only server rows from the mounted DSH MCP manager
+ * (`ctx.mcpManager.list()` in 0.3.x and 0.4.0-rc.1), with tool names read from the
+ * `ctx.tools` namespace. Environment, headers, auth and URLs never leave the manager.
+ */
+export async function listDstMcp(host: DstEcosystemHost, params: any): Promise<{ servers: ContextMcpServer[] }> {
+  const manager = serviceOf(host.ctx, 'mcpManager')
+  if (!hasFunction(manager, 'list')) {
+    throw new Error('dst/mcp needs the mcpManager service in this profile')
+  }
+  let agent: any
+  const sessionId = params?.sessionId
+  if (typeof sessionId === 'string' && sessionId.length > 0 && typeof host.agentFor === 'function') {
+    try {
+      agent = await Promise.resolve(host.agentFor(sessionId))
+    } catch {
+      agent = undefined
+    }
+  }
+  return { servers: await readMcpServers(host.ctx, agent) }
 }
 
 /**
@@ -759,6 +816,8 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
       switch (method) {
         case 'dst/btw': return await runBtw(params)
         case 'dst/btw-cancel': return cancelBtw(params)
+        case 'dst/skills': return await listDstSkills(host, params)
+        case 'dst/mcp': return await listDstMcp(host, params)
         default: throw new Error(`unhandled dst method ${method}`)
       }
     },

@@ -126,7 +126,7 @@ Key `dst exec` flags:
   - Prompt queueing while busy (`Enter` steers at the next step boundary, `Tab` queues for auto-drain on turn completion, `↑` pops to edit)
   - `/btw <question>` read-only side questions (available mid-turn or idle on both `dsh-tui` and `flare`)
   - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
-  - `/export [path]` redacted Markdown export and `/status` KV-cache/token breakdown
+  - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, and `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP)
 - **Sessions, `/fork`, and `/rewind`:**
   - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, searchable `/resume` picker, and `/fork [name]` branching.
   - Automatic per-turn git working-tree checkpoints (last 50 turns, temporary index so staged changes stay untouched, worktree-isolated, fail-closed git neutralisers) with staged crash-recovery markers (`PendingRewind`) and `/rewind 0` undo/swap.
@@ -139,9 +139,9 @@ Key `dst exec` flags:
 
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
-- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rewind [n]`, `/status`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
+- **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/fork [name]` (`/branch`), `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
 - **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/help`
-- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos` (`dsh-tui` profile); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
+- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp` (`dsh-tui` profile; `/skills` and `/mcp` appear when the attached bridge advertises the mounted skills/MCP services); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
 - `Enter` send / steer while busy · `Tab` complete / queue while busy · `Shift+Tab` cycle permission preset · `Alt+Enter` / `Ctrl+J` newline

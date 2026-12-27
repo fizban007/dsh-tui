@@ -1,0 +1,314 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { SessionState } from '../src/core/session.js'
+import { menuMatches, shownCommands } from '../src/core/commands.js'
+import type { Span } from '../src/ui/text.js'
+import type { ProfileController, ProfileNotificationHost } from '../src/profiles/types.js'
+import {
+  filterSkills,
+  mcpCardLines,
+  normalizeMcpServers,
+  normalizeSkillList,
+  showDstMcp,
+  showDstSkills,
+  skillsCardLines,
+} from '../src/profiles/dst/ecosystem.js'
+import { dstProfile } from '../src/profiles/dst/index.js'
+import { stateWith } from './support/fixtures.js'
+
+function textOf(lines: Span[][]): string {
+  return lines.map(line => line.map(span => span.text).join('')).join('\n')
+}
+
+function fakeController(
+  snapshot: SessionState,
+  request: (method: string, params?: unknown) => Promise<unknown>,
+): {
+  controller: ProfileController
+  info: Span[][][]
+  notices: Array<{ text: string; style?: string }>
+  setSnapshot: (next: Partial<SessionState>) => void
+  requests: Array<[string, unknown]>
+} {
+  let current = snapshot
+  const info: Span[][][] = []
+  const notices: Array<{ text: string; style?: string }> = []
+  const requests: Array<[string, unknown]> = []
+  let nextId = 1
+  const host: ProfileNotificationHost = {
+    get state() { return current },
+    set(patch) { current = { ...current, ...patch } },
+    addNotice(text, style) { notices.push({ text, ...(style === undefined ? {} : { style }) }) },
+    append() {},
+    nextItemId: () => nextId++,
+    request: (method, params) => {
+      requests.push([method, params])
+      return request(method, params)
+    },
+  }
+  const controller: ProfileController = {
+    profileHost: host,
+    getSnapshot: () => current,
+    answerApproval: () => {},
+    addInfo: lines => { info.push(lines as Span[][]) },
+    flash: () => {},
+  }
+  return {
+    controller,
+    info,
+    notices,
+    setSnapshot: patch => { current = { ...current, ...patch } },
+    requests,
+  }
+}
+
+const DST_METHODS = ['dst/skills', 'dst/mcp']
+
+describe('DST ecosystem formatting', () => {
+  it('filters skills case-insensitively across name, description and source', () => {
+    const skills = [
+      { name: 'deploy', description: 'Ship to production', source: 'project-dsh' },
+      { name: 'review', description: 'Code Audit', source: 'user-agents' },
+      { name: 'notes', description: 'plain' },
+    ]
+    expect(filterSkills(skills, '')).toEqual(skills)
+    expect(filterSkills(skills, '  ')).toEqual(skills)
+    expect(filterSkills(skills, 'DEPLOY').map(skill => skill.name)).toEqual(['deploy'])
+    expect(filterSkills(skills, 'audit').map(skill => skill.name)).toEqual(['review'])
+    expect(filterSkills(skills, 'user-agents').map(skill => skill.name)).toEqual(['review'])
+    expect(filterSkills(skills, 'nothing')).toEqual([])
+  })
+
+  it('normalizes untrusted skill and MCP rows defensively', () => {
+    const skills = normalizeSkillList([
+      { name: 'a\nb', description: 'x'.repeat(300), source: 's'.repeat(100) },
+      { name: '' },
+      null,
+      'bad',
+      { name: '\u0000' },
+    ])
+    expect(skills).toHaveLength(1)
+    expect(skills[0]?.name).toBe('a b')
+    expect(skills[0]?.description?.length).toBeLessThanOrEqual(200)
+    expect(skills[0]?.source?.length).toBeLessThanOrEqual(64)
+    expect(normalizeSkillList({ nope: true })).toEqual([])
+
+    const servers = normalizeMcpServers([
+      { name: 'fs', status: 'connected', transport: 'stdio', toolCount: 2, tools: ['read', '\n', 'write'] },
+      { name: 'bad', toolCount: -1, tools: 'nope' },
+      { name: '' },
+      null,
+    ])
+    expect(servers).toEqual([
+      { name: 'fs', status: 'connected', transport: 'stdio', toolCount: 2, tools: ['read', 'write'] },
+      { name: 'bad', toolCount: 0 },
+    ])
+    expect(normalizeMcpServers(null)).toEqual([])
+  })
+
+  it('renders crisp bounded skill and MCP cards', () => {
+    const skillLines = skillsCardLines([
+      { name: 'deploy', description: 'Ship it', source: 'project-dsh' },
+      { name: 'long', description: 'x'.repeat(300), source: 's'.repeat(100) },
+    ], { filter: 'de', total: 4 })
+    const rendered = textOf(skillLines)
+    expect(rendered).toContain('Skills (2 of 4 · de)')
+    expect(rendered).toContain('• deploy · project-dsh')
+    expect(rendered).toContain('Ship it')
+    expect(rendered).not.toContain('\n\n')
+    expect(skillLines.some(line => line.some(span => (span.text ?? '').includes('\n')))).toBe(false)
+
+    const manySkills = Array.from({ length: 61 }, (_, index) => ({ name: `skill-${index}` }))
+    const cappedSkills = textOf(skillsCardLines(manySkills))
+    expect(cappedSkills).toContain('… +1 more')
+    expect(cappedSkills).not.toContain('skill-60')
+
+    const mcpLines = mcpCardLines([
+      {
+        name: 'fs',
+        status: 'connected',
+        transport: 'stdio',
+        toolCount: 15,
+        tools: Array.from({ length: 15 }, (_, index) => `tool-${index}`),
+      },
+      { name: 'broken', status: 'failed', toolCount: 0, error: 'connection   refused\nnow' },
+      { name: 'waiting', status: 'waiting-credentials', toolCount: 0 },
+      { name: 'odd', status: 'reconnecting', toolCount: 1 },
+    ])
+    const mcpText = textOf(mcpLines)
+    expect(mcpText).toContain('MCP servers (4)')
+    expect(mcpText).toContain('• fs · connected · 15 tools · stdio')
+    expect(mcpText).toContain('tools: tool-0, tool-1, tool-2')
+    expect(mcpText).toContain('· +3 more')
+    expect(mcpText).not.toContain('tool-12')
+    expect(mcpText).toContain('error: connection refused now')
+    expect(mcpText).toContain('• waiting · waiting-credentials · 0 tools')
+    expect(mcpText).not.toContain('\n\n')
+
+    const manyServers = Array.from({ length: 31 }, (_, index) => ({ name: `server-${index}`, toolCount: 0 }))
+    const cappedServers = textOf(mcpCardLines(manyServers))
+    expect(cappedServers).toContain('… +1 more')
+    expect(cappedServers).not.toContain('server-30')
+  })
+})
+
+describe('/skills command', () => {
+  const skillState = stateWith({
+    sessionId: 'sess-1',
+    bridgeMethods: [...DST_METHODS],
+    profile: 'dst',
+    target: 'dst',
+    profileExtension: dstProfile,
+  })
+
+  it('renders loaded skills and a case-insensitive filter', async () => {
+    const { controller, info, requests, notices } = fakeController(skillState, async () => ({
+      skills: [
+        { name: 'deploy', description: 'Ship production', source: 'project-dsh' },
+        { name: 'review', description: 'Audit code', source: 'user-agents' },
+      ],
+    }))
+    await showDstSkills(controller, '')
+    expect(requests).toEqual([['dst/skills', { sessionId: 'sess-1' }]])
+    expect(notices).toEqual([])
+    const all = textOf(info[0]!)
+    expect(all).toContain('Skills (2)')
+    expect(all).toContain('deploy')
+    expect(all).toContain('review')
+
+    await showDstSkills(controller, 'PROD')
+    const filtered = textOf(info[1]!)
+    expect(filtered).toContain('Skills (1 of 2 · PROD)')
+    expect(filtered).toContain('deploy')
+    expect(filtered).not.toContain('review')
+
+    await showDstSkills(controller, 'zzz')
+    expect(textOf(info[2]!)).toBe('No skills match "zzz"')
+  })
+
+  it('handles empty results, RPC errors and session switches', async () => {
+    const empty = fakeController(skillState, async () => ({ skills: [] }))
+    await showDstSkills(empty.controller, '')
+    expect(textOf(empty.info[0]!)).toBe('No skills loaded')
+
+    await showDstSkills(empty.controller, 'filter')
+    expect(textOf(empty.info[1]!)).toBe('No skills loaded')
+
+    const failed = fakeController(skillState, async () => { throw new Error('bridge down') })
+    await showDstSkills(failed.controller, '')
+    expect(failed.notices).toEqual([{ text: 'skills failed: bridge down', style: 'err' }])
+    expect(failed.info).toEqual([])
+
+    let release: ((value: unknown) => void) | undefined
+    const pending = fakeController(skillState, () => new Promise(resolve => { release = resolve }))
+    const loading = showDstSkills(pending.controller, '')
+    pending.setSnapshot({ sessionId: 'sess-2' })
+    release?.({ skills: [{ name: 'stale' }] })
+    await loading
+    expect(pending.info).toEqual([])
+    expect(pending.notices).toEqual([])
+  })
+
+  it('warns without calling the bridge when the capability is absent', async () => {
+    const { controller, info, notices, requests } = fakeController(
+      { ...skillState, bridgeMethods: ['session/cancel'] },
+      async () => ({ skills: [{ name: 'deploy' }] }),
+    )
+    await showDstSkills(controller, '')
+    expect(requests).toEqual([])
+    expect(info).toEqual([])
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.style).toBe('warn')
+    expect(notices[0]?.text).toContain('skills')
+  })
+})
+
+describe('/mcp command', () => {
+  const mcpState = stateWith({
+    sessionId: 'sess-1',
+    bridgeMethods: [...DST_METHODS],
+    profile: 'dst',
+    target: 'dst',
+    profileExtension: dstProfile,
+  })
+
+  it('renders configured servers and reports empty or failed requests', async () => {
+    const loaded = fakeController(mcpState, async () => ({
+      servers: [{
+        name: 'fs',
+        status: 'connected',
+        transport: 'stdio',
+        toolCount: 2,
+        tools: ['read', 'write'],
+      }],
+    }))
+    await showDstMcp(loaded.controller)
+    expect(loaded.requests).toEqual([['dst/mcp', { sessionId: 'sess-1' }]])
+    expect(textOf(loaded.info[0]!)).toContain('MCP servers (1)')
+    expect(textOf(loaded.info[0]!)).toContain('fs · connected · 2 tools · stdio')
+    expect(loaded.notices).toEqual([])
+
+    const empty = fakeController(mcpState, async () => ({ servers: [] }))
+    await showDstMcp(empty.controller)
+    expect(textOf(empty.info[0]!)).toBe('No MCP servers configured')
+
+    const failed = fakeController(mcpState, async () => { throw new Error('rpc failed') })
+    await showDstMcp(failed.controller)
+    expect(failed.notices).toEqual([{ text: 'mcp failed: rpc failed', style: 'err' }])
+    expect(failed.info).toEqual([])
+  })
+
+  it('warns without calling the bridge when the capability is absent', async () => {
+    const { controller, info, notices, requests } = fakeController(
+      { ...mcpState, bridgeMethods: ['session/cancel'] },
+      async () => ({ servers: [] }),
+    )
+    await showDstMcp(controller)
+    expect(requests).toEqual([])
+    expect(info).toEqual([])
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.style).toBe('warn')
+    expect(notices[0]?.text).toContain('mcp')
+  })
+})
+
+describe('DST command routing and visibility', () => {
+  const state = stateWith({
+    sessionId: 'sess-1',
+    bridgeMethods: [...DST_METHODS],
+    profile: 'dst',
+    target: 'dst',
+    profileExtension: dstProfile,
+  })
+
+  it('dispatches /skills and /mcp asynchronously through the profile seam', async () => {
+    const { controller, info } = fakeController(state, async (method) => (
+      method === 'dst/skills'
+        ? { skills: [{ name: 'deploy' }] }
+        : { servers: [{ name: 'fs', status: 'connected', toolCount: 1 }] }
+    ))
+    expect(dstProfile.handleCommand?.('/skills', '/skills', 'dep', controller)).toBe(true)
+    expect(dstProfile.handleCommand?.('/mcp', '/mcp', '', controller)).toBe(true)
+    await vi.waitFor(() => expect(info).toHaveLength(2))
+    expect(textOf(info[0]!)).toContain('deploy')
+    expect(textOf(info[1]!)).toContain('fs')
+    expect(dstProfile.handleCommand?.('/nope', '/nope', '', controller)).toBe(false)
+  })
+
+  it('hides /skills and /mcp from menu and help when their capabilities are absent', () => {
+    const withSkills = shownCommands(undefined, dstProfile.commands, ['dst/skills']).map(c => c.name)
+    expect(withSkills).toContain('/skills')
+    expect(withSkills).not.toContain('/mcp')
+    const withMcp = shownCommands(undefined, dstProfile.commands, ['dst/mcp']).map(c => c.name)
+    expect(withMcp).toContain('/mcp')
+    expect(withMcp).not.toContain('/skills')
+    const without = shownCommands(undefined, dstProfile.commands, ['session/cancel']).map(c => c.name)
+    expect(without).not.toContain('/skills')
+    expect(without).not.toContain('/mcp')
+    expect(menuMatches('/sk', undefined, dstProfile.commands, ['session/cancel'])).toEqual([])
+    expect(menuMatches('/sk', undefined, dstProfile.commands, ['dst/skills']).map(c => c.name)).toEqual(['/skills'])
+    // Unknown capabilities never hide anything.
+    expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toEqual(
+      expect.arrayContaining(['/skills', '/mcp']),
+    )
+  })
+})

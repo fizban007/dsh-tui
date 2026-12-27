@@ -7,6 +7,12 @@ export interface CommandSpec {
   about: string
   group: string
   kind: CommandKind
+  /**
+   * Optional bridge capability a local command needs (e.g. an advertised extension
+   * verb). Hidden from the menu and `/help` when the profile's `bridgeMethods` are
+   * known and omit it; `undefined` capabilities mean unknown, so nothing is hidden.
+   */
+  requires?: string
 }
 
 export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> = [
@@ -27,6 +33,7 @@ export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> =
       { name: '/rewind', about: 'go back to before an earlier turn: conversation and working tree (/rewind [n]; /rewind 0 restores the latest checkpoint)', group: 'Session', kind: 'local' },
       { name: '/diff', about: 'view uncommitted git changes (staged and unstaged) in a scrollable overlay', group: 'Session', kind: 'local' },
       { name: '/status', about: 'model, credentials, context and cost of this session', group: 'Session', kind: 'local' },
+      { name: '/context', about: 'loaded context: model, window, tokens, messages, tools, instructions, skills and MCP', group: 'Session', kind: 'local' },
       { name: '/export', about: 'export this conversation to Markdown (/export [path])', group: 'Session', kind: 'local' },
       { name: '/cwd', about: 'show or change the working directory (/cwd <path>)', group: 'Session', kind: 'local' },
       { name: '/preset', about: 'agent preset for this session (tools and prompt; fixed after the first turn)', group: 'Session', kind: 'local' },
@@ -132,17 +139,21 @@ export function resolveCommand(name: string, extraCommands?: readonly CommandSpe
 /**
  * Whether a command is usable on this profile.
  *
- * Local commands always are — except the capability-gated ones: `/preset` needs the
- * bridge to advertise `preset/list`, so a profile without the `agentPresets` service
- * never offers a `/preset` that could only fail. Native commands need their profile
- * row (`available` undefined means the profile rows are unknown, so nothing is
- * hidden); `capabilities` undefined likewise means "unknown, do not filter".
+ * Local commands always are — except the capability-gated ones: a command carrying
+ * `requires` (and the legacy `/preset` row) needs the bridge to advertise that verb, so
+ * a profile without the backing service never offers a command that could only fail.
+ * Native commands need their profile row (`available` undefined means the profile rows
+ * are unknown, so nothing is hidden); `capabilities` undefined likewise means
+ * "unknown, do not filter".
  */
 export function commandAvailable(
   command: CommandSpec,
   available?: ReadonlySet<string>,
   capabilities?: readonly string[],
 ): boolean {
+  if (command.requires !== undefined) {
+    return capabilities === undefined || capabilities.includes(command.requires)
+  }
   if (command.kind === 'native') return available === undefined || available.has(command.name)
   if (command.name === '/preset') return capabilities === undefined || capabilities.includes(BRIDGE_METHODS.presetList)
   return true

@@ -10456,3 +10456,313 @@ describe('composer editing polish (Piece #5: word jumps, draft undo, draft stash
     await tick()
   }, 20_000)
 })
+
+describe('loaded-context and DST ecosystem commands through the mounted App', () => {
+  function captureInfo(controller: SessionController): unknown[] {
+    const infos: unknown[] = []
+    ;(controller as unknown as { addInfo: (lines: unknown) => void }).addInfo = lines => {
+      infos.push(lines)
+    }
+    return infos
+  }
+
+  function attachHost(
+    controller: SessionController,
+    request: (method: string, params?: unknown) => unknown | Promise<unknown>,
+  ): {
+    requests: Array<{ method: string; params: unknown }>
+    notices: Array<{ text: string; style?: string }>
+  } {
+    const requests: Array<{ method: string; params: unknown }> = []
+    const notices: Array<{ text: string; style?: string }> = []
+    const host = {
+      get state() { return controller.getSnapshot() },
+      set: () => {},
+      addNotice: (text: string, style?: string) => {
+        notices.push({ text, ...(style === undefined ? {} : { style }) })
+      },
+      append: () => {},
+      nextItemId: () => 999,
+      request: async (method: string, params?: unknown) => {
+        requests.push({ method, params })
+        return await request(method, params)
+      },
+    }
+    ;(controller as unknown as { profileHost?: unknown }).profileHost = host
+    return { requests, notices }
+  }
+
+  function infoText(lines: unknown): string {
+    if (!Array.isArray(lines)) return String(lines ?? '')
+    return lines.map(line => {
+      if (typeof line === 'string') return line
+      if (!Array.isArray(line)) return String(line ?? '')
+      return line.map(span => (
+        typeof span === 'string' ? span : String((span as { text?: unknown })?.text ?? '')
+      )).join('')
+    }).join('\n')
+  }
+
+  async function runSlash(stdin: PassThrough, command: string): Promise<void> {
+    stdin.write(command)
+    await tick()
+    stdin.write('\r')
+    await tick()
+    await tick()
+  }
+
+  function mountCommand(controller: SessionController): {
+    app: ReturnType<typeof render>
+    stdin: PassThrough
+    stdout: Capture
+  } {
+    const stdin = fakeStdin()
+    const stdout = new Capture()
+    const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+      stdout: stdout as unknown as NodeJS.WritableStream,
+      stdin: stdin as unknown as NodeJS.ReadableStream,
+      stderr: new Capture() as unknown as NodeJS.WritableStream,
+      exitOnCtrlC: false,
+      interactive: false,
+      patchConsole: false,
+    })
+    return { app, stdin, stdout }
+  }
+
+  it('runs /context from the bridge report when session/context is advertised', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle',
+      inFlight: false,
+      sessionId: 'sess-ctx',
+      bridgeMethods: ['session/context'],
+      route: { provider: 'live', model: 'live-model' },
+      contextWindow: 1000,
+      usage: { inputTokens: 1, outputTokens: 1 },
+    }))
+    const infos = captureInfo(controller)
+    const { requests, notices } = attachHost(controller, async () => ({
+      sessionId: 'sess-ctx',
+      model: { provider: 'deepseek', id: 'chat', name: 'Chat Large' },
+      contextWindow: 4000,
+      tokens: {
+        prompt: 650, fresh: 500, cached: 100, output: 20, requests: 2,
+        cacheHitPercent: 15, percentOfWindow: 16,
+      },
+      messages: 12,
+      turns: 3,
+      tools: { count: 5, names: ['read'] },
+      instructions: { count: 1 },
+      skills: { count: 2 },
+      mcp: { servers: 1, connected: 1, tools: 3 },
+    }))
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/context')
+    app.unmount()
+    await tick()
+    expect(requests).toEqual([{ method: 'session/context', params: { sessionId: 'sess-ctx' } }])
+    expect(notices).toEqual([])
+    const out = infos.map(infoText).join('\n')
+    expect(out).toContain('Model')
+    expect(out).toContain('deepseek/chat · Chat Large')
+    expect(out).toContain('650 / 4,000 (16%)')
+    expect(out).toContain('Messages')
+    expect(out).toContain('Turns')
+    expect(out).toContain('5 tools registered · read')
+    expect(out).toContain('1 file loaded')
+    expect(out).toContain('2 skills loaded')
+    expect(out).toContain('1 server · 1 connected · 3 tools')
+  })
+
+  it('runs /context from live telemetry when the capability is absent', async () => {
+    const { controller } = fakeController(baseState([
+      { id: 1, kind: 'user', text: 'q' },
+      { id: 2, kind: 'assistant', text: 'a' },
+      { id: 3, kind: 'tool-call', callId: 'c1', name: 'read', args: '', startedAt: 1 },
+      { id: 4, kind: 'tool-call', callId: 'c2', name: 'grep', args: '', startedAt: 2 },
+      { id: 5, kind: 'turn-end', outcome: 'done' },
+    ], {
+      status: 'idle',
+      inFlight: false,
+      bridgeMethods: ['session/list'],
+      route: { provider: 'flare', model: 'local-model' },
+      contextWindow: 2000,
+      usage: { inputTokens: 100, cacheReadTokens: 50, outputTokens: 10 },
+    }))
+    const infos = captureInfo(controller)
+    const { requests } = attachHost(controller, async () => ({ model: { provider: 'should-not-be-called' } }))
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/context')
+    app.unmount()
+    await tick()
+    expect(requests).toEqual([])
+    const out = infos.map(infoText).join('\n')
+    expect(out).toContain('flare/local-model')
+    expect(out).toContain('150 / 2,000 (8%) · 1,850 remaining')
+    expect(out).toContain('Messages')
+    expect(out).toContain('Turns')
+    expect(out).toContain('2 tools seen · read, grep')
+    expect(out).not.toContain('Instructions')
+    expect(out).not.toContain('Skills')
+    expect(out).not.toContain('MCP')
+  })
+
+  it('falls back to live telemetry when session/context rejects or no host is attached', async () => {
+    const { controller } = fakeController(baseState([{ id: 1, kind: 'user', text: 'q' }], {
+      status: 'idle',
+      inFlight: false,
+      bridgeMethods: ['session/context'],
+      route: { provider: 'flare', model: 'live-model' },
+      contextWindow: 1000,
+      usage: { inputTokens: 100, outputTokens: 10 },
+    }))
+    const infos = captureInfo(controller)
+    const { requests } = attachHost(controller, async () => { throw new Error('bridge down') })
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/context')
+    app.unmount()
+    await tick()
+    expect(requests).toHaveLength(1)
+    const failedOut = infos.map(infoText).join('\n')
+    expect(failedOut).toContain('flare/live-model')
+    expect(failedOut).toContain('100 / 1,000 (10%) · 900 remaining')
+
+    // No profileHost attached at all: the App guard still falls back to live telemetry.
+    const bare = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      bridgeMethods: ['session/context'],
+      route: { provider: 'flare', model: 'bare-model' },
+      items: [{ id: 1, kind: 'user', text: 'q' }],
+    }))
+    const bareInfos = captureInfo(bare.controller)
+    const mounted = mountCommand(bare.controller)
+    await tick()
+    await runSlash(mounted.stdin, '/context')
+    mounted.app.unmount()
+    await tick()
+    const bareOut = bareInfos.map(infoText).join('\n')
+    expect(bareOut).toContain('flare/bare-model')
+    expect(bareOut).toContain('no request yet')
+  })
+
+  it('renders /skills and /mcp cards through the DST profile', async () => {
+    const { controller } = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      sessionId: 'sess-eco',
+      bridgeMethods: ['dst/skills', 'dst/mcp'],
+      profile: 'dst',
+      target: 'dst',
+      profileExtension: dstProfile,
+    }))
+    ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+    const infos = captureInfo(controller)
+    const { requests, notices } = attachHost(controller, async (method) => (
+      method === 'dst/skills'
+        ? {
+          skills: [
+            { name: 'deploy', description: 'Ship production', source: 'project-dsh' },
+            { name: 'review', description: 'Audit code', source: 'user-agents' },
+          ],
+        }
+        : {
+          servers: [{
+            name: 'fs',
+            status: 'connected',
+            transport: 'stdio',
+            toolCount: 2,
+            tools: ['read', 'write'],
+          }],
+        }
+    ))
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/skills deploy')
+    await runSlash(stdin, '/mcp')
+    app.unmount()
+    await tick()
+    expect(requests).toEqual([
+      { method: 'dst/skills', params: { sessionId: 'sess-eco' } },
+      { method: 'dst/mcp', params: { sessionId: 'sess-eco' } },
+    ])
+    expect(notices).toEqual([])
+    expect(infos).toHaveLength(2)
+    const skillsOut = infoText(infos[0])
+    expect(skillsOut).toContain('Skills (1 of 2 · deploy)')
+    expect(skillsOut).toContain('deploy · project-dsh')
+    expect(skillsOut).toContain('Ship production')
+    expect(skillsOut).not.toContain('review')
+    const mcpOut = infoText(infos[1])
+    expect(mcpOut).toContain('MCP servers (1)')
+    expect(mcpOut).toContain('fs · connected · 2 tools · stdio')
+    expect(mcpOut).toContain('tools: read, write')
+  })
+
+  it('warns for /skills and /mcp when the bridge does not advertise their capabilities', async () => {
+    const { controller } = fakeController(baseState([], {
+      status: 'idle',
+      inFlight: false,
+      sessionId: 'sess-eco',
+      bridgeMethods: ['session/cancel'],
+      profile: 'dst',
+      target: 'dst',
+      profileExtension: dstProfile,
+    }))
+    ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+    const infos = captureInfo(controller)
+    const { requests, notices } = attachHost(controller, async () => ({}))
+    const { app, stdin } = mountCommand(controller)
+    await tick()
+    await runSlash(stdin, '/skills')
+    await runSlash(stdin, '/mcp')
+    app.unmount()
+    await tick()
+    expect(requests).toEqual([])
+    expect(infos).toEqual([])
+    expect(notices).toHaveLength(2)
+    expect(notices.every(notice => notice.style === 'warn')).toBe(true)
+    expect(notices[0]?.text).toContain('skills')
+    expect(notices[1]?.text).toContain('mcp')
+  })
+
+  it('hides /skills from the slash menu until the bridge advertises dst/skills', async () => {
+    const mounted = (bridgeMethods: string[]): { app: ReturnType<typeof render>; stdin: PassThrough; stdout: Capture } => {
+      const { controller } = fakeController(baseState([], {
+        status: 'idle', inFlight: false, profile: 'dst', target: 'dst', profileExtension: dstProfile, bridgeMethods,
+      }))
+      ;(controller as unknown as { profile?: unknown }).profile = dstProfile
+      const stdin = fakeStdin()
+      const stdout = new Capture()
+      const app = render(React.createElement(App, { controller, targetName: 'test', fullscreen: false }), {
+        stdout: stdout as unknown as NodeJS.WritableStream,
+        stdin: stdin as unknown as NodeJS.ReadableStream,
+        stderr: new Capture() as unknown as NodeJS.WritableStream,
+        exitOnCtrlC: false,
+        interactive: false,
+        patchConsole: false,
+      })
+      return { app, stdin, stdout }
+    }
+    const shown = mounted(['dst/skills'])
+    await tick()
+    shown.stdin.write('/sk')
+    await tick()
+    shown.app.unmount()
+    await tick()
+    const shownFrame = shown.stdout.text()
+    expect(shownFrame).toContain('/skills')
+    expect(shownFrame).toContain('list loaded skills')
+
+    const hidden = mounted(['session/cancel'])
+    await tick()
+    hidden.stdin.write('/sk')
+    await tick()
+    hidden.app.unmount()
+    await tick()
+    const hiddenFrame = hidden.stdout.text()
+    expect(hiddenFrame).not.toContain('/skills')
+  })
+})

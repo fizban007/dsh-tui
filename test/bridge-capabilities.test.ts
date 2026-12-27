@@ -18,6 +18,7 @@ const ALWAYS_AVAILABLE = [
   'session/list',
   'session/set-config',
   'session/history',
+  'session/context',
   'llm/catalog',
   'llm/model',
 ]
@@ -42,6 +43,8 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   flareAnswerFormat: [],
   subagents: [],
   agents: [],
+  skills: ['dst/skills'],
+  mcpManager: ['dst/mcp'],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -56,6 +59,8 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   flareAnswerFormat: [],
   subagents: ['dsh-tui/subagent-progress'],
   agents: [],
+  skills: [],
+  mcpManager: [],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -66,6 +71,7 @@ const ALL_METHODS = [
   'session/list',
   'session/set-config',
   'session/history',
+  'session/context',
   'session/fork',
   'llm/catalog',
   'llm/model',
@@ -75,6 +81,8 @@ const ALL_METHODS = [
   'preset/select',
   'dst/btw',
   'dst/btw-cancel',
+  'dst/skills',
+  'dst/mcp',
   'flare/allow-session',
   'flare/btw',
   'flare/btw-cancel',
@@ -102,6 +110,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareAnswerFormat: false,
       subagents: false,
       agents: false,
+      skills: false,
+      mcpManager: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -136,9 +146,11 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareAnswerFormat: true,
       subagents: true,
       agents: true,
+      skills: true,
+      mcpManager: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(22)
+    expect(advertisedMethods(all)).toHaveLength(25)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -208,6 +220,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       'session/list',
       'session/set-config',
       'session/history',
+      'session/context',
       'session/fork',
       'llm/catalog',
       'llm/model',
@@ -252,7 +265,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(bridgeCapabilities({
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
-      subagents: false, agents: false,
+      subagents: false, agents: false, skills: false, mcpManager: false,
     })).toEqual({ version: PROTOCOL_VERSION, methods: ALWAYS_AVAILABLE, notifications: ['dsh-tui/stream'] })
     // A Flare profile (everything the Flare provider needs — including its agent plugin,
     // which is what adds `runBtw` / `cancelBtw` — no subagent runner and no ephemeral-agent
@@ -268,6 +281,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareAnswerFormat: true,
       subagents: false,
       agents: false,
+      skills: false,
+      mcpManager: false,
     })
     expect(flareProfile).toEqual({
       version: PROTOCOL_VERSION,
@@ -290,16 +305,21 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: false,
       subagents: true,
       agents: true,
+      skills: true,
+      mcpManager: false,
     })
     expect(dstProfile).toEqual({
       version: PROTOCOL_VERSION,
       methods: advertisedMethods({
         sessionData: true, permissionPresets: true, agentPresets: true, subagents: true, agents: true,
+        skills: true, mcpManager: false,
       }),
       notifications: ['dsh-tui/stream', 'dsh-tui/subagent-progress'],
     })
     expect(dstProfile.methods).toContain('dst/btw')
     expect(dstProfile.methods).toContain('dst/btw-cancel')
+    expect(dstProfile.methods).toContain('dst/skills')
+    expect(dstProfile.methods).not.toContain('dst/mcp')
     expect(dstProfile.methods).not.toContain('flare/btw')
   })
 
@@ -323,12 +343,15 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // fail, so neither is offered.
     const providerOnly: BridgeServiceAvailability = {
       sessionData: true, permissionPresets: true, agentPresets: true, flare: true,
+      skills: false, mcpManager: false,
     }
     const methods = advertisedMethods(providerOnly)
     expect(methods).toEqual(expect.arrayContaining(['flare/allow-session', 'flare/discover-servers', 'flare/set-endpoint']))
     expect(methods).not.toContain('flare/btw')
     expect(methods).not.toContain('flare/btw-cancel')
     expect(methods).not.toContain('flare/interrupt-tool')
+    expect(methods).not.toContain('dst/skills')
+    expect(methods).not.toContain('dst/mcp')
     // The provider's own notification streams still exist: they relay the provider, not the
     // agent plugin.
     expect(advertisedNotifications(providerOnly)).toEqual([
@@ -410,6 +433,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: full,
       subagents: {},
       agents: { createFromData() {} },
+      skills: { list() {} },
+      mcpManager: { list() {} },
     }))
     expect(everything).toEqual({
       sessionData: true,
@@ -422,6 +447,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareAnswerFormat: true,
       subagents: true,
       agents: true,
+      skills: true,
+      mcpManager: true,
     })
     expect(probeServiceAvailability(lookup({
       sessionData: {},
@@ -429,6 +456,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agentPresets: { select: 'no' },
       subagents: {},
       agents: {},
+      skills: {},
+      mcpManager: {},
     }))).toEqual({
       sessionData: false,
       permissionPresets: false,
@@ -440,6 +469,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareAnswerFormat: false,
       subagents: true,
       agents: false,
+      skills: false,
+      mcpManager: false,
     })
   })
 
@@ -486,5 +517,64 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // The old inline `flare !== undefined`-only probe is gone: nothing in the plugin reads
     // the flare service as a bare presence check for the verbs.
     expect(body?.[1]).not.toContain('flare !== undefined')
+  })
+
+  it('advertises session/context unconditionally and in declaration order', () => {
+    for (const availability of [
+      {},
+      { sessionData: true },
+      { flare: true },
+      { skills: false, mcpManager: false },
+    ] as BridgeServiceAvailability[]) {
+      expect(advertisedMethods(availability), JSON.stringify(availability)).toContain('session/context')
+    }
+    const ordered = advertisedMethods({
+      sessionData: true, agents: true, skills: true, mcpManager: true, flare: true,
+    })
+    expect(ordered.indexOf('session/context')).toBe(ordered.indexOf('session/history') + 1)
+    expect(ordered.indexOf('session/context')).toBeLessThan(ordered.indexOf('session/fork'))
+    expect(ordered.indexOf('dst/skills')).toBe(ordered.indexOf('dst/btw-cancel') + 1)
+    expect(ordered.indexOf('dst/mcp')).toBe(ordered.indexOf('dst/skills') + 1)
+    expect(ordered.indexOf('dst/mcp')).toBeLessThan(ordered.indexOf('flare/allow-session'))
+  })
+
+  it('gates dst/skills and dst/mcp on the usable skills and mcpManager services', () => {
+    // Pure capability table: each verb needs its own service, never its sibling.
+    const skillsOnly = advertisedMethods({ skills: true })
+    expect(skillsOnly).toContain('dst/skills')
+    expect(skillsOnly).not.toContain('dst/mcp')
+    const mcpOnly = advertisedMethods({ mcpManager: true })
+    expect(mcpOnly).toContain('dst/mcp')
+    expect(mcpOnly).not.toContain('dst/skills')
+    // A flag without a mounted service cannot advertise either verb.
+    expect(advertisedMethods({})).not.toContain('dst/skills')
+    expect(advertisedMethods({})).not.toContain('dst/mcp')
+    expect(advertisedMethods({ flare: true })).not.toContain('dst/skills')
+    expect(advertisedMethods({ flare: true })).not.toContain('dst/mcp')
+    // Probe: `skills` is usable with list or snapshot; `mcpManager` with list.
+    const lookup = (services: Record<string, unknown>) =>
+      (name: string): unknown => services[name]
+    expect(probeServiceAvailability(lookup({ skills: { list() {} } }))).toMatchObject({
+      skills: true, mcpManager: false,
+    })
+    expect(probeServiceAvailability(lookup({ skills: { snapshot() {} } })).skills).toBe(true)
+    expect(probeServiceAvailability(lookup({ skills: { list: 'yes', snapshot: 1 } })).skills).toBe(false)
+    expect(probeServiceAvailability(lookup({ mcpManager: { list() {} } }))).toMatchObject({
+      skills: false, mcpManager: true,
+    })
+    expect(probeServiceAvailability(lookup({ mcpManager: { list: 'yes' } })).mcpManager).toBe(false)
+    const absent = probeServiceAvailability(() => undefined)
+    expect(absent.skills).toBe(false)
+    expect(absent.mcpManager).toBe(false)
+    expect(advertisedMethods(absent)).not.toContain('dst/skills')
+    expect(advertisedMethods(absent)).not.toContain('dst/mcp')
+    // Probed services feed the advertised verbs directly.
+    const probed = probeServiceAvailability(lookup({
+      skills: { list() {} },
+      mcpManager: { list() {} },
+      flare: { allowSession() {} },
+    }))
+    expect(advertisedMethods(probed)).toEqual(expect.arrayContaining(['dst/skills', 'dst/mcp']))
+    expect(advertisedMethods(probed)).not.toContain('dst/btw')
   })
 })

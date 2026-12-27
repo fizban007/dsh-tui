@@ -26,8 +26,10 @@
  * An entry may also need several services at once (`needs: [...]`), and it is advertised
  * only when every one of them is present: the DST `/btw` verbs fork a transcript through
  * `sessionData` and start the ephemeral child through `agents`, so neither service alone
- * is enough to serve them. The same per-function honesty applies to the Flare side
- * questions: the side-question verbs are served by the agent plugin mounted on the
+ * is enough to serve them. The DST ecosystem lists are read-only views of optional
+ * services (`skills`, `mcpManager`), so each verb is advertised only when its backing
+ * service exposes the list API the handler reads. The same per-function honesty applies
+ * to the Flare side questions: the side-question verbs are served by the agent plugin mounted on the
  * provider service (`flare.runBtw` / `flare.cancelBtw`), so a provider-only profile
  * (`llm-flare` without `flare-agent`) advertises `flare/allow-session`,
  * `flare/discover-servers` and `flare/set-endpoint` but neither `flare/btw` nor
@@ -64,6 +66,8 @@ export type BridgeServiceName =
   | 'flareAnswerFormat'
   | 'subagents'
   | 'agents'
+  | 'skills'
+  | 'mcpManager'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -101,6 +105,10 @@ export interface BridgeServiceAvailability {
    * the one probe that says an ephemeral child agent can be spun up at all.
    */
   agents?: boolean
+  /** The profile mounts the DSH skill registry (`@deepseek-ai/dsh-skill` provides `skills`). */
+  skills?: boolean
+  /** The profile mounts the DSH MCP server manager (`@deepseek-ai/dsh-mcp-manager` provides `mcpManager`). */
+  mcpManager?: boolean
 }
 
 /** One advertised entry and the services it needs (if any). */
@@ -126,6 +134,9 @@ const METHODS: readonly MethodEntry[] = [
   { method: BRIDGE_METHODS.sessionList },
   { method: BRIDGE_METHODS.sessionSetConfig },
   { method: BRIDGE_METHODS.sessionHistory },
+  // Generic active-session context breakdown: works on any profile (optional ecosystem
+  // summaries appear only when their services are mounted inside the handler).
+  { method: BRIDGE_METHODS.sessionContext },
   // Needs `sessionData` (`dsh-session-data`): forks a stored session into a seeded
   // child. Unadvertised when the profile does not mount it, so the TUI's capability
   // check refuses `/fork` and `/rewind` before `/rewind` touches the checkpoint store.
@@ -145,6 +156,11 @@ const METHODS: readonly MethodEntry[] = [
   // touches the subagent runner, so `subagents` gates only the progress stream below.
   { method: 'dst/btw', needs: ['sessionData', 'agents'] },
   { method: 'dst/btw-cancel', needs: ['sessionData', 'agents'] },
+  // Read-only DSH ecosystem visibility: each verb is served directly by its optional
+  // service (`ctx.skills` / `ctx.mcpManager`), so a bare or Flare profile without the
+  // service advertises neither.
+  { method: 'dst/skills', needs: 'skills' },
+  { method: 'dst/mcp', needs: 'mcpManager' },
   { method: 'flare/allow-session', needs: 'flare' },
   // The Flare side-question verbs are served by the Flare agent plugin mounted on the
   // provider service (`flare.runBtw` / `flare.cancelBtw`): a provider-only profile (no
@@ -270,7 +286,9 @@ function hasFunction(service: unknown, name: string): boolean {
  * advertised when the verb would actually work: `sessionData` needs `open`,
  * `permissionPresets` needs `catalog`, `agents` needs `createFromData`, and the two Flare
  * side-question verbs need the `runBtw` / `cancelBtw` functions the Flare agent plugin adds
- * to the provider service — a provider-only profile mounts `flare` without them.
+ * to the provider service — a provider-only profile mounts `flare` without them. The
+ * ecosystem listings probe the real `skills` (`list`/`snapshot`) and `mcpManager` (`list`)
+ * services in both 0.3.x and 0.4.x.
  */
 export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability {
   const sessionData = serviceOf('sessionData')
@@ -278,6 +296,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const agentPresets = serviceOf('agentPresets')
   const flare = serviceOf('flare')
   const agents = serviceOf('agents')
+  const skills = serviceOf('skills')
+  const mcpManager = serviceOf('mcpManager')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
     permissionPresets: permissionPresets !== undefined && hasFunction(permissionPresets, 'catalog'),
@@ -292,5 +312,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
     subagents: serviceOf('subagents') !== undefined,
     agents: agents !== undefined && hasFunction(agents, 'createFromData'),
+    skills: skills !== undefined && (hasFunction(skills, 'list') || hasFunction(skills, 'snapshot')),
+    mcpManager: mcpManager !== undefined && hasFunction(mcpManager, 'list'),
   }
 }

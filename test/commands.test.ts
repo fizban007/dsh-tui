@@ -104,8 +104,11 @@ describe('slash commands', () => {
     expect(isNativeCommand('/config')).toBe(false)
     // Both are reachable from the slash menu on their own prefixes.
     expect(menuMatches('/the').map(command => command.name)).toEqual(['/theme'])
-    expect(menuMatches('/con').map(command => command.name)).toEqual(['/config'])
+    expect(menuMatches('/con').map(command => command.name)).toEqual(['/context', '/config'])
     expect(shownCommands().some(command => command.name === '/config')).toBe(true)
+    expect(shownCommands().some(command => command.name === '/context')).toBe(true)
+    expect(resolveCommand('/context')?.group).toBe('Session')
+    expect(resolveCommand('/context')?.kind).toBe('local')
   })
   it('offers /diff in the Session group', () => {
     const session = commandGroups().find(group => group.group === 'Session')
@@ -124,8 +127,8 @@ describe('slash commands', () => {
     expect(resolveCommand('/export')?.kind).toBe('local')
     expect(resolveCommand('/export')?.about).toContain('/export [path]')
     expect(isNativeCommand('/export')).toBe(false)
-    // `/ex` matches nothing else, so the export command is the whole menu.
-    expect(menuMatches('/ex').map(command => command.name)).toEqual(['/export'])
+    // `/ex` matches `/export` and the inside match in `/context`.
+    expect(menuMatches('/ex').map(command => command.name)).toEqual(['/export', '/context'])
     expect(shownCommands().some(command => command.name === '/export')).toBe(true)
   })
   it('gates /preset on the preset/list capability when capabilities are known', () => {

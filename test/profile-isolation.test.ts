@@ -59,16 +59,24 @@ describe('profile resolution (capability first, never the name alone)', () => {
 })
 
 describe('dst profile: no Flare surface', () => {
-  it('owns /btw and /todos and never exposes Flare-only /servers', () => {
+  it('owns /btw, /todos, /skills and /mcp and never exposes Flare-only /servers', () => {
     expect(dstProfile.id).toBe('dst')
-    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/btw', '/todos'])
+    expect(dstProfile.commands?.map(command => command.name)).toEqual(['/btw', '/todos', '/skills', '/mcp'])
     expect(dstProfile.shortcutOverrides).toEqual({ esc: 'stop the model or /btw' })
     expect(menuMatches('/bt', undefined, dstProfile.commands).map(command => command.name)).toContain('/btw')
     expect(menuMatches('/ser', undefined, dstProfile.commands)).toEqual([])
     const names = shownCommands(undefined, dstProfile.commands, ['session/cancel', 'preset/list']).map(c => c.name)
     expect(names).toContain('/btw')
     expect(names).toContain('/todos')
+    expect(names).not.toContain('/skills')
+    expect(names).not.toContain('/mcp')
     expect(names).not.toContain('/servers')
+    const withEcosystem = shownCommands(undefined, dstProfile.commands, ['dst/skills', 'dst/mcp']).map(c => c.name)
+    expect(withEcosystem).toEqual(expect.arrayContaining(['/skills', '/mcp']))
+    // Unknown capabilities hide nothing, including the old profile command list check.
+    expect(shownCommands(undefined, dstProfile.commands).map(c => c.name)).toEqual(
+      expect.arrayContaining(['/todos', '/skills', '/mcp']),
+    )
   })
 
   it('shows the /btw busy placeholder and esc wording while keeping the core default neutral', () => {
@@ -416,6 +424,7 @@ describe('core isolation: the core never knows Flare', () => {
     'core/commands.ts',
     'core/tools.ts',
     'core/bridge-contract.ts',
+    'core/context.ts',
     'core/session.ts',
     'core/export.ts',
   ]
