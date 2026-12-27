@@ -9,16 +9,19 @@
  * `GIT_NO_REPLACE_OBJECTS=1` and `GIT_TERMINAL_PROMPT=0`, and applies the fixed
  * `BASE_NEUTRAL_CONFIG` overrides (`core.fsmonitor=false`, `diff.external=`,
  * `core.pager=cat`, `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) through
- * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff` and `--no-textconv` on top,
- * so a repository cannot run an external diff driver, textconv, fsmonitor, pager, or hook
- * through `.git/config` or `.gitattributes`. A narrow repo-local filter guard (shared
+ * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff`, `--no-textconv`,
+ * `--ignore-submodules=dirty` and `--submodule=short` on top, so a repository cannot run an
+ * external diff driver, textconv, fsmonitor, pager, or hook through `.git/config` or
+ * `.gitattributes`, and a moved `160000` gitlink never descends into the nested repo even
+ * when local `diff.submodule = diff` is configured. A narrow repo-local filter guard (shared
  * with snapshots/restores) rejects `local`/`worktree`-scope `filter.*` commands — including
  * `include.path` entries — outside `filter.<name>.required` and exact stock `git-lfs`
  * clean/smudge/filter-process commands, rejects `lfs.extension.*`/`lfs.customtransfer.*`/
  * `*.standalonetransferagent`, and recursively inspects checked-out `160000` gitlinks for
  * the same keys, while trusted `global`/`system` `git lfs` config is allowed. The diff calls
- * pass `--ignore-submodules=dirty` so a moved submodule commit is still shown without
- * invoking nested working-tree filters.
+ * pass `--ignore-submodules=dirty` and `--submodule=short` so a moved submodule commit is
+ * still shown in the short `-Subproject commit`/`+Subproject commit` form without invoking
+ * nested working-tree filters or descending into the nested repository.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
  * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
  * missing `git`, a directory that is not a repository, or a failing command all come
@@ -289,8 +292,10 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
   // command-scope config are scrubbed, and the fixed `BASE_NEUTRAL_CONFIG` overrides
   // (`core.fsmonitor=false`, `diff.external=`, `core.pager=cat`,
   // `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) are carried through
-  // `GIT_CONFIG_COUNT`. The diff calls below add `--no-ext-diff --no-textconv`, so
-  // neither `.git/config` external drivers nor `.gitattributes` textconv commands run.
+  // `GIT_CONFIG_COUNT`. The diff calls below add `--no-ext-diff --no-textconv
+  // --ignore-submodules=dirty --submodule=short`, so neither `.git/config` external drivers
+  // nor `.gitattributes` textconv commands run and a moved gitlink never descends into the
+  // nested repo.
   const env = withGitCeilingForCwd(cwd, await neutralGitEnv(cwd, cleanGitEnv(), { timeoutMs: GIT_TIMEOUT_MS }))
   const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], GIT_SMALL_MAX_BYTES, env)
   if (!root.ok) {
@@ -317,11 +322,14 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
   // `--no-ext-diff` disables an external diff driver from `.git/config` or
   // `GIT_EXTERNAL_DIFF` (`diff.external=` in `BASE_NEUTRAL_CONFIG` also clears the
   // configured value), `--no-textconv` stops a `.gitattributes` `diff=<driver>` textconv
-  // command from running, and `--ignore-submodules=dirty` still reports moved submodule
-  // commit SHAs without recursing into nested working-tree filters.
-  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
+  // command from running, `--ignore-submodules=dirty` still reports moved submodule commit
+  // SHAs without recursing into nested working-tree filters, and `--submodule=short` forces
+  // the short `-Subproject commit`/`+Subproject commit` format instead of honouring a local
+  // `diff.submodule = diff`, whose nested `git diff` would not carry `--no-ext-diff` /
+  // `--no-textconv` and could run a nested `diff.<name>.command`.
+  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!staged.ok) return { ok: false, error: firstLine(staged.stderr) || 'git diff --cached failed' }
-  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
+  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!unstaged.ok) return { ok: false, error: firstLine(unstaged.stderr) || 'git diff failed' }
   const others = await runGit(repoRoot, ['ls-files', '--others', '--exclude-standard'], GIT_LISTING_MAX_BYTES, env)
   if (!others.ok) return { ok: false, error: firstLine(others.stderr) || 'git ls-files failed' }

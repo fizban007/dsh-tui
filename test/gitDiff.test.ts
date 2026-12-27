@@ -369,6 +369,54 @@ describe('readWorkingTreeDiff', () => {
     expect(res.files.some(file => file.path === 'sub' && file.unstaged)).toBe(true)
   })
 
+  it('uses short submodule diffs instead of a nested diff.e.command when diff.submodule=diff', async () => {
+    const repo = gitRepo()
+    const sub = join(repo, 'sub')
+    const driverDir = tempDir('dsh-tui-gitdiff-submodule-driver-')
+    const marker = join(driverDir, 'ran')
+    const driver = join(driverDir, 'nested-diff.sh')
+    writeFileSync(driver, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { encoding: 'utf8', mode: 0o755 })
+    chmodSync(driver, 0o755)
+
+    mkdirSync(sub, { recursive: true })
+    git(sub, 'init', '-q')
+    git(sub, 'config', 'user.email', 'test@example.invalid')
+    git(sub, 'config', 'user.name', 'Test')
+    // `.gitattributes` must be in the first commit so the nested diff reaches the external
+    // driver instead of aborting early on an unmatched attribute.
+    writeFileSync(join(sub, '.gitattributes'), '*.txt diff=e\n', 'utf8')
+    writeFileSync(join(sub, 'example.txt'), 'one\n', 'utf8')
+    git(sub, 'add', '-A')
+    git(sub, 'commit', '-qm', 'nested first')
+    const first = git(sub, 'rev-parse', 'HEAD')
+    git(sub, 'config', 'diff.e.command', driver)
+    writeFileSync(join(sub, 'example.txt'), 'two\n', 'utf8')
+    git(sub, 'add', '-A')
+    git(sub, 'commit', '-qm', 'nested second')
+    const second = git(sub, 'rev-parse', 'HEAD')
+    git(sub, 'checkout', '-q', first)
+    commitGitlink(repo, 'sub', first)
+    git(sub, 'checkout', '-q', second)
+    git(repo, 'config', 'diff.submodule', 'diff')
+
+    // Control: a plain diff with `diff.submodule = diff` descends into the nested repo and
+    // runs its configured external diff driver.
+    git(repo, 'diff')
+    expect(existsSync(marker)).toBe(true)
+    rmSync(marker, { force: true })
+
+    const unstaged = okDiff(await readWorkingTreeDiff(repo))
+    expect(unstaged.unstagedDiff).toContain(`-Subproject commit ${first}`)
+    expect(unstaged.unstagedDiff).toContain(`+Subproject commit ${second}`)
+    expect(existsSync(marker)).toBe(false)
+
+    git(repo, 'add', 'sub')
+    const staged = okDiff(await readWorkingTreeDiff(repo))
+    expect(staged.stagedDiff).toContain(`-Subproject commit ${first}`)
+    expect(staged.stagedDiff).toContain(`+Subproject commit ${second}`)
+    expect(existsSync(marker)).toBe(false)
+  })
+
   it('does not let an accidental $HOME/.git hijack a strict descendant scratch dir', async () => {
     const home = realpathSync(tempDir('dsh-tui-gitdiff-home-'))
     git(home, 'init', '-q')
