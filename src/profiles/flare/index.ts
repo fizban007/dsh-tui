@@ -11,6 +11,7 @@ import { APPROVAL_TRUNCATED_WARNING_TEXT, approvalWarningRow, escapePreviewContr
 import { duration, type Span } from '../../ui/text.js'
 import { btwCardMarkdown, isLiveBtwItem, runningBtw } from '../btw.js'
 import type { ApprovalCustomization, ProfileExtension, ToolEntry, ToolResultItem } from '../types.js'
+import { runCompactionCommand } from './compaction.js'
 import { btwLines, flareResultLines, statusTextFor, workerLaneLines } from './render.js'
 import { runServersCommand } from './servers.js'
 import {
@@ -413,6 +414,13 @@ export const flareProfile: ProfileExtension = {
   commands: [
     { name: '/btw', about: 'ask a read-only side question off the current turn (works while busy)', group: 'Conversation', kind: 'local' },
     { name: '/servers', about: 'browse discovered and saved Flare servers and switch live (/servers [<url>|rm <url>])', group: 'Setup', kind: 'local' },
+    {
+      name: '/compaction',
+      about: 'show or set the Flare compaction threshold (/compaction [0.50-0.95 | 50%-95%])',
+      group: 'Model',
+      kind: 'local',
+      requires: 'flare/set-compaction-threshold',
+    },
   ],
   shortcutOverrides: {
     esc: 'stop the model or /btw',
@@ -512,6 +520,10 @@ export const flareProfile: ProfileExtension = {
     }
     if (name === '/servers') {
       void runServersCommand(controller, args)
+      return true
+    }
+    if (name === '/compaction') {
+      void runCompactionCommand(controller, args)
       return true
     }
     return false

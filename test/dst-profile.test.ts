@@ -670,7 +670,7 @@ describe('dstProfile session state (live, replay, reset)', () => {
     expect(flareProfile.chrome?.footerBadges?.(stateWith({ permissionPreset: 'danger-full-access' }), 100)).toEqual([])
     expect(flareProfile.tools?.isLaneTool?.('scout')).toBe(true)
     expect(flareProfile.tools?.isLaneTool?.('subagent')).toBeFalsy()
-    expect(flareProfile.commands?.map(command => command.name)).toEqual(['/btw', '/servers'])
+    expect(flareProfile.commands?.map(command => command.name)).toEqual(['/btw', '/servers', '/compaction'])
     // Neither profile claims the other's notification channel.
     const { host } = fakeHost(stateWith())
     expect(flareProfile.onNotification?.('dsh-tui/subagent-progress', { childId: 'k', runId: 'r', phase: 'start' }, host)).toBe(false)

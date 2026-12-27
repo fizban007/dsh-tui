@@ -34,6 +34,7 @@ export const FLARE_METHODS = [
   'flare/discover-servers',
   'flare/interrupt-tool',
   'flare/set-answer-format',
+  'flare/set-compaction-threshold',
   'flare/set-endpoint',
 ] as const
 
@@ -54,6 +55,7 @@ export async function flareRequest(host: FlareBridgeHost, method: string, params
     case 'flare/discover-servers': return await discoverServers(host, params)
     case 'flare/interrupt-tool': return await interruptTool(host, params)
     case 'flare/set-answer-format': return await setAnswerFormat(host, params)
+    case 'flare/set-compaction-threshold': return await setCompactionThreshold(host, params)
     case 'flare/set-endpoint': return await setEndpoint(host, params)
     default: throw new Error(`unhandled flare method ${method}`)
   }
@@ -309,6 +311,54 @@ export function clearFlareSessionState(host: FlareBridgeHost, sessionId: string)
   } catch {
     /* session cleanup must never fail a close */
   }
+}
+
+/** Lowest accepted Flare compaction threshold (context-window fraction). */
+export const MIN_COMPACTION_THRESHOLD = 0.50
+/** Highest accepted Flare compaction threshold (context-window fraction). */
+export const MAX_COMPACTION_THRESHOLD = 0.95
+
+/**
+ * Validate one `flare/set-compaction-threshold` ratio at the bridge boundary: a finite
+ * number in [0.50, 0.95]. Strings, NaN, infinities and out-of-range values are refused
+ * fail-closed with a clear error naming the range.
+ */
+export function parseCompactionThreshold(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new TypeError(`compaction threshold must be a finite number in the 0.50–0.95 range (got ${JSON.stringify(raw)})`)
+  }
+  if (raw < MIN_COMPACTION_THRESHOLD || raw > MAX_COMPACTION_THRESHOLD) {
+    throw new RangeError(`compaction threshold must be in the 0.50–0.95 range (got ${raw})`)
+  }
+  return raw
+}
+
+/**
+ * `flare/set-compaction-threshold`: read or update the live Flare compaction threshold.
+ *
+ * Passing `{ threshold }` validates and applies the ratio, returning `{ threshold }`;
+ * passing no `threshold` reads the provider's current ratio and returns `{ threshold }`.
+ * Needs no provisioned session — the threshold is provider-wide.
+ */
+export async function setCompactionThreshold(host: FlareBridgeHost, params: any): Promise<any> {
+  const flare = host.flare()
+  const raw = params !== null && typeof params === 'object' ? params.threshold : undefined
+  if (raw === undefined) {
+    if (flare === undefined || typeof flare.getCompactionThreshold !== 'function') {
+      throw new Error('flare/set-compaction-threshold needs the flare provider in this profile')
+    }
+    const current = await flare.getCompactionThreshold()
+    if (typeof current !== 'number' || !Number.isFinite(current)) {
+      throw new Error('flare/set-compaction-threshold: the flare provider returned an invalid threshold')
+    }
+    return { threshold: current }
+  }
+  const threshold = parseCompactionThreshold(raw)
+  if (flare === undefined || typeof flare.setCompactionThreshold !== 'function') {
+    throw new Error('flare/set-compaction-threshold needs the flare provider in this profile')
+  }
+  const applied = await flare.setCompactionThreshold(threshold)
+  return { threshold: typeof applied === 'number' && Number.isFinite(applied) ? applied : threshold }
 }
 
 /**

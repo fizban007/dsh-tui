@@ -27,6 +27,7 @@ function initialState(): UiStoreState {
       banner: 'full',
       density: 'comfortable',
       footer: 'full',
+      timestamps: false,
       notify: 'auto',
     },
   }

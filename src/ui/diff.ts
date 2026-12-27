@@ -187,26 +187,49 @@ function tokenOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
  * pairing below it; very large blocks and lines too different from each other simply go
  * unpaired and keep the plain whole-line tint.
  */
-export function pairDiffBlock(
-  deletes: readonly string[],
-  adds: readonly string[],
-): { delSegments: Map<number, DiffSegment[]>; addSegments: Map<number, DiffSegment[]> } {
+interface DiffLinePair {
+  delIndex?: number
+  addIndex?: number
+}
+
+interface DiffBlockAlignment {
+  delSegments: Map<number, DiffSegment[]>
+  addSegments: Map<number, DiffSegment[]>
+  /** Monotonic display pairing for side-by-side rows: each line appears in exactly one pair. */
+  pairs: DiffLinePair[]
+}
+
+function alignDiffBlock(deletes: readonly string[], adds: readonly string[]): DiffBlockAlignment {
   const delSegments = new Map<number, DiffSegment[]>()
   const addSegments = new Map<number, DiffSegment[]>()
+  const pairs: DiffLinePair[] = []
   const record = (delIndex: number, addIndex: number): void => {
     const diff = computeWordDiff(deletes[delIndex] ?? '', adds[addIndex] ?? '')
     if (diff === undefined) return
     delSegments.set(delIndex, diff.oldSegments)
     addSegments.set(addIndex, diff.newSegments)
   }
-  if (deletes.length === 0 || adds.length === 0) return { delSegments, addSegments }
+  if (deletes.length === 0 || adds.length === 0) {
+    for (let at = 0; at < deletes.length; at += 1) pairs.push({ delIndex: at })
+    for (let at = 0; at < adds.length; at += 1) pairs.push({ addIndex: at })
+    return { delSegments, addSegments, pairs }
+  }
   if (deletes.length === adds.length) {
-    for (let at = 0; at < deletes.length; at += 1) record(at, at)
-    return { delSegments, addSegments }
+    for (let at = 0; at < deletes.length; at += 1) {
+      record(at, at)
+      pairs.push({ delIndex: at, addIndex: at })
+    }
+    return { delSegments, addSegments, pairs }
   }
   if (deletes.length * adds.length > PAIR_BLOCK_LIMIT) {
-    for (let at = 0; at < Math.min(deletes.length, adds.length); at += 1) record(at, at)
-    return { delSegments, addSegments }
+    const paired = Math.min(deletes.length, adds.length)
+    for (let at = 0; at < paired; at += 1) {
+      record(at, at)
+      pairs.push({ delIndex: at, addIndex: at })
+    }
+    for (let at = paired; at < deletes.length; at += 1) pairs.push({ delIndex: at })
+    for (let at = paired; at < adds.length; at += 1) pairs.push({ addIndex: at })
+    return { delSegments, addSegments, pairs }
   }
 
   const delSets = deletes.map(lineTokens)
@@ -239,13 +262,35 @@ export function pairDiffBlock(
     const here = best[i * stride + j] ?? 0
     if (overlap >= PAIR_MIN_SCORE && here >= paired - 1e-9 && here <= paired + 1e-9) {
       record(i, j)
+      pairs.push({ delIndex: i, addIndex: j })
       i += 1
       j += 1
       continue
     }
-    if (here <= (best[(i + 1) * stride + j] ?? 0) + 1e-9) i += 1
-    else j += 1
+    if (here <= (best[(i + 1) * stride + j] ?? 0) + 1e-9) {
+      pairs.push({ delIndex: i })
+      i += 1
+    } else {
+      pairs.push({ addIndex: j })
+      j += 1
+    }
   }
+  while (i < rows) {
+    pairs.push({ delIndex: i })
+    i += 1
+  }
+  while (j < cols) {
+    pairs.push({ addIndex: j })
+    j += 1
+  }
+  return { delSegments, addSegments, pairs }
+}
+
+export function pairDiffBlock(
+  deletes: readonly string[],
+  adds: readonly string[],
+): { delSegments: Map<number, DiffSegment[]>; addSegments: Map<number, DiffSegment[]> } {
+  const { delSegments, addSegments } = alignDiffBlock(deletes, adds)
   return { delSegments, addSegments }
 }
 
@@ -402,6 +447,234 @@ export function renderUnifiedDiff(
   return rows
 }
 
+// ---- wide side-by-side diff layout -------------------------------------------------------- //
+
+/** The `/diff` overlay's layout modes: unified (default) or wide side-by-side. */
+export type DiffLayout = 'unified' | 'split'
+
+/** Alias for {@link DiffLayout} matching the overlay state's `view` wording. */
+export type DiffView = DiffLayout
+
+/** Minimum terminal width for the side-by-side split layout; narrower falls back to unified. */
+export const DIFF_SPLIT_MIN_WIDTH = 140
+
+/** Normalize the optional layout argument accepted by the overlay helpers. */
+export function normalizeDiffLayout(input: unknown): DiffLayout {
+  if (input === 'split') return 'split'
+  if (input !== null && typeof input === 'object') {
+    const record = input as { layout?: unknown; view?: unknown }
+    if (record.layout === 'split' || record.view === 'split') return 'split'
+  }
+  return 'unified'
+}
+
+/** Whether the side-by-side layout is active at this width (split requested AND width >= 140). */
+export function splitDiffActive(layout: DiffLayout, width: number): boolean {
+  return layout === 'split' && overlayWidth(width) >= DIFF_SPLIT_MIN_WIDTH
+}
+
+/**
+ * Render one unified diff string as side-by-side terminal rows when the overlay has room
+ * (width >= {@link DIFF_SPLIT_MIN_WIDTH}); narrower widths gracefully fall back to
+ * {@link renderUnifiedDiff}. Each hunk keeps its full-width file/hunk headers; change
+ * blocks pair old/deletions on the left and new/additions on the right around a `│`
+ * divider, with context rows shown on both sides, old/new line-number gutters, and the
+ * same intra-line word-diff highlights the unified layout uses. Every row is sanitized,
+ * padded to exactly `width` cells and one terminal row tall.
+ */
+export function renderSplitDiff(
+  diff: string,
+  width: number,
+  opts: { indent?: string; target?: ClickTarget } = {},
+): RenderedLine[] {
+  const w = overlayWidth(width)
+  if (w < DIFF_SPLIT_MIN_WIDTH) return renderUnifiedDiff(diff, width, opts)
+  const indent = opts.indent ?? DEFAULT_INDENT
+  const indentWidth = cellWidth(indent)
+  const divider = ' │ '
+  const dividerWidth = cellWidth(divider)
+  const totalWidth = w
+  const columnsWidth = Math.max(8, totalWidth - indentWidth - dividerWidth)
+  const leftWidth = Math.floor(columnsWidth / 2)
+  const rightWidth = columnsWidth - leftWidth
+  const rawLines = diff.split('\n')
+  const hunkPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+  let maxLine = 1
+  for (const raw of rawLines) {
+    const match = hunkPattern.exec(raw)
+    if (match === null) continue
+    const oldCount = match[2] === undefined ? 1 : Math.max(0, Number(match[2]))
+    const newCount = match[4] === undefined ? 1 : Math.max(0, Number(match[4]))
+    maxLine = Math.max(
+      maxLine,
+      Number(match[1]) + Math.max(0, oldCount - 1),
+      Number(match[3]) + Math.max(0, newCount - 1),
+    )
+  }
+  const numW = Math.max(3, String(Number.isFinite(maxLine) ? maxLine : 1).length)
+  const gutterWidth = numW + 3
+  const leftTextWidth = Math.max(1, leftWidth - gutterWidth)
+  const rightTextWidth = Math.max(1, rightWidth - gutterWidth)
+  const indentSpan: Span = {
+    text: indent,
+    ...(indent.trim().length === 0 ? {} : { color: 'rule' as const }),
+  }
+
+  const padRow = (spans: Span[]): Span[] => {
+    const used = cellWidth(plainSpans(spans))
+    if (used >= totalWidth) return spans
+    return [...spans, { text: ' '.repeat(totalWidth - used) }]
+  }
+  const plainSpans = (spans: readonly Span[]): string => spans.map(span => span.text).join('')
+  const makeRow = (spans: Span[]): RenderedLine => ({
+    spans: mergeSpans(padRow(spans)),
+    decor: indentWidth,
+    ...(opts.target === undefined ? {} : { click: opts.target }),
+  })
+  const headerRow = (raw: string): RenderedLine => {
+    const hunk = raw.startsWith('@@')
+    const truncated = raw.startsWith('... [truncated')
+    const shown = fitText(
+      sanitizeTerminalText(raw).replace(/\n/g, ' '),
+      Math.max(0, totalWidth - indentWidth),
+    )
+    const body: Span[] = [{
+      text: shown,
+      ...(hunk ? { color: 'accent' as const } : {}),
+      ...(hunk || truncated ? { dim: true } : {}),
+      ...(truncated ? { italic: true } : {}),
+      ...(!hunk && !truncated && !raw.startsWith('+++') && !raw.startsWith('---')
+        && !raw.startsWith('diff ') && !raw.startsWith('index ') ? { dim: true } : {}),
+    }]
+    return makeRow([indentSpan, ...body])
+  }
+  const blankSide = (sideWidth: number): Span[] => [{ text: ' '.repeat(sideWidth) }]
+  const sideSpans = (
+    sideWidth: number,
+    textWidth: number,
+    kind: 'add' | 'del' | 'context' | 'blank',
+    lineNumber: number | undefined,
+    text: string,
+    segments: readonly DiffSegment[] | undefined,
+  ): Span[] => {
+    if (kind === 'blank' || lineNumber === undefined) return blankSide(sideWidth)
+    const sign = kind === 'add' ? '+' : kind === 'del' ? '-' : ' '
+    const numText = String(Math.max(0, Math.trunc(lineNumber))).padStart(numW, ' ')
+    if (kind === 'context') {
+      const shown = fitText(sanitizeTerminalText(text).replace(/\n/g, ' '), textWidth)
+      const spans: Span[] = [
+        { text: numText, dim: true },
+        { text: ` ${sign} `, dim: true },
+        { text: shown, dim: true },
+      ]
+      const used = cellWidth(shown)
+      if (used < textWidth) spans.push({ text: ' '.repeat(textWidth - used) })
+      return spans
+    }
+    const bg = kind === 'add' ? 'add_bg' : 'del_bg'
+    let bodySpans: Span[]
+    let bodyWidth: number
+    if (segments !== undefined) {
+      const rendered = renderDiffTextSpans(text, kind, segments, textWidth)
+      bodySpans = rendered.spans
+      bodyWidth = rendered.width
+    } else {
+      const shown = fitText(sanitizeTerminalText(text).replace(/\n/g, ' '), textWidth)
+      bodySpans = shown.length === 0 ? [] : [{ text: shown, color: kind, bg }]
+      bodyWidth = cellWidth(shown)
+    }
+    const spans: Span[] = [
+      { text: numText, color: kind, bg },
+      { text: ` ${sign} `, color: kind, bg },
+      ...bodySpans,
+    ]
+    if (bodyWidth < textWidth) spans.push({ text: ' '.repeat(textWidth - bodyWidth), bg })
+    return spans
+  }
+  const splitRow = (
+    left: { kind: 'add' | 'del' | 'context' | 'blank'; lineNumber?: number; text?: string; segments?: readonly DiffSegment[] },
+    right: { kind: 'add' | 'del' | 'context' | 'blank'; lineNumber?: number; text?: string; segments?: readonly DiffSegment[] },
+  ): RenderedLine => makeRow([
+    indentSpan,
+    ...sideSpans(leftWidth, leftTextWidth, left.kind, left.lineNumber, left.text ?? '', left.segments),
+    { text: divider, color: 'rule' },
+    ...sideSpans(rightWidth, rightTextWidth, right.kind, right.lineNumber, right.text ?? '', right.segments),
+  ])
+
+  const isAdd = (raw: string): boolean => raw.startsWith('+') && !raw.startsWith('+++')
+  const isDel = (raw: string): boolean => raw.startsWith('-') && !raw.startsWith('---')
+  const rows: RenderedLine[] = []
+  let oldLine = 1
+  let newLine = 1
+  let inHunk = false
+  let index = 0
+  while (index < rawLines.length) {
+    const raw = rawLines[index] ?? ''
+    const hunk = hunkPattern.exec(raw)
+    if (hunk !== null) {
+      oldLine = Number(hunk[1])
+      newLine = Number(hunk[3])
+      inHunk = true
+      rows.push(headerRow(raw))
+      index += 1
+      continue
+    }
+    if (isDel(raw) || isAdd(raw)) {
+      const oldStart = oldLine
+      const newStart = newLine
+      const deletes: string[] = []
+      const adds: string[] = []
+      let end = index
+      while (end < rawLines.length && (isDel(rawLines[end] ?? '') || isAdd(rawLines[end] ?? ''))) {
+        const nextRaw = rawLines[end] ?? ''
+        if (isDel(nextRaw)) deletes.push(nextRaw.slice(1))
+        else adds.push(nextRaw.slice(1))
+        end += 1
+      }
+      const { delSegments, addSegments, pairs } = alignDiffBlock(deletes, adds)
+      for (const pair of pairs) {
+        const left = pair.delIndex === undefined
+          ? { kind: 'blank' as const }
+          : {
+              kind: 'del' as const,
+              lineNumber: oldStart + pair.delIndex,
+              text: deletes[pair.delIndex] ?? '',
+              segments: delSegments.get(pair.delIndex),
+            }
+        const right = pair.addIndex === undefined
+          ? { kind: 'blank' as const }
+          : {
+              kind: 'add' as const,
+              lineNumber: newStart + pair.addIndex,
+              text: adds[pair.addIndex] ?? '',
+              segments: addSegments.get(pair.addIndex),
+            }
+        rows.push(splitRow(left, right))
+      }
+      oldLine = oldStart + deletes.length
+      newLine = newStart + adds.length
+      inHunk = true
+      index = end
+      continue
+    }
+    if (inHunk && raw.startsWith(' ')) {
+      const text = raw.slice(1)
+      rows.push(splitRow(
+        { kind: 'context', lineNumber: oldLine, text },
+        { kind: 'context', lineNumber: newLine, text },
+      ))
+      oldLine += 1
+      newLine += 1
+      index += 1
+      continue
+    }
+    rows.push(headerRow(raw))
+    if (raw.startsWith('... [truncated')) inHunk = false
+    index += 1
+  }
+  return rows
+}
+
 // ---- the `/diff` overlay ------------------------------------------------------------------ //
 
 /** The `/diff` overlay's tabs: everything changed, the working tree, or the index. */
@@ -467,8 +740,14 @@ function clampSpans(spans: readonly Span[], width: number): Span[] {
  * (`No staged changes` / `No unstaged changes` / `Working tree clean`) instead of a blank
  * screen, and a byte-capped read carries a dim `[diff truncated at 512 KiB]` notice.
  */
-export function buildDiffOverlayLines(diff: WorkingTreeDiffOk, tab: DiffTab, width: number): RenderedLine[] {
+export function buildDiffOverlayLines(
+  diff: WorkingTreeDiffOk,
+  tab: DiffTab,
+  width: number,
+  layoutInput: DiffLayout | { layout?: DiffLayout; view?: DiffLayout } = 'unified',
+): RenderedLine[] {
   const w = overlayWidth(width)
+  const layout = normalizeDiffLayout(layoutInput)
   const rows: RenderedLine[] = []
   const showStaged = tab === 'all' || tab === 'staged'
   const showUnstaged = tab === 'all' || tab === 'unstaged'
@@ -503,7 +782,9 @@ export function buildDiffOverlayLines(diff: WorkingTreeDiffOk, tab: DiffTab, wid
 
   const pushSection = (title: string, body: string): void => {
     rows.push({ spans: clampSpans([{ text: `  ${title}`, color: 'accent', bold: true }], w), decor: 2 })
-    rows.push(...renderUnifiedDiff(body, w, { indent: OVERLAY_INDENT }))
+    rows.push(...(layout === 'split'
+      ? renderSplitDiff(body, w, { indent: OVERLAY_INDENT })
+      : renderUnifiedDiff(body, w, { indent: OVERLAY_INDENT })))
     rows.push({ spans: [] })
   }
 
@@ -535,8 +816,15 @@ export function buildDiffOverlayLines(diff: WorkingTreeDiffOk, tab: DiffTab, wid
  * The `/diff` overlay's top row: ` Diff · <branch> · <N> files (+A −R)` and the tab
  * indicator (`[All] Unstaged Staged`), clamped strictly to `width`.
  */
-export function diffOverlayHeader(diff: WorkingTreeDiffOk, tab: DiffTab, width: number): RenderedLine {
+export function diffOverlayHeader(
+  diff: WorkingTreeDiffOk,
+  tab: DiffTab,
+  width: number,
+  layoutInput: DiffLayout | { layout?: DiffLayout; view?: DiffLayout } = 'unified',
+): RenderedLine {
   const w = overlayWidth(width)
+  const layout = normalizeDiffLayout(layoutInput)
+  const splitActive = splitDiffActive(layout, w)
   const count = diff.files.length
   const added = diff.files.reduce((sum, file) => sum + file.added, 0)
   const removed = diff.files.reduce((sum, file) => sum + file.removed, 0)
@@ -550,6 +838,11 @@ export function diffOverlayHeader(diff: WorkingTreeDiffOk, tab: DiffTab, width: 
     { text: ` +${added}`, color: 'ok' },
     { text: ` −${removed}`, color: 'err' },
   ]
+  if (layout === 'split') {
+    left.push(splitActive
+      ? { text: ' · Split', color: 'accent', bold: true }
+      : { text: ` · split needs ≥${DIFF_SPLIT_MIN_WIDTH} cols`, dim: true })
+  }
   const right: Span[] = []
   DIFF_TABS.forEach((name, index) => {
     if (index > 0) right.push({ text: ' ' })
@@ -576,17 +869,25 @@ export function diffOverlayFooter(
   totalLines: number,
   viewportHeight: number,
   width: number,
+  layoutInput: DiffLayout | { layout?: DiffLayout; view?: DiffLayout } = 'unified',
 ): RenderedLine {
   const w = overlayWidth(width)
+  const layout = normalizeDiffLayout(layoutInput)
+  const splitActive = splitDiffActive(layout, w)
   const lines = Math.max(0, Math.floor(Number.isFinite(totalLines) ? totalLines : 0))
   const viewport = Math.max(1, Math.floor(Number.isFinite(viewportHeight) ? viewportHeight : 1))
   const top = Math.max(0, Math.min(Math.floor(Number.isFinite(scrollTop) ? scrollTop : 0), Math.max(0, lines - 1)))
   const first = lines === 0 ? 0 : top + 1
   const last = lines === 0 ? 0 : Math.min(lines, top + viewport)
   const position = `L${first}-${last}/${lines}`
-  const left: Span[] = [{ text: ` ${OVERLAY_FOOTER_HINT}`, dim: true }]
+  const footerHint = layout === 'split'
+    ? splitActive
+      ? `${OVERLAY_FOOTER_HINT} · s unified`
+      : `split needs ≥${DIFF_SPLIT_MIN_WIDTH} cols · s unified`
+    : `${OVERLAY_FOOTER_HINT} · s split`
+  const left: Span[] = [{ text: ` ${footerHint}`, dim: true }]
   const right: Span[] = [{ text: position, color: 'accent', bold: true }]
-  const leftWidth = cellWidth(OVERLAY_FOOTER_HINT) + 1
+  const leftWidth = cellWidth(footerHint) + 1
   const rightWidth = cellWidth(position)
   if (leftWidth + 1 + rightWidth <= w) {
     return {

@@ -8,9 +8,11 @@ import {
   flareRequest,
   interruptTool,
   isFlareMethod,
+  parseCompactionThreshold,
   parseFlareAnswerFormat,
   runBtw,
   setAnswerFormat,
+  setCompactionThreshold,
   setEndpoint,
   steerActiveFlareWorkers,
   subscribeTrunkProgress,
@@ -58,12 +60,14 @@ describe('the flare/* bridge verbs (extracted to src/bridge/flare.ts)', () => {
       'flare/discover-servers',
       'flare/interrupt-tool',
       'flare/set-answer-format',
+      'flare/set-compaction-threshold',
       'flare/set-endpoint',
     ])
     expect(isFlareMethod('flare/btw')).toBe(true)
     expect(isFlareMethod('flare/discover-servers')).toBe(true)
     expect(isFlareMethod('flare/interrupt-tool')).toBe(true)
     expect(isFlareMethod('flare/set-answer-format')).toBe(true)
+    expect(isFlareMethod('flare/set-compaction-threshold')).toBe(true)
     expect(isFlareMethod('flare/set-endpoint')).toBe(true)
     expect(isFlareMethod('session/fork')).toBe(false)
     expect(isFlareMethod('flare/other')).toBe(false)
@@ -506,5 +510,63 @@ describe('session/close clears the Flare answer-format state (Wave 4B)', () => {
     // record still releases the state its answer format occupied.
     expect(cleared).toBeLessThan(close.indexOf('if (record === undefined) return { closed: false }'))
     expect(cleared).toBeLessThan(close.indexOf('sessions.delete(sessionId)'))
+  })
+})
+
+describe('flare/set-compaction-threshold (Piece #8 live Flare compaction threshold)', () => {
+  function sessionlessHost(flare: any): FlareBridgeHost {
+    return {
+      flare: () => flare,
+      agentFor: () => { throw new Error('sessionless verb must not provision a session') },
+      hasSession: () => false,
+    }
+  }
+
+  it('validates the ratio strictly in [0.50, 0.95] at the bridge boundary', () => {
+    for (const ratio of [0.50, 0.5, 0.75, 0.85, 0.95]) {
+      expect(parseCompactionThreshold(ratio)).toBe(ratio)
+    }
+    for (const bad of [0.49, 0.491, 0.951, 0.96, 0, 1, -0.5, NaN, Infinity, -Infinity, '0.85', null, undefined, {}, []]) {
+      expect(() => parseCompactionThreshold(bad), JSON.stringify(bad)).toThrow(/0\.50.*0\.95/)
+    }
+  })
+
+  it('reads the current threshold when no threshold is passed and needs no session', async () => {
+    const get = vi.fn(() => 0.85)
+    const h = sessionlessHost({ getCompactionThreshold: get })
+    await expect(flareRequest(h, 'flare/set-compaction-threshold', {})).resolves.toEqual({ threshold: 0.85 })
+    expect(get).toHaveBeenCalledTimes(1)
+    await expect(flareRequest(h, 'flare/set-compaction-threshold', undefined)).resolves.toEqual({ threshold: 0.85 })
+    await expect(setCompactionThreshold(h, {})).resolves.toEqual({ threshold: 0.85 })
+  })
+
+  it('validates and applies { threshold }, returning the applied ratio', async () => {
+    const set = vi.fn((ratio: number) => ratio)
+    const h = sessionlessHost({ setCompactionThreshold: set })
+    await expect(flareRequest(h, 'flare/set-compaction-threshold', { threshold: 0.75 }))
+      .resolves.toEqual({ threshold: 0.75 })
+    expect(set).toHaveBeenCalledWith(0.75)
+    // An undefined provider return still echoes the validated applied threshold.
+    const bare = sessionlessHost({ setCompactionThreshold: () => undefined })
+    await expect(setCompactionThreshold(bare, { threshold: 0.95 })).resolves.toEqual({ threshold: 0.95 })
+    // Invalid thresholds fail before touching the provider.
+    set.mockClear()
+    for (const bad of [0.49, 0.96, NaN, '0.8', null]) {
+      await expect(setCompactionThreshold(h, { threshold: bad }), String(bad)).rejects.toThrow(/0\.50.*0\.95/)
+    }
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it('fails clearly without a Flare provider or getter/setter hook', async () => {
+    await expect(setCompactionThreshold(sessionlessHost(undefined), {}))
+      .rejects.toThrow('flare/set-compaction-threshold needs the flare provider in this profile')
+    await expect(setCompactionThreshold(sessionlessHost({}), { threshold: 0.75 }))
+      .rejects.toThrow('flare/set-compaction-threshold needs the flare provider in this profile')
+    await expect(setCompactionThreshold(sessionlessHost({ setCompactionThreshold() {} }), {}))
+      .rejects.toThrow('flare/set-compaction-threshold needs the flare provider in this profile')
+    await expect(setCompactionThreshold(sessionlessHost({ getCompactionThreshold: () => 0.85 }), { threshold: 0.75 }))
+      .rejects.toThrow('flare/set-compaction-threshold needs the flare provider in this profile')
+    await expect(setCompactionThreshold(sessionlessHost({ getCompactionThreshold: () => Number.NaN }), {}))
+      .rejects.toThrow(/invalid threshold/)
   })
 })

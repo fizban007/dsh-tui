@@ -1533,7 +1533,7 @@ export class SessionController {
     this.set({
       items: [
         ...this.state.items,
-        { id, kind: 'user', text, ...(meta === undefined ? {} : { images: meta }) },
+        { id, kind: 'user', text, startedAt: Date.now(), ...(meta === undefined ? {} : { images: meta }) },
       ],
       pendingEchoIds: [...this.pendingEchoes.keys()],
     })

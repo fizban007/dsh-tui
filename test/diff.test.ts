@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   buildDiffOverlayLines,
   computeWordDiff,
+  DIFF_SPLIT_MIN_WIDTH,
   diffOverlayFooter,
   diffOverlayHeader,
+  normalizeDiffLayout,
   pairDiffBlock,
   renderDiffTextSpans,
+  renderSplitDiff,
   renderUnifiedDiff,
+  splitDiffActive,
   tokenizeDiffLine,
   type DiffSegment,
 } from '../src/ui/diff.js'
@@ -631,5 +635,147 @@ describe('diff overlay (Wave 3C)', () => {
         }
       }
     }
+  })
+})
+
+describe('wide side-by-side /diff layout (Piece #8)', () => {
+  const splitDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,5 +1,5 @@',
+    ' context before',
+    '-const sum = 1',
+    '-const gone = 0',
+    '+const add = 1',
+    '+const remove = 9',
+    ' context after',
+  ].join('\n')
+
+  const overlayData = (): WorkingTreeDiffOk => ({
+    ok: true,
+    repoRoot: '/repo',
+    branch: 'main',
+    files: [{ path: 'src/a.ts', added: 2, removed: 2, staged: false, unstaged: true }],
+    stagedDiff: '',
+    unstagedDiff: splitDiff,
+    untrackedFiles: [],
+    truncated: false,
+  })
+
+  it('is inactive below 140 cols and normalizes the layout argument', () => {
+    expect(DIFF_SPLIT_MIN_WIDTH).toBe(140)
+    expect(splitDiffActive('split', 140)).toBe(true)
+    expect(splitDiffActive('split', 139)).toBe(false)
+    expect(splitDiffActive('unified', 200)).toBe(false)
+    expect(normalizeDiffLayout('split')).toBe('split')
+    expect(normalizeDiffLayout({ layout: 'split' })).toBe('split')
+    expect(normalizeDiffLayout({ view: 'split' })).toBe('split')
+    expect(normalizeDiffLayout('unified')).toBe('unified')
+    expect(normalizeDiffLayout(undefined)).toBe('unified')
+  })
+
+  it('renders paired old/new rows and context rows side-by-side with headers and line numbers', () => {
+    const rows = renderSplitDiff(splitDiff, 160, { indent: ' ', target: { kind: 'tool', key: 'k', expanded: true } })
+    const text = rows.map(textOf)
+    // Full-width file and hunk headers stay intact.
+    expect(text[0]).toContain('diff --git a/src/a.ts b/src/a.ts')
+    expect(text.some(line => line.includes('@@ -1,5 +1,5 @@'))).toBe(true)
+    expect(text.some(line => line.includes('--- a/src/a.ts'))).toBe(true)
+    expect(text.some(line => line.includes('+++ b/src/a.ts'))).toBe(true)
+
+    // Context lines appear on both sides of the divider with their old/new line numbers.
+    const contextBefore = text.find(line => line.includes('context before')) ?? ''
+    expect(contextBefore.match(/context before/g)).toHaveLength(2)
+    expect(contextBefore).toContain('│')
+
+    // A paired change row has the deletion on the left and addition on the right, each with
+    // its own line-number/sign gutter, and the intra-line word highlights survive.
+    const paired = rows.find(row =>
+      textOf(row).includes('const sum = 1') && textOf(row).includes('const add = 1'))
+    expect(paired).toBeDefined()
+    const pairedText = textOf(paired as RenderedLine)
+    expect(pairedText).toMatch(/2\s+-\s+const sum = 1\s+│\s+2\s+\+\s+const add = 1/)
+    expect(paired?.spans.some(span => span.bg === 'del_word_bg' && span.text === 'sum')).toBe(true)
+    expect(paired?.spans.some(span => span.bg === 'add_word_bg' && span.text === 'add')).toBe(true)
+
+    // Another paired row shows a non-word-diffed replacement on the plain line tint.
+    const second = text.find(line => line.includes('const gone = 0')) ?? ''
+    expect(second).toContain('const remove = 9')
+    expect(second).toContain('│')
+
+    for (const row of rows) {
+      expect(cellWidth(textOf(row))).toBe(160)
+      expect(textOf(row)).not.toContain('\x1b')
+      expect(textOf(row)).not.toContain('\n')
+      expect(row.decor).toBe(1)
+      expect(row.click).toEqual({ kind: 'tool', key: 'k', expanded: true })
+    }
+  })
+
+  it('pairs unequal change blocks cleanly without shifting unrelated lines', () => {
+    const diff = [
+      '--- a/file.ts',
+      '+++ b/file.ts',
+      '@@ -10,3 +10,4 @@',
+      '-const a = 1',
+      '-const c = 3',
+      '+const a = 2',
+      '+const b = 99',
+      '+const c = 4',
+      ' tail',
+    ].join('\n')
+    const rows = renderSplitDiff(diff, 150, { indent: ' ' })
+    const text = rows.map(textOf)
+    const aRow = text.find(line => line.includes('const a = 1')) ?? ''
+    expect(aRow).toContain('const a = 2')
+    const cRow = text.find(line => line.includes('const c = 3')) ?? ''
+    expect(cRow).toContain('const c = 4')
+    // The inserted middle line sits on the right side with a blank left column.
+    const inserted = text.find(line => line.includes('const b = 99')) ?? ''
+    const insertedLeft = inserted.slice(1, inserted.indexOf('│'))
+    expect(insertedLeft.trim()).toBe('')
+    for (const row of rows) expect(cellWidth(textOf(row))).toBeLessThanOrEqual(150)
+  })
+
+  it('falls back to unified below 140 cols and keeps the split explanation visible', () => {
+    for (const width of [139, 120, 100]) {
+      expect(renderSplitDiff(splitDiff, width, { indent: ' ' }).map(textOf))
+        .toEqual(renderUnifiedDiff(splitDiff, width, { indent: ' ' }).map(textOf))
+      const overlaySplit = buildDiffOverlayLines(overlayData(), 'all', width, 'split').map(textOf)
+      const overlayUnified = buildDiffOverlayLines(overlayData(), 'all', width, 'unified').map(textOf)
+      expect(overlaySplit, `width ${width}`).toEqual(overlayUnified)
+
+      const header = textOf(diffOverlayHeader(overlayData(), 'all', width, 'split'))
+      const footer = textOf(diffOverlayFooter(0, 100, 30, width, 'split'))
+      expect(header).toContain('≥140 cols')
+      expect(footer).toContain('≥140 cols')
+      expect(cellWidth(header)).toBeLessThanOrEqual(width)
+      expect(cellWidth(footer)).toBeLessThanOrEqual(width)
+    }
+  })
+
+  it('uses the split layout at >=140 cols and labels the mode in header and footer', () => {
+    const rows = buildDiffOverlayLines(overlayData(), 'all', 160, 'split')
+    const text = rows.map(textOf).join('\n')
+    expect(text).toContain('│')
+    expect(text).toContain('const sum = 1')
+    expect(text).toContain('const add = 1')
+    // Options-object spelling works too.
+    expect(buildDiffOverlayLines(overlayData(), 'all', 160, { layout: 'split' }).map(textOf))
+      .toEqual(rows.map(textOf))
+
+    const header = textOf(diffOverlayHeader(overlayData(), 'all', 160, 'split'))
+    const footer = textOf(diffOverlayFooter(0, 100, 30, 160, 'split'))
+    expect(header).toContain('Split')
+    expect(footer).toContain('s unified')
+    expect(footer).not.toContain('≥140 cols')
+    expect(cellWidth(header)).toBe(160)
+    expect(cellWidth(footer)).toBe(160)
+    // Default unified stays unchanged at wide widths.
+    expect(textOf(diffOverlayHeader(overlayData(), 'all', 160))).not.toContain('Split')
+    expect(textOf(diffOverlayFooter(0, 100, 30, 160))).not.toContain('s unified')
+    expect(textOf(diffOverlayFooter(0, 100, 30, 160))).toContain('s split')
   })
 })

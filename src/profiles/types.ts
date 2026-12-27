@@ -58,6 +58,13 @@ export interface LogContext {
    * spine string of its own.
    */
   readonly rail?: TurnRail
+  /** Render a compact local `HH:MM` label on each user turn's first band row. */
+  timestamps?: boolean
+  /**
+   * Test seam for the local clock label formatter: given a finite epoch timestamp,
+   * returns `HH:MM` (or `undefined`). Defaults to the core's local-time formatter.
+   */
+  formatTimestamp?: (epochMs: number) => string | undefined
 }
 
 /**

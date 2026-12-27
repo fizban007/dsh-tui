@@ -58,7 +58,7 @@ export interface UserImageMeta {
 /** One entry of the transcript: everything the session has shown so far. */
 export type Item =
   | { id: number; kind: 'banner'; profile: string; dshProfile?: string; model: string; effort?: string; provider: string; cwd: string; version: string; dshVersion?: string }
-  | { id: number; kind: 'user'; text: string; images?: readonly UserImageMeta[] }
+  | { id: number; kind: 'user'; text: string; images?: readonly UserImageMeta[]; startedAt?: number; createdAt?: number }
   | { id: number; kind: 'command'; text: string }
   | { id: number; kind: 'info'; lines: SessionSpan[][] }
   | { id: number; kind: 'assistant'; text: string }

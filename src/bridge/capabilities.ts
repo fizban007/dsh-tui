@@ -67,6 +67,7 @@ export type BridgeServiceName =
   | 'flareBtwCancel'
   | 'flareInterruptTool'
   | 'flareAnswerFormat'
+  | 'flareCompactionThreshold'
   | 'subagents'
   | 'subagentCancel'
   | 'jobs'
@@ -109,6 +110,12 @@ export interface BridgeServiceAvailability {
    * older provider without the hook advertises no verb it would only fail.
    */
   flareAnswerFormat?: boolean
+  /**
+   * The mounted Flare provider also exposes `setCompactionThreshold` (live Flare
+   * compaction threshold control, `0.50`–`0.95`). Probed as a callable so an older
+   * provider without the hook advertises no verb it would only fail.
+   */
+  flareCompactionThreshold?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
   /**
@@ -252,6 +259,9 @@ const METHODS: readonly MethodEntry[] = [
   // provider service carries `setAnswerFormat`, so the verb is gated on that function beside
   // the `flare` service itself.
   { method: 'flare/set-answer-format', needs: ['flare', 'flareAnswerFormat'] },
+  // Live Flare compaction threshold (`/compaction`, `flare/set-compaction-threshold`): the
+  // provider service carries `setCompactionThreshold` wired to the mounted compaction engine.
+  { method: 'flare/set-compaction-threshold', needs: ['flare', 'flareCompactionThreshold'] },
   { method: 'flare/set-endpoint', needs: 'flare' },
 ]
 
@@ -443,6 +453,7 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     flareBtwCancel: hasFunction(flare, 'cancelBtw'),
     flareInterruptTool: hasFunction(flare, 'interruptActiveTool'),
     flareAnswerFormat: hasFunction(flare, 'setAnswerFormat'),
+    flareCompactionThreshold: hasFunction(flare, 'setCompactionThreshold'),
     subagents: subagents !== undefined,
     subagentCancel: hasFunction(subagents, 'interrupt'),
     jobs: hasFunction(jobs, 'list'),

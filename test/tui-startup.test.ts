@@ -396,6 +396,7 @@ describe('resolveStartupPreferences', () => {
   it('falls back to the built-in layout defaults when nothing is set anywhere', () => {
     const merged = resolveStartupPreferences({}, {}, empty)
     expect(merged.theme).toBe('auto')
+    expect(merged.timestamps).toBe(false)
     expect(merged.rail).toBe(LAYOUT_DEFAULTS.rail)
     expect(merged.timelineRail).toBe(LAYOUT_DEFAULTS.timelineRail)
     expect(merged.banner).toBe(LAYOUT_DEFAULTS.banner)
@@ -407,11 +408,11 @@ describe('resolveStartupPreferences', () => {
   })
 
   it('fills missing knobs from config.toml [ui] defaults and lets preferences.json win', () => {
-    const ui = { theme: 'tokyo-night', rail: 'spineless', timelineRail: 'off', banner: 'compact', density: 'compact', footer: 'minimal' } as const
+    const ui = { theme: 'tokyo-night', rail: 'spineless', timelineRail: 'off', banner: 'compact', density: 'compact', footer: 'minimal', timestamps: true } as const
     const fromConfig = resolveStartupPreferences({}, ui, empty)
     expect(fromConfig).toMatchObject(ui)
     const fromPrefs = resolveStartupPreferences(
-      { theme: 'light', rail: 'freehand', banner: 'hidden', density: 'comfortable', footer: 'full' },
+      { theme: 'light', rail: 'freehand', banner: 'hidden', density: 'comfortable', footer: 'full', timestamps: false },
       ui,
       empty,
     )
@@ -420,6 +421,7 @@ describe('resolveStartupPreferences', () => {
     expect(fromPrefs.banner).toBe('hidden')
     expect(fromPrefs.density).toBe('comfortable')
     expect(fromPrefs.footer).toBe('full')
+    expect(fromPrefs.timestamps).toBe(false)
     // The knob preferences.json omits still falls back to the config default.
     expect(fromPrefs.timelineRail).toBe('off')
   })

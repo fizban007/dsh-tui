@@ -360,11 +360,13 @@ export function replayEvents(
           // turn stays a message of that turn instead of renaming it (review B05).
           if (pendingTurnPrompt === undefined) pendingTurnPrompt = text.length > 0 ? text : (images[0]?.label ?? '')
           const turn = ensureTurn(time)
+          const userTime = time !== undefined && Number.isFinite(time) ? time : turn.startTime
           turn.items.push({
             id: nextId(),
             kind: 'user',
             text,
             ...(images.length > 0 ? { images } : {}),
+            ...(userTime !== undefined && Number.isFinite(userTime) ? { startedAt: userTime } : {}),
           })
           if (compacted) {
             turn.items.push({ id: nextId(), kind: 'notice', text: COMPACTION_NOTICE, style: 'dim' })

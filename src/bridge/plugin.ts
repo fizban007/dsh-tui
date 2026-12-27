@@ -9,7 +9,8 @@
  * the Flare provider, and the Flare side-question verbs additionally need the agent plugin
  * mounted on it — `flare/btw`, `flare/btw-cancel` and `flare/interrupt-tool` are
  * advertised per verb from the provider's `runBtw` / `cancelBtw` / `interruptActiveTool`
- * functions).
+ * functions. `flare/set-compaction-threshold` is gated the same way on the provider's
+ * callable `setCompactionThreshold`, which drives the live Flare compaction engine).
  * The Flare verbs live in `./flare.ts`, and the optional progress subscriptions (Flare and
  * subagent progress) are wired by `./streams.ts` — idempotently, so a service mounted after
  * this plugin is still subscribed.

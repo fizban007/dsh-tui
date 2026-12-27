@@ -41,6 +41,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   flareBtwCancel: [],
   flareInterruptTool: [],
   flareAnswerFormat: [],
+  flareCompactionThreshold: [],
   subagents: [],
   subagentCancel: ['dst/subagent-cancel'],
   jobs: ['dst/jobs'],
@@ -65,6 +66,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   flareBtwCancel: [],
   flareInterruptTool: [],
   flareAnswerFormat: [],
+  flareCompactionThreshold: [],
   subagents: ['dsh-tui/subagent-progress'],
   subagentCancel: [],
   jobs: [],
@@ -112,6 +114,7 @@ const ALL_METHODS = [
   'flare/discover-servers',
   'flare/interrupt-tool',
   'flare/set-answer-format',
+  'flare/set-compaction-threshold',
   'flare/set-endpoint',
 ]
 
@@ -131,6 +134,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareBtwCancel: false,
       flareInterruptTool: false,
       flareAnswerFormat: false,
+      flareCompactionThreshold: false,
       subagents: false,
       subagentCancel: false,
       jobs: false,
@@ -179,6 +183,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareBtwCancel: true,
       flareInterruptTool: true,
       flareAnswerFormat: true,
+      flareCompactionThreshold: true,
       subagents: true,
       subagentCancel: true,
       jobs: true,
@@ -193,7 +198,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       tools: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(32)
+    expect(advertisedMethods(all)).toHaveLength(33)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -307,7 +312,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // A plain DSH profile (all services off): core verbs only, stream only.
     expect(bridgeCapabilities({
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
-      flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
+      flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false, flareCompactionThreshold: false,
       subagents: false, subagentCancel: false, jobs: false, jobKill: false,
       agents: false, skills: false, mcpManager: false,
       sessionTitle: false, sessionSearch: false, sessionDelete: false, tools: false,
@@ -324,6 +329,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareBtwCancel: true,
       flareInterruptTool: true,
       flareAnswerFormat: true,
+      flareCompactionThreshold: true,
       subagents: false,
       agents: false,
       skills: false,
@@ -335,12 +341,14 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       methods: advertisedMethods({
         sessionData: true, permissionPresets: true, agentPresets: true,
         flare: true, flareBtw: true, flareBtwCancel: true, flareInterruptTool: true, flareAnswerFormat: true,
+        flareCompactionThreshold: true,
       }),
       notifications: ['dsh-tui/stream', 'dsh-tui/worker-progress', 'dsh-tui/trunk-progress'],
     })
     expect(flareProfile.methods).toContain('flare/btw')
     expect(flareProfile.methods).toContain('flare/btw-cancel')
     expect(flareProfile.methods).toContain('flare/interrupt-tool')
+    expect(flareProfile.methods).toContain('flare/set-compaction-threshold')
     expect(flareProfile.methods).not.toContain('dst/btw')
     // A DSH-base profile (`dsh-base` + `subagents` + the agent loop's `agents`): the core
     // verbs, session/fork, dst/btw and the subagent stream.
@@ -439,6 +447,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(providerOnly.flareBtwCancel).toBe(false)
     expect(providerOnly.flareInterruptTool).toBe(false)
     expect(providerOnly.flareAnswerFormat).toBe(false)
+    expect(providerOnly.flareCompactionThreshold).toBe(false)
     const providerMethods = advertisedMethods(providerOnly)
     expect(providerMethods).toContain('flare/allow-session')
     expect(providerMethods).not.toContain('flare/btw')
@@ -453,10 +462,12 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       cancelBtw() {},
       interruptActiveTool() {},
       setAnswerFormat() {},
+      setCompactionThreshold() {},
     }
     const mounted = probeServiceAvailability(lookup({ flare: full }))
     expect(mounted).toMatchObject({
       flare: true, flareBtw: true, flareBtwCancel: true, flareInterruptTool: true, flareAnswerFormat: true,
+      flareCompactionThreshold: true,
     })
     expect(advertisedMethods(mounted)).toEqual(
       expect.arrayContaining(['flare/btw', 'flare/btw-cancel']),
@@ -465,11 +476,13 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     const one = probeServiceAvailability(lookup({ flare: { runBtw() {}, cancelBtw: 'yes' } }))
     expect(one).toMatchObject({
       flare: true, flareBtw: true, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
+      flareCompactionThreshold: false,
     })
     // No flare service at all: the provider verbs are off whatever else is mounted.
     const none = probeServiceAvailability(lookup({}))
     expect(none).toMatchObject({
       flare: false, flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false,
+      flareCompactionThreshold: false,
     })
     expect(advertisedMethods(none)).toEqual(ALWAYS_AVAILABLE)
 
@@ -499,6 +512,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareBtwCancel: true,
       flareInterruptTool: true,
       flareAnswerFormat: true,
+      flareCompactionThreshold: true,
       subagents: true,
       subagentCancel: true,
       jobs: true,
@@ -535,6 +549,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flareBtwCancel: false,
       flareInterruptTool: false,
       flareAnswerFormat: false,
+      flareCompactionThreshold: false,
       subagents: true,
       subagentCancel: false,
       jobs: false,
@@ -563,6 +578,32 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     const withoutHook = probeServiceAvailability(name => (name === 'flare' ? { allowSession() {} } : undefined))
     expect(withoutHook.flareAnswerFormat).toBe(false)
     expect(advertisedMethods(withoutHook)).not.toContain('flare/set-answer-format')
+  })
+
+  it('gates flare/set-compaction-threshold on the provider hook beside the flare service', () => {
+    expect(advertisedMethods({ flare: true })).not.toContain('flare/set-compaction-threshold')
+    expect(advertisedMethods({ flareCompactionThreshold: true })).not.toContain('flare/set-compaction-threshold')
+    expect(advertisedMethods({ flare: true, flareCompactionThreshold: true }))
+      .toContain('flare/set-compaction-threshold')
+    const withHook = probeServiceAvailability(name => (
+      name === 'flare' ? { setCompactionThreshold() {} } : undefined
+    ))
+    expect(withHook.flareCompactionThreshold).toBe(true)
+    expect(advertisedMethods(withHook)).toContain('flare/set-compaction-threshold')
+    const withoutHook = probeServiceAvailability(name => (
+      name === 'flare' ? { setAnswerFormat() {} } : undefined
+    ))
+    expect(withoutHook.flareCompactionThreshold).toBe(false)
+    expect(advertisedMethods(withoutHook)).not.toContain('flare/set-compaction-threshold')
+    // Non-callable properties never advertise the verb.
+    const nonCallable = probeServiceAvailability(name => (
+      name === 'flare' ? { setCompactionThreshold: true } : undefined
+    ))
+    expect(nonCallable.flareCompactionThreshold).toBe(false)
+    // The verb sits beside the other Flare set verbs and never on a bare/stock profile.
+    expect(advertisedMethods({ flare: true, flareCompactionThreshold: true }))
+      .not.toContain('flare/interrupt-tool')
+    expect(advertisedMethods({})).not.toContain('flare/set-compaction-threshold')
   })
 
   it('gates flare/interrupt-tool on the provider interruptActiveTool hook beside the flare service', () => {

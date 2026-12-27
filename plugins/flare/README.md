@@ -506,6 +506,10 @@ thread registers only `scout`, `audit`, and `modify`:
   `completed_edits`/`open_issues` item, or a `touched_files` entry missing its
   `note` or citing a path the session never touched makes the answer invalid, so
   it falls back to basic compaction instead of persisting an empty handoff. The
+  `thresholdRatio` can be adjusted live from the TUI with `/compaction [0.50-0.95 | 50%-95%]`
+  (or the capability-gated `flare/set-compaction-threshold` bridge verb); the
+  `flare-compaction` engine validates the `0.50`–`0.95` range and updates the live config
+  used by subsequent compaction checks. The
   same strictness holds for the basic fallback's own output after its wrapper is
   stripped (a Markdown fence in any case, the `Compacted session context:`
   label): a JSON-shaped answer — an object or array literal, a bare `null`, or a

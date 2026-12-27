@@ -242,7 +242,7 @@ describe('menu (freehand _menu)', () => {
   it('pages long matches with "N of M · ↑↓ for more"', () => {
     const lines = menuLines('/', p, 100, 0)
     expect(lines.length).toBeGreaterThan(8)
-    expect(text(lines).at(-1)).toBe('   1 of 28 · ↑↓ for more')
+    expect(text(lines).at(-1)).toBe('   1 of 29 · ↑↓ for more')
   })
   it('shows inside matches after starts-with matches', () => {
     const rows = text(menuLines('/del', p, 100, 0))

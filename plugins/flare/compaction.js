@@ -16,6 +16,16 @@ import {
   unwrapCompactionAnswer,
 } from './src/catalog.js';
 import { getPromptTokens, getTouchedFiles, pinContinuation, recordPromptTokens } from './src/state.js';
+import {
+  DEFAULT_COMPACTION_THRESHOLD,
+  validateCompactionThreshold,
+} from './src/compaction-threshold.js';
+
+export {
+  MAX_COMPACTION_THRESHOLD,
+  MIN_COMPACTION_THRESHOLD,
+  validateCompactionThreshold,
+} from './src/compaction-threshold.js';
 
 /**
  * The continuation the newest assistant message ended on, for forking the compaction
@@ -416,6 +426,25 @@ export class FlareCompactionEngine extends BasicCompactionEngine {
 
   constructor(ctx, config = {}) {
     super(ctx, config);
+  }
+
+  /** Current context-window fraction at which automatic Flare compaction triggers. */
+  getCompactionThreshold() {
+    const ratio = Number(this.config?.thresholdRatio);
+    return Number.isFinite(ratio) ? ratio : DEFAULT_COMPACTION_THRESHOLD;
+  }
+
+  /**
+   * Update the live threshold used by every subsequent automatic compaction check.
+   * Strictly validates the 0.50–0.95 range and returns the applied ratio.
+   *
+   * @param {unknown} ratio
+   * @returns {number}
+   */
+  setCompactionThreshold(ratio) {
+    const next = validateCompactionThreshold(ratio);
+    this.config = { ...(this.config ?? {}), thresholdRatio: next };
+    return next;
   }
 
   async compactIfNeeded(agent, trigger, signal) {

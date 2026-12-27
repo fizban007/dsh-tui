@@ -63,6 +63,8 @@ describe('dst profile: no Flare surface', () => {
     expect(dstProfile.id).toBe('dst')
     expect(dstProfile.commands?.map(command => command.name))
       .toEqual(['/btw', '/todos', '/skills', '/mcp', '/jobs', '/subagents'])
+    expect(shownCommands(undefined, dstProfile.commands, ['flare/set-compaction-threshold']).map(command => command.name))
+      .not.toContain('/compaction')
     expect(dstProfile.shortcutOverrides).toEqual({ esc: 'stop the model or /btw' })
     expect(menuMatches('/bt', undefined, dstProfile.commands).map(command => command.name)).toContain('/btw')
     expect(menuMatches('/ser', undefined, dstProfile.commands)).toEqual([])
@@ -157,6 +159,32 @@ describe('flare profile: full parity for a profile that mounts plugins/flare', (
     ).map(spans => spans.map(span => span.text).join('')).join('\n')
     expect(help).toContain('/btw')
     expect(help).toContain('stop the model or /btw')
+  })
+
+  it('gates /compaction on flare/set-compaction-threshold and never exposes it on dsh-tui or stock surfaces', () => {
+    const spec = flareProfile.commands?.find(command => command.name === '/compaction')
+    expect(spec).toMatchObject({
+      name: '/compaction',
+      group: 'Model',
+      kind: 'local',
+      requires: 'flare/set-compaction-threshold',
+    })
+    // A Flare bridge that does not advertise the verb (provider-only/stock) hides it.
+    expect(shownCommands(undefined, flareProfile.commands, flareCaps).map(command => command.name))
+      .not.toContain('/compaction')
+    expect(menuMatches('/comp', undefined, flareProfile.commands, flareCaps).map(command => command.name))
+      .not.toContain('/compaction')
+    const withCapabilities = [...flareCaps, 'flare/set-compaction-threshold']
+    expect(shownCommands(undefined, flareProfile.commands, withCapabilities).map(command => command.name))
+      .toContain('/compaction')
+    expect(menuMatches('/comp', undefined, flareProfile.commands, withCapabilities).map(command => command.name))
+      .toContain('/compaction')
+    // The DST profile and the plain core command list never gain /compaction, even when a
+    // stray capability is advertised.
+    expect(menuMatches('/comp', undefined, dstProfile.commands, withCapabilities).map(command => command.name))
+      .not.toContain('/compaction')
+    expect(shownCommands(undefined, undefined, withCapabilities).map(command => command.name))
+      .not.toContain('/compaction')
   })
 
   it('upgrades the esc shortcut wording while the core keeps its neutral one', () => {

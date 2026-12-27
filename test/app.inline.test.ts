@@ -3682,6 +3682,96 @@ describe('Wave 1A: /theme and /config preferences', () => {
       rmSync(home, { recursive: true, force: true })
     }
   }, 20_000)
+
+  it('/timestamps [on|off] toggles the preference, persists it and repaints the user turn label', async () => {
+    const stamp = new Date(2025, 0, 2, 11, 22, 0).getTime()
+    function mount(initial: boolean, persist: (prefs: TuiPreferences) => { ok: boolean; error?: string }) {
+      const { controller, notices } = fakeController(baseState(
+        [{ id: 1, kind: 'user', text: 'hello', startedAt: stamp }],
+        { status: 'idle', inFlight: false },
+      ))
+      const mounted = mountWith(controller, {
+        fullscreen: true,
+        initialPreferences: { timestamps: initial },
+        persistPreferences: persist,
+      })
+      return { ...mounted, notices }
+    }
+
+    const { saved, persist } = captureSaves()
+    const on = mount(false, persist)
+    await tick()
+    await runCommand(on.stdin, '/timestamps on')
+    expect(saved.at(-1)).toEqual({ timestamps: true })
+    on.app.unmount()
+    await tick()
+    expect(on.stdout.lastFrame()).toContain('11:22')
+
+    // A bare /timestamps flips the live preference too.
+    const toggle = mount(false, persist)
+    await tick()
+    await runCommand(toggle.stdin, '/timestamps')
+    expect(saved.at(-1)).toEqual({ timestamps: true })
+    toggle.app.unmount()
+    await tick()
+    expect(toggle.stdout.lastFrame()).toContain('11:22')
+
+    const off = mount(true, persist)
+    await tick()
+    await runCommand(off.stdin, '/timestamps off')
+    expect(saved.at(-1)).toEqual({ timestamps: false })
+    off.app.unmount()
+    await tick()
+    expect(off.stdout.lastFrame()).not.toContain('11:22')
+
+    const invalid = mount(false, persist)
+    await tick()
+    await runCommand(invalid.stdin, '/timestamps maybe')
+    expect(invalid.notices).toContainEqual(['Usage: /timestamps [on|off]', 'dim'])
+    expect(saved).toHaveLength(3)
+    invalid.app.unmount()
+    await tick()
+  }, 20_000)
+
+  it('/config lists a Timestamps row and toggling it persists the preference', async () => {
+    const { saved, persist } = captureSaves()
+    const firstController = fakeController(baseState([], { status: 'idle', inFlight: false })).controller
+    const { app, stdin, stdout } = mountWith(firstController, {
+      fullscreen: true,
+      initialPreferences: { timestamps: false },
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(stdin, '/config')
+    app.unmount()
+    await tick()
+    const opened = stdout.lastFrame()
+    expect(opened).toContain('Preferences')
+    expect(opened).toContain('Timestamps')
+    expect(opened).toMatch(/Timestamps\s+off\b/)
+
+    const secondController = fakeController(baseState([], { status: 'idle', inFlight: false })).controller
+    const second = mountWith(secondController, {
+      fullscreen: true,
+      initialPreferences: { timestamps: false },
+      persistPreferences: persist,
+    })
+    await tick()
+    await runCommand(second.stdin, '/config')
+    // The Timestamps row is the last preference row: down past Theme, the five layout
+    // rows, Thinking, Tool output, Mouse capture and Notifications.
+    for (let i = 0; i < 10; i += 1) {
+      second.stdin.write('\x1b[B')
+      await tick()
+    }
+    second.stdin.write('\r')
+    await tick()
+    expect(saved.at(-1)).toEqual({ timestamps: true })
+    second.app.unmount()
+    await tick()
+    const toggled = second.stdout.lastFrame()
+    expect(toggled).toMatch(/❯ Timestamps\s+on\b/)
+  }, 20_000)
 })
 
 describe('local shell passthrough ! (Wave 2A)', () => {
@@ -5307,6 +5397,89 @@ describe('/diff overlay (Wave 3C)', () => {
     expect(frame).toContain('Diff · main')
     expect(frame).toContain('[Staged]')
     expect(frame).toContain('↑↓/jk scroll')
+    app.unmount()
+  }, 20_000)
+
+  it('toggles side-by-side layout with s at >=140 cols and back to unified', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => sampleDiff()
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 160, rows: 14 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    expect(stdout.lastFrame()).not.toContain('Split')
+    expect(stdout.lastFrame()).not.toContain('│')
+
+    stdin.write('s')
+    await tick()
+    const splitFrame = stdout.lastFrame()
+    expect(splitFrame).toContain('Split')
+    expect(splitFrame).toMatch(/const sum = 1[^\n]*│[^\n]*const add = 1/)
+    expect(splitFrame).toContain('s unified')
+
+    stdin.write('s')
+    await tick()
+    const unifiedFrame = stdout.lastFrame()
+    expect(unifiedFrame).not.toContain('Split')
+    expect(unifiedFrame).not.toContain('const sum = 1  const add = 1')
+    expect(unifiedFrame).toContain('const add = 1')
+    app.unmount()
+  }, 20_000)
+
+  it('clamps scroll when toggling layouts and falls back with ≥140 cols when the terminal shrinks', async () => {
+    const { controller } = fakeController(baseState([], { status: 'idle', inFlight: false }))
+    const tall = sampleDiff({
+      files: [{ path: 'big.ts', added: 10, removed: 10, staged: false, unstaged: true }],
+      unstagedDiff: [
+        'diff --git a/big.ts b/big.ts',
+        '--- a/big.ts',
+        '+++ b/big.ts',
+        '@@ -1,40 +1,40 @@',
+        ...Array.from({ length: 20 }, (_, index) => ` context ${index + 1}`),
+        ...Array.from({ length: 10 }, (_, index) => `-old line ${index + 1}`),
+        ...Array.from({ length: 10 }, (_, index) => `+new line ${index + 1}`),
+        '',
+      ].join('\n'),
+      untrackedFiles: [],
+    })
+    const loadGitDiff: typeof readWorkingTreeDiff = async () => tall
+    const { app, stdin, stdout } = mountDiff(controller, loadGitDiff, { fullscreen: true, columns: 160, rows: 10 })
+    await tick()
+    await runDiff(stdin, '/diff')
+    stdin.write('G')
+    await tick()
+    // Unified has 48 rows on this tall diff; the 10-row screen leaves 8 body rows.
+    expect(stdout.lastFrame()).toContain('/48')
+    expect(stdout.lastFrame()).toContain('L41-48/48')
+
+    // The paired split layout is shorter (38 rows): the scroll clamps to its end.
+    stdin.write('s')
+    await tick()
+    const splitFrame = stdout.lastFrame()
+    expect(splitFrame).toContain('Split')
+    expect(splitFrame).toContain('/38')
+    expect(splitFrame).toContain('L31-38/38')
+    expect(splitFrame).not.toContain('/48')
+    // A scroll-up after the clamp moves within the new, shorter range.
+    stdin.write('k')
+    await tick()
+    expect(stdout.lastFrame()).toContain('L30-37/38')
+
+    // Shrinking below 140 cols falls back to unified and explains the requirement.
+    stdout.columns = 120
+    stdout.emit('resize')
+    await tick()
+    const narrow = stdout.lastFrame()
+    expect(narrow).toContain('split needs ≥140 cols')
+    expect(narrow).not.toContain('Split')
+    expect(narrow).toContain('/48')
+
+    // Widening again (still in split mode) brings the side-by-side view back.
+    stdout.columns = 160
+    stdout.emit('resize')
+    await tick()
+    const wideAgain = stdout.lastFrame()
+    expect(wideAgain).toContain('Split')
+    expect(wideAgain).toContain('/38')
     app.unmount()
   }, 20_000)
 })

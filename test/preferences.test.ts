@@ -150,6 +150,24 @@ describe('preferences file', () => {
     expect(loadPreferences(env)).toEqual({ prefs: {} })
   })
 
+  it('round-trips the opt-in timestamps boolean and drops non-boolean values', () => {
+    const { home, env } = fakeEnv()
+    expect(savePreferences({ timestamps: true }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env)).toEqual({ prefs: { timestamps: true } })
+    // Partial patches preserve other stored preferences and only touch timestamps.
+    expect(updatePreferences({ theme: 'dark' }, env)).toEqual({ ok: true })
+    expect(updatePreferences({ timestamps: false }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env)).toEqual({ prefs: { theme: 'dark', timestamps: false } })
+    expect(updatePreferences({ timestamps: true }, env)).toEqual({ ok: true })
+    expect(loadPreferences(env).prefs.timestamps).toBe(true)
+
+    mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })
+    for (const bad of ['yes', 1, null, [], {}]) {
+      writeFileSync(preferencesPath(env), JSON.stringify({ timestamps: bad, theme: 'light' }), 'utf8')
+      expect(loadPreferences(env), JSON.stringify(bad)).toEqual({ prefs: { theme: 'light' } })
+    }
+  })
+
   it('updatePreferences merges one layout knob without wiping the others or unknown keys', () => {
     const { home, env } = fakeEnv()
     mkdirSync(join(home, 'state', 'dsh-tui'), { recursive: true })

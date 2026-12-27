@@ -4,8 +4,9 @@
  * A small, strictly validated JSON file under the user's state directory: the
  * theme preference, reasoning-summary verbosity, mouse capture, expanded tool
  * output, the five layout knobs (`rail`, `timelineRail`, `banner`, `density`,
- * `footer`), the terminal notification mode (`notify`), and the remembered server
- * endpoints (saved servers plus the last one selected). Like prompt history
+ * `footer`), opt-in per-turn timestamps (`timestamps`), the terminal notification
+ * mode (`notify`), and the remembered server endpoints (saved servers plus the
+ * last one selected). Like prompt history
  * (`src/state/history.ts`) this is a convenience, never a requirement: every
  * failure is reported instead of thrown, so a read-only or corrupt state path can
  * never stop the TUI from starting.
@@ -165,6 +166,8 @@ export interface TuiPreferences {
   density?: DensityStyle
   /** Footer chrome (`full` telemetry or `minimal`). */
   footer?: FooterStyle
+  /** Render a compact local HH:MM label on each user turn (default off). */
+  timestamps?: boolean
   /** Terminal notification mode (`auto`, `off`, `bel`, `osc9` or `osc777`). */
   notify?: NotifyMode
   servers?: SavedServer[]
@@ -184,7 +187,7 @@ export interface SavePreferencesResult {
 
 /** Preference fields this version writes; each is validated before it reaches disk. */
 const FIELD_KEYS = [
-  'theme', 'thinking', 'mouse', 'expanded', 'rail', 'timelineRail', 'banner', 'density', 'footer', 'notify', 'servers', 'lastServer',
+  'theme', 'thinking', 'mouse', 'expanded', 'rail', 'timelineRail', 'banner', 'density', 'footer', 'timestamps', 'notify', 'servers', 'lastServer',
 ] as const
 
 /** Keys this version owns; anything else in the file is preserved verbatim on save. */
@@ -314,6 +317,7 @@ function normalizePreferences(input: Record<string, unknown>): TuiPreferences {
   if (density !== undefined) prefs.density = density
   const footer = oneOf(input.footer, FOOTER_VALUES)
   if (footer !== undefined) prefs.footer = footer
+  if (typeof input.timestamps === 'boolean') prefs.timestamps = input.timestamps
   const notify = oneOf(input.notify, NOTIFY_VALUES)
   if (notify !== undefined) prefs.notify = notify
   const servers = normalizeServers(input.servers)

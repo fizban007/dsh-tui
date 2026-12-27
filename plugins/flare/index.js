@@ -4,6 +4,7 @@ import { FlareAdapter } from './src/adapter.js';
 import { followParallelBudget } from './src/budget.js';
 import { discoverServers as discoverFlareServers } from './src/discovery.js';
 import { allowUnsafe } from './src/state.js';
+import { validateCompactionThreshold } from './src/compaction-threshold.js';
 
 const { default: z } = await importHostDsh('@deepseek-ai/schemastery');
 
@@ -43,6 +44,13 @@ export const Config = z.object({
 export function apply(ctx, config) {
   const adapter = new FlareAdapter(ctx, config);
   const progressListeners = new Set();
+  const compactionService = () => {
+    try {
+      return ctx.get('compaction');
+    } catch {
+      return undefined;
+    }
+  };
   ctx.provide('flare', {
     adapter,
     /** The live Flare client: a getter, so a `/servers` endpoint switch is seen everywhere. */
@@ -98,6 +106,39 @@ export function apply(ctx, config) {
     /** Drop a session's answer format once the session closes. */
     clearAnswerFormat(sessionId) {
       adapter.clearAnswerFormat(sessionId);
+    },
+    /**
+     * Current Flare compaction threshold (context-window fraction, 0.50–0.95), read
+     * from the live `flare-compaction` engine mounted as `ctx.compaction`.
+     */
+    getCompactionThreshold() {
+      const compaction = compactionService();
+      if (compaction !== undefined && typeof compaction.getCompactionThreshold === 'function') {
+        return compaction.getCompactionThreshold();
+      }
+      const configured = compaction?.config?.thresholdRatio;
+      if (typeof configured === 'number' && Number.isFinite(configured)) return configured;
+      throw new Error('compaction threshold needs the flare-compaction engine in this profile');
+    },
+    /**
+     * Update the live compaction threshold used by subsequent compaction checks; strictly
+     * validates [0.50, 0.95] and returns the applied ratio.
+     *
+     * @param {unknown} ratio
+     * @returns {number}
+     */
+    setCompactionThreshold(ratio) {
+      const next = validateCompactionThreshold(ratio);
+      const compaction = compactionService();
+      if (compaction !== undefined && typeof compaction.setCompactionThreshold === 'function') {
+        const applied = compaction.setCompactionThreshold(next);
+        return typeof applied === 'number' && Number.isFinite(applied) ? applied : next;
+      }
+      if (compaction !== undefined && compaction.config !== undefined && typeof compaction.config === 'object') {
+        Object.assign(compaction.config, { thresholdRatio: next });
+        return next;
+      }
+      throw new Error('compaction threshold needs the flare-compaction engine in this profile');
     },
     /** Publish one JSON-serializable worker progress event to local listeners. */
     emitWorkerProgress(event) {

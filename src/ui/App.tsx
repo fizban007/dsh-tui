@@ -28,7 +28,7 @@ import {
 } from '../core/paste.js'
 import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
-import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffTab } from './diff.js'
+import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffLayout, type DiffTab } from './diff.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
 import {
@@ -538,7 +538,7 @@ export function App({
    */
   onThemeChange?: (theme: ThemeName, palette: Palette) => void
   /** The live transcript layout knobs, so the exit transcript matches what the user saw. */
-  onLayoutChange?: (layout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle }) => void
+  onLayoutChange?: (layout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle; timestamps: boolean }) => void
   /** The theme registry to resolve against (built-ins, plus any custom `config.toml` themes). */
   themeRegistry?: readonly ThemeMeta[]
   /** The `auto` dark/light pairing from `config.toml [ui]`. */
@@ -696,6 +696,7 @@ export function App({
       banner: initialPreferences?.banner ?? 'full',
       density: initialPreferences?.density ?? 'comfortable',
       footer: initialPreferences?.footer ?? 'full',
+      timestamps: initialPreferences?.timestamps ?? false,
       notify: initialNotifyMode,
     },
   })
@@ -721,6 +722,7 @@ export function App({
   const bannerStyle = uiState.prefs.banner
   const density = uiState.prefs.density
   const footerStyle = uiState.prefs.footer
+  const timestamps = uiState.prefs.timestamps
   const expanded = uiState.prefs.expanded
   const mousePref = uiState.prefs.mouse
   const turnRail: TurnRail = turnRailById(railStyle)
@@ -1068,8 +1070,10 @@ export function App({
   const searchOpen = uiState.search.open
   const searchQuery = uiState.search.query
   const searchIndex = uiState.search.index
-  /** `/diff`: the working-tree diff overlay, the tab it is showing and its scroll offset. */
-  const [diffOverlay, setDiffOverlay] = useState<{ data: WorkingTreeDiffOk; tab: DiffTab; scroll: number } | undefined>(undefined)
+  /** `/diff`: the working-tree diff overlay, its tab, layout mode and scroll offset. */
+  const [diffOverlay, setDiffOverlay] = useState<{
+    data: WorkingTreeDiffOk; tab: DiffTab; scroll: number; layout: DiffLayout
+  } | undefined>(undefined)
   const [anchor, setAnchor] = useState<number | null>(null)
   const [toolOpen, setToolOpen] = useState<Map<string, boolean>>(() => new Map())
   const [reasoningOpen, setReasoningOpen] = useState<Map<number, boolean>>(() => new Map())
@@ -1316,7 +1320,9 @@ export function App({
   // The exit transcript follows the live layout knobs too (`plainTranscript` in tui.tsx).
   const onLayoutChangeRef = useRef(onLayoutChange)
   onLayoutChangeRef.current = onLayoutChange
-  useEffect(() => { onLayoutChangeRef.current?.({ rail: turnRail, banner: bannerStyle, density }) }, [turnRail, bannerStyle, density])
+  useEffect(() => {
+    onLayoutChangeRef.current?.({ rail: turnRail, banner: bannerStyle, density, timestamps })
+  }, [turnRail, bannerStyle, density, timestamps])
   // An open approval modal re-renders on every timer tick and keypress with the SAME request:
   // the profile's customization is memoised by request identity (id, tool, reason, profile,
   // bridge methods) so a 1 MB Flare reason is not re-split into preview rows every frame.
@@ -1501,11 +1507,21 @@ export function App({
   // running. Rebuilding the overlay on every tick would burn a frame for a view whose
   // data, tab and width did not change.
   const overlayLines = useMemo(
-    () => (diffOverlay === undefined ? [] : buildDiffOverlayLines(diffOverlay.data, diffOverlay.tab, width)),
-    [diffOverlay?.data, diffOverlay?.tab, width],
+    () => (diffOverlay === undefined ? [] : buildDiffOverlayLines(diffOverlay.data, diffOverlay.tab, width, diffOverlay.layout)),
+    [diffOverlay?.data, diffOverlay?.tab, diffOverlay?.layout, width],
   )
   const overlayMaxScroll = Math.max(0, overlayLines.length - overlayViewport)
   const overlayScroll = Math.min(diffOverlay?.scroll ?? 0, overlayMaxScroll)
+  // A layout toggle, tab change or terminal resize can shrink the overlay below the
+  // current scroll offset; clamp the stored offset too so the next key/wheel step starts
+  // from the visible range instead of a stale position past the end.
+  useEffect(() => {
+    setDiffOverlay(current => {
+      if (current === undefined) return current
+      const clamped = Math.max(0, Math.min(overlayMaxScroll, current.scroll))
+      return clamped === current.scroll ? current : { ...current, scroll: clamped }
+    })
+  }, [overlayMaxScroll, diffOverlay?.layout, diffOverlay?.tab])
   const showFlash = (text: string, seconds = 4): void => { setFlash({ text, until: Date.now() + seconds * 1000 }) }
 
   /** Shift+Tab: cycle the session's permission preset without touching the composer. */
@@ -1933,6 +1949,7 @@ export function App({
       detail: notifyModeDetail(uiState.prefs.notify, notificationOptions?.env ?? process.env),
       value: 'notify',
     },
+    { label: 'Timestamps', detail: uiState.prefs.timestamps ? 'on' : 'off', value: 'timestamps' },
   ]
 
   const openConfigPicker = (): void => {
@@ -2000,6 +2017,11 @@ export function App({
       showFlash(next ? 'Mouse capture: on' : 'Mouse capture: off', 2)
     },
     notify: () => cycleConfigPref('notify', NOTIFY_MODES, 'Notifications'),
+    timestamps: () => {
+      const next = !ui.get().prefs.timestamps
+      persistPrefs({ timestamps: next })
+      showFlash(`Timestamps: ${next ? 'on' : 'off'}`, 2)
+    },
   }
 
   const openPresetPicker = async (): Promise<void> => {
@@ -2595,7 +2617,6 @@ export function App({
       }
       return
     }
-    const maxScroll = Math.max(0, buildDiffOverlayLines(res, tab, width).length - overlayViewport)
     // The overlay owns the frame from here on: a press armed on the view underneath it ends
     // in this tick, and bottom-row hit-testing stays off until the overlay's own frame paints
     // (Round-4 T03, T04).
@@ -2603,7 +2624,16 @@ export function App({
     setDiffOverlay(current => {
       // A refresh that lands after the overlay was closed must not reopen it.
       if (keepScroll && current === undefined) return current
-      return { data: res, tab, scroll: keepScroll ? Math.min(current?.scroll ?? 0, maxScroll) : 0 }
+      // A fresh open starts unified; a refresh keeps the current layout and clamps the
+      // scroll offset to the new content's end.
+      const layout: DiffLayout = keepScroll ? (current?.layout ?? 'unified') : 'unified'
+      const maxScroll = Math.max(0, buildDiffOverlayLines(res, tab, width, layout).length - overlayViewport)
+      return {
+        data: res,
+        tab,
+        layout,
+        scroll: keepScroll ? Math.min(current?.scroll ?? 0, maxScroll) : 0,
+      }
     })
   }
 
@@ -2758,6 +2788,17 @@ export function App({
         break
       }
       case '/config': openConfigPicker(); break
+      case '/timestamps': {
+        const arg = args.trim().toLowerCase()
+        if (arg.length > 0 && arg !== 'on' && arg !== 'off') {
+          controller.addNotice('Usage: /timestamps [on|off]', 'dim')
+          break
+        }
+        const next = arg === 'on' ? true : arg === 'off' ? false : !ui.get().prefs.timestamps
+        persistPrefs({ timestamps: next })
+        showFlash(`Timestamps: ${next ? 'on' : 'off'}`, 2)
+        break
+      }
       case '/resume': await openSessionsPicker('Resume a session'); break
       case '/sessions': await openSessionsPicker('Sessions'); break
       case '/delete': {
@@ -3409,7 +3450,7 @@ export function App({
   const clockNow = Date.now()
   const transcript = buildLogLinesSplit(
     state, contentWidth, expanded, palette, folds, renderCache.current, profile, clockNow,
-    { includeStreaming: true, rail: turnRail, banner: bannerStyle, density },
+    { includeStreaming: true, rail: turnRail, banner: bannerStyle, density, timestamps },
   )
   const liveStart = Math.min(transcript.liveStart, transcript.lines.length)
   const committedLines = liveStart >= transcript.lines.length ? transcript.lines : transcript.lines.slice(0, liveStart)
@@ -3962,8 +4003,9 @@ export function App({
           if (current === undefined) return current
           // Reuse the memoised rows (`overlayLines` above): rebuilding a 512 KiB overlay on
           // every wheel tick would burn a frame for a scroll whose data did not change.
-          const max = Math.max(0, overlayLines.length - overlayViewport)
-          return { ...current, scroll: Math.max(0, Math.min(max, current.scroll + direction * step)) }
+          const max = overlayMaxScroll
+          const base = Math.max(0, Math.min(max, current.scroll))
+          return { ...current, scroll: Math.max(0, Math.min(max, base + direction * step)) }
         })
       }
       return
@@ -4408,6 +4450,22 @@ export function App({
         const nextTab = DIFF_TABS[(DIFF_TABS.indexOf(diffOverlay.tab) + 1) % DIFF_TABS.length] ?? 'all'
         // A new tab is new content: reading it starts at the top.
         setDiffOverlay(current => current === undefined ? current : { ...current, tab: nextTab, scroll: 0 })
+        return
+      }
+      if (chunk === 's' && plain) {
+        setDiffOverlay(current => {
+          if (current === undefined) return current
+          const nextLayout: DiffLayout = current.layout === 'split' ? 'unified' : 'split'
+          const nextMax = Math.max(
+            0,
+            buildDiffOverlayLines(current.data, current.tab, width, nextLayout).length - overlayViewport,
+          )
+          return {
+            ...current,
+            layout: nextLayout,
+            scroll: Math.max(0, Math.min(nextMax, current.scroll)),
+          }
+        })
         return
       }
       if (key.escape || (chunk === 'q' && plain) || (key.ctrl && chunk === 'c')) {
@@ -5202,10 +5260,10 @@ export function App({
       ? Array.from({ length: Math.max(0, overlayViewport - body.length) }, () => ({ spans: [] }))
       : []
     overlayRender = safeRows([
-      diffOverlayHeader(diffOverlay.data, diffOverlay.tab, width),
+      diffOverlayHeader(diffOverlay.data, diffOverlay.tab, width, diffOverlay.layout),
       ...body,
       ...padding,
-      diffOverlayFooter(overlayScroll, overlayLines.length, overlayViewport, width),
+      diffOverlayFooter(overlayScroll, overlayLines.length, overlayViewport, width, diffOverlay.layout),
     ], width)
   }
 
@@ -5254,7 +5312,7 @@ export function App({
     const current = staticFeed.current
     // The layout the committed rows are currently laid out through: a width change OR a
     // rail/banner/density change invalidates the cached `prefixRows` just as a resize does.
-    const layoutKey = `${contentWidth}:${turnRail.id}:${bannerStyle}:${density}`
+    const layoutKey = `${contentWidth}:${turnRail.id}:${bannerStyle}:${density}:${timestamps ? 'ts' : 'nots'}`
     // Reasoning mode, the expanded flag and any fold map change how tall an already-printed
     // item renders, so they invalidate the cached `prefixRows` too (v0.6.3 review M01).
     const layoutSame = current.layoutKey === layoutKey
@@ -5291,7 +5349,7 @@ export function App({
         }
         printedRows = buildLogLinesSplit(
           prefixState, contentWidth, expanded, palette, folds, staticPrefixCache.current, profile,
-          undefined, { includeStreaming: false, rail: turnRail, banner: bannerStyle, density },
+          undefined, { includeStreaming: false, rail: turnRail, banner: bannerStyle, density, timestamps },
         ).lines.length
       }
       const fresh = committedLines.slice(Math.min(printedRows, committedLines.length))

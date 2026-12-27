@@ -6,7 +6,7 @@ A fast, terminal-native Ink/React TUI, JSON-RPC bridge, and profile wrapper for 
 
 `dsh-tui` has two goals:
 
-1. **A personalized, high-ergonomics `dsh` TUI** — fullscreen and inline modes, fast memoized rendering, git-backed `/rewind` checkpoints, interactive `/diff`, `/export`, `/config`, `/theme`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing, and self-updates — attaching to any `dsh` profile without modifying it on disk.
+1. **A personalized, high-ergonomics `dsh` TUI** — fullscreen and inline modes, fast memoized rendering, git-backed `/rewind` checkpoints, interactive `/diff` (with wide side-by-side split), opt-in per-turn timestamps, `/export`, `/config`, `/theme`, `!` local shell, `Ctrl+G` `$EDITOR`, smart paste folding, prompt queueing, and self-updates — attaching to any `dsh` profile without modifying it on disk.
 2. **A standalone, customizable `flare-code`-compatible harness outside the Flare monorepo** — bundling the Flare continuation-gRPC provider, `scout`/`audit`/`modify` copy-on-write workers (with `grep` and safety screening), `/btw` side questions, mDNS `/servers` switching, and schema-constrained compaction cleanly as `dsh` plugins. Because everything in `dsh` is a Cordis plugin, `dsh` serves as an ideal modular substrate for customizing and extending the harness independently.
 
 It works out of the box with **vanilla `dsh`** (no Flare server required), and enables the full Flare workflow whenever you attach `-p flare` to a Flare endpoint.
@@ -141,7 +141,7 @@ Key `dst exec` flags:
 ## Features
 
 - **Optional git worktrees** (`-w [name]` / `--worktree [name]`, `--worktree-ref <ref>`): thin `git worktree add ... -- <ref>` wrapper under `$XDG_STATE_HOME/dsh-tui/worktrees/<repoSlug>/<name>` on branch `dst/<name>`, reusable and never auto-deleted (an existing worktree ignores `--worktree-ref` without resetting its branch), for both the interactive TUI and `dst exec`.
-- **Fullscreen & `--inline` modes** with full CommonMark/GFM streaming Markdown, clickable OSC 8 links, 14 built-in themes + `ansi` terminal-native mode + custom `[themes.<name>]` overrides (filterable live-preview `/theme` picker with startup `OSC 11 + DA1` background detection), configurable layout knobs in `/config` (`freehand` vs `spineless` rail, timeline rail, banner, density, minimal footer), and responsive narrow-terminal footer degradation.
+- **Fullscreen & `--inline` modes** with full CommonMark/GFM streaming Markdown, clickable OSC 8 links, 14 built-in themes + `ansi` terminal-native mode + custom `[themes.<name>]` overrides (filterable live-preview `/theme` picker with startup `OSC 11 + DA1` background detection), configurable preferences in `/config` (`freehand` vs `spineless` rail, timeline rail, banner, density, minimal footer, notifications and opt-in per-turn Timestamps), and responsive narrow-terminal footer degradation.
 - **Coding-loop ergonomics:**
   - `!cmd` local shell passthrough (foldable transcript card, `Esc` cancel, never sent to the model)
   - `Ctrl+G` external `$VISUAL`/`$EDITOR` composer with clean TTY suspend/restore
@@ -152,7 +152,8 @@ Key `dst exec` flags:
   - Background jobs and individual subagent control on the `dsh-tui` profile: `/jobs` lists this session's jobs (running first, bounded, with `/jobs kill <id>` when the bridge advertises job-kill) and `/subagents` lists active/recent child runs with stable `#n` indices (running lanes carry the same compact `#n`); `/subagents cancel [#|id]` interrupts one running child through the mounted subagent runner without stopping the main turn. Flare and stock profiles keep these DST verbs off their surfaces.
   - Dynamic `/<skill-name>` autocomplete for loaded DSH skills with user invocation enabled (tab-completes with a trailing space and submits through the normal prompt path so DSH injects the skill instructions)
   - In-TUI `/doctor` offline diagnostics card (Node.js, `dsh`, `DSH_HOME`/profiles, git, clipboard, terminal/TTY) sharing `dst doctor` checks and secret redaction
-  - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs
+  - Interactive scrollable `/diff [all|unstaged|staged]` overlay with intra-line word diffs; press `s` at ≥140 columns to toggle a side-by-side split view (old/deletions left, new/additions right with a `│` divider, line numbers, hunk headers and word-diff highlights), which gracefully falls back to unified below 140 columns with a `≥140 cols` hint and clamps scroll on toggle/resize
+  - Opt-in per-turn timestamps: `/timestamps [on|off]` or `/config` → Timestamps (or `[ui] timestamps = true`) right-aligns a compact dim local `HH:MM` label on each user turn's first band row (off by default; timestamped turns draw no extra rows)
   - `/export [path]` redacted Markdown export, `/status` KV-cache/token breakdown, `/context` loaded-context report (model, window, tokens, messages, tools, instructions, skills, MCP), and `/rename <new title>` persistent session titles
 - **Sessions, `/fork`, and `/rewind`:**
   - Shared `$DSH_HOME/sessions` store across profiles with full paged history replay, `/fork [name]` branching, and `/sessions` / `/resume` pickers that filter metadata locally and — when the profile mounts `ctx.sessionSearch` (DSH 0.4.x base profiles, including `dsh-tui` and `flare`) — debounce workspace full-text search across prompts, responses, thinking and tool activity, showing compact `[field] snippet` badges and body-matched sessions that can be resumed directly (with a dim `indexing…` hint while the cold index builds; DSH 0.3.x / profiles without search keep the local filter).
@@ -162,6 +163,7 @@ Key `dst exec` flags:
 - **Flare profile (`-p flare`):**
   - Two-level coordinator with isolated copy-on-write `scout`, `audit`, and `modify` workers (`read`, `grep`, `edit`, `write`, `shell`, `finish`, plus `view_image` and visual `image_pins` on vision-capable servers).
   - Live worker lanes with rolling tool activity, fixed-height worker thinking preview (1 reserved row by default, 5 reserved rows in `/thinking full` for jitter-free parallel lanes), `/btw` side questions off the live trunk continuation, and `/servers` mDNS discovery + live endpoint switching with credential confirmation.
+  - Live compaction threshold control: `/compaction [0.50-0.95 | 50%-95%]` reports or sets the Flare `thresholdRatio` (`0.50`–`0.95`, default `0.85`) through the capability-gated `flare/set-compaction-threshold` bridge verb so subsequent compaction checks honor the new value; the command is hidden on `dsh-tui` and `--stock`/bare bridges.
   - Structured approval modals with visible control-character escaping and `v` full-command inspection.
 
 ## Commands, Keys & Mouse
@@ -169,8 +171,8 @@ Key `dst exec` flags:
 **Slash commands:**
 - **Conversation:** `/copy [n | code [n]]`, `/diff [all|unstaged|staged]`, `/export [path]`, `/thinking`
 - **Session:** `/new` (`/clear`), `/resume`, `/sessions`, `/delete [id-or-title]`, `/fork [name]` (`/branch`), `/rename <new title>`, `/rewind [n]`, `/status`, `/context`, `/cwd` (`/cd`), `/preset`, `/quit` (`/exit`)
-- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/diag`, `/doctor`, `/help`
-- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp`, `/jobs [kill <id>]`, `/subagents [cancel [#|id]]` (`dsh-tui` profile; `/skills`, `/mcp`, `/jobs` and `/subagents` appear when the attached bridge advertises the mounted services — Flare disables `jobs` and `subagent` so those DST commands stay hidden there); loaded user-invocable skills also appear as dynamic `/<skill-name>` rows in the `/` menu and `/help` (Tab inserts `/<skill-name> ` and Enter submits the prompt for DSH to expand; built-in commands win name collisions); `/servers [<url>|rm <url>]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
+- **Model & settings:** `/model`, `/effort`, `/config`, `/theme [auto|<name>]`, `/mouse`, `/timestamps [on|off]`, `/compaction [0.50-0.95 | 50%-95%]` (`flare` profile; gated by `flare/set-compaction-threshold`), `/diag`, `/doctor`, `/help`
+- **Profile-specific:** `/btw <question>` (`dsh-tui` and `flare`); `/todos`, `/skills [filter]`, `/mcp`, `/jobs [kill <id>]`, `/subagents [cancel [#|id]]` (`dsh-tui` profile; `/skills`, `/mcp`, `/jobs` and `/subagents` appear when the attached bridge advertises the mounted services — Flare disables `jobs` and `subagent` so those DST commands stay hidden there); loaded user-invocable skills also appear as dynamic `/<skill-name>` rows in the `/` menu and `/help` (Tab inserts `/<skill-name> ` and Enter submits the prompt for DSH to expand; built-in commands win name collisions); `/servers [<url>|rm <url>]` and `/compaction [0.50-0.95 | 50%-95%]` (`flare` profile); `/compact`, `/permission`, `/plan`, `/goal` when served by the attached profile.
 
 **Keybindings:**
 - `Enter` send / steer while busy · `Tab` complete / queue while busy · `Shift+Tab` cycle permission preset · `Alt+Enter` / `Ctrl+J` newline
@@ -182,6 +184,7 @@ Key `dst exec` flags:
 - `Ctrl+V` / `Alt+V` attach a clipboard image · drop/bracketed-paste a local image path or accept an `@image` mention to attach it as `[Image #N]` (atomic pill; `Ctrl+Z` undo, `Alt+S` stash/restore, 8 per turn, 16 MiB each)
 - `Esc` cancel (`/btw` first; Flare workers interrupt the active tool first, then a second `Esc` stops the turn) · `Esc Esc` on empty idle prompt opens rewind picker
 - `PgUp`/`PgDn`/`Home`/`End` scroll · `Ctrl+L` redraw · `?` shortcuts on empty prompt · `Ctrl+C` cancel/clear/quit · `Ctrl+D` quit when empty (in `/sessions`, deletes a highlighted non-current row after confirmation when advertised)
+- In `/diff`: `↑↓`/`j`/`k` scroll · `PgUp`/`PgDn` page · `Tab` switch (All/Unstaged/Staged) · `s` toggle unified/side-by-side at ≥140 cols · `r` refresh · `Esc`/`q` close
 
 **Mouse:** click thinking/tool blocks, worker lanes, `/btw` cards, or user prompt arrows to fold/expand; drag to select and copy via OSC 52; wheel scrolls transcripts and modals; right-edge timeline rail jumps directly to turns; `/mouse` releases mouse capture to the terminal.
 
@@ -203,6 +206,7 @@ timelineRail = "auto"               # auto | off
 banner = "full"                     # full | compact | hidden
 density = "comfortable"             # comfortable | compact
 footer = "full"                     # full | minimal
+timestamps = false                  # show a compact local HH:MM on each user turn (off by default)
 notify = "auto"                     # auto | off | bel | osc9 | osc777 (turn complete, approvals, input)
 
 [themes.my-tokyo]
@@ -223,7 +227,7 @@ patches = ["~/patches/extra.yml"]   # optional extra --patch overlays
 SOME_FLAG = "1"
 ```
 
-Precedence: CLI flags > `DSH_TUI_PROFILE` (profile name) / `[profiles.<name>]` > dsh profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme` and `/config`, including the Notifications row) > `[ui]` defaults (including read-only `notify`) > built-in defaults. `notify = "auto"` picks OSC 777 for Ghostty/kitty/VTE/rxvt, OSC 9 for iTerm2/WezTerm/Windows Terminal/ConEmu, and BEL inside tmux/screen or on unknown terminals.
+Precedence: CLI flags > `DSH_TUI_PROFILE` (profile name) / `[profiles.<name>]` > dsh profile `agent-default-model` > built-in defaults. UI settings resolve `DSH_TUI_THEME` > `$XDG_STATE_HOME/dsh-tui/preferences.json` (saved via `/theme`, `/config` and `/timestamps`, including the Notifications and Timestamps rows) > `[ui]` defaults (including read-only `timestamps` and `notify`) > built-in defaults. `notify = "auto"` picks OSC 777 for Ghostty/kitty/VTE/rxvt, OSC 9 for iTerm2/WezTerm/Windows Terminal/ConEmu, and BEL inside tmux/screen or on unknown terminals.
 
 Environment variables:
 - `DSH_HOME` — `dsh` home / session store (default `~/.dsh`)

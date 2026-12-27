@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { flareProfile } from '../src/profiles/flare/index.js'
 import {
+  describeCompactionThreshold, parseCompactionThresholdArg, runCompactionCommand,
+} from '../src/profiles/flare/compaction.js'
+import { shownCommands } from '../src/core/commands.js'
+import {
   MAX_WORKER_THINKING_TAIL_LINES, WORKER_THINKING_EXPANDED_ROWS, btwLines, workerActivityRows, workerLaneLines,
 } from '../src/profiles/flare/render.js'
 import {
@@ -8,7 +12,7 @@ import {
   flareWorkerRecordFor, grantFlareSession, parseFlareWorkerRecord, resetFlareState, type FlareWorkerRecord,
 } from '../src/profiles/flare/state.js'
 import type { SessionState, WorkerActivity, WorkerProgress } from '../src/core/session.js'
-import type { ToolEntry } from '../src/profiles/types.js'
+import type { ProfileController, ToolEntry } from '../src/profiles/types.js'
 import { SessionController, type Item } from '../src/ui/controller.js'
 import {
   approvalWarningRow, CONTROL_WARNING_TEXT, FOOTER_SPINNER, PREVIEW_MAX_ROWS, normalizeApprovalPreview,
@@ -2513,5 +2517,118 @@ describe('permission footer badge reflects allowUnsafe (v0.6.1)', () => {
     expect(flareProfile.chrome?.footerBadges?.(
       stateWith({ permissionPreset: 'workspace-write', bridgeProfile: { allowUnsafe: true } }), 100,
     )).toEqual([])
+  })
+})
+
+describe('flare /compaction command (Piece #8 live Flare compaction threshold)', () => {
+  function harness(handler: (method: string, params?: unknown) => unknown = () => ({ threshold: 0.85 })): {
+    controller: ProfileController
+    notices: Array<{ text: string; style?: string }>
+    requests: Array<{ method: string; params?: unknown }>
+  } {
+    const state = stateWith({ bridgeMethods: ['session/cancel', 'flare/set-compaction-threshold'] })
+    const fake = fakeHost(state)
+    const requests: Array<{ method: string; params?: unknown }> = []
+    fake.host.request = async (method: string, params?: unknown) => {
+      requests.push({ method, ...(params === undefined ? {} : { params }) })
+      return await handler(method, params)
+    }
+    const controller: ProfileController = {
+      profileHost: fake.host,
+      getSnapshot: () => fake.snapshot(),
+      answerApproval: () => {},
+      addInfo: () => {},
+    }
+    return { controller, notices: fake.notices, requests }
+  }
+
+  it('registers /compaction gated on flare/set-compaction-threshold and absent from DST/core surfaces', () => {
+    const spec = flareProfile.commands?.find(command => command.name === '/compaction')
+    expect(spec).toMatchObject({
+      name: '/compaction',
+      group: 'Model',
+      kind: 'local',
+      requires: 'flare/set-compaction-threshold',
+    })
+    expect(spec?.about).toContain('/compaction [0.50-0.95 | 50%-95%]')
+    // Hidden without the advertised capability (dsh-tui / stock / bare bridge).
+    expect(shownCommands(undefined, flareProfile.commands, ['session/cancel']).map(command => command.name))
+      .not.toContain('/compaction')
+    expect(shownCommands(undefined, flareProfile.commands, []).map(command => command.name))
+      .not.toContain('/compaction')
+    expect(shownCommands(undefined, flareProfile.commands, ['flare/set-compaction-threshold']).map(command => command.name))
+      .toContain('/compaction')
+    // Unknown capabilities keep it visible like the other profile-gated commands.
+    expect(shownCommands(undefined, flareProfile.commands).map(command => command.name))
+      .toContain('/compaction')
+    // The plain core command list never owns /compaction.
+    expect(shownCommands(undefined, undefined, ['flare/set-compaction-threshold']).map(command => command.name))
+      .not.toContain('/compaction')
+  })
+
+  it('reads and reports the current threshold with no arguments', async () => {
+    const { controller, notices, requests } = harness(() => ({ threshold: 0.85 }))
+    await runCompactionCommand(controller, '')
+    expect(requests).toEqual([{ method: 'flare/set-compaction-threshold', params: {} }])
+    expect(notices).toEqual([{
+      text: 'Compaction threshold: 85% (0.85) · range 0.50–0.95',
+      style: 'dim',
+    }])
+    expect(describeCompactionThreshold(0.85)).toBe('Compaction threshold: 85% (0.85) · range 0.50–0.95')
+  })
+
+  it('sets a ratio or percentage through the bridge and confirms the applied threshold', async () => {
+    for (const [arg, expected] of [
+      ['0.75', 0.75],
+      ['75%', 0.75],
+      ['0.50', 0.50],
+      ['50%', 0.50],
+      ['0.95', 0.95],
+      ['95%', 0.95],
+    ] as const) {
+      expect(parseCompactionThresholdArg(arg), arg).toBe(expected)
+      const { controller, notices, requests } = harness((_method, params) => ({
+        threshold: (params as { threshold?: number } | undefined)?.threshold,
+      }))
+      await runCompactionCommand(controller, arg)
+      expect(requests, arg).toEqual([{ method: 'flare/set-compaction-threshold', params: { threshold: expected } }])
+      expect(notices, arg).toHaveLength(1)
+      expect(notices[0]?.style, arg).toBe('dim')
+      expect(notices[0]?.text, arg).toContain(`${Math.round(expected * 100)}%`)
+      expect(notices[0]?.text, arg).toContain(expected === 0.50 ? '0.50' : expected === 0.95 ? '0.95' : String(expected))
+      expect(notices[0]?.text, arg).toContain('range 0.50–0.95')
+    }
+  })
+
+  it('rejects out-of-range, malformed and non-finite inputs without calling the bridge', async () => {
+    for (const arg of ['0.49', '0.951', '30%', '96%', 'abc', 'NaN', 'Infinity', '100', '0', '1', '0.75%']) {
+      const { controller, notices, requests } = harness()
+      await runCompactionCommand(controller, arg)
+      expect(requests, arg).toEqual([])
+      expect(notices, arg).toHaveLength(1)
+      expect(notices[0]?.style, arg).toBe('err')
+      expect(notices[0]?.text, arg).toMatch(/0\.50.*0\.95/)
+    }
+    expect(() => parseCompactionThresholdArg('0.49')).toThrow(/0\.50.*0\.95/)
+    expect(() => parseCompactionThresholdArg('96%')).toThrow(/0\.50.*0\.95/)
+    expect(() => parseCompactionThresholdArg('abc')).toThrow(/0\.50.*0\.95/)
+  })
+
+  it('dispatches through flareProfile.handleCommand and reports bridge failures cleanly', async () => {
+    const ok = harness(() => ({ threshold: 0.85 }))
+    expect(flareProfile.handleCommand?.('/compaction', '/compaction', '', ok.controller)).toBe(true)
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(ok.requests).toHaveLength(1)
+    expect(ok.notices[0]?.text).toContain('Compaction threshold: 85% (0.85)')
+    expect(flareProfile.handleCommand?.('/compaction', '/compaction', '0.75', ok.controller)).toBe(true)
+    await new Promise(resolve => { setImmediate(resolve) })
+    expect(ok.requests.at(-1)).toEqual({ method: 'flare/set-compaction-threshold', params: { threshold: 0.75 } })
+
+    const failing = harness(() => { throw new Error('bridge offline') })
+    await runCompactionCommand(failing.controller, '0.75')
+    expect(failing.notices[0]).toEqual({
+      text: 'compaction threshold failed: bridge offline',
+      style: 'err',
+    })
   })
 })

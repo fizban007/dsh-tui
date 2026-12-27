@@ -609,6 +609,10 @@ export interface LogRenderCache {
   banner: BannerStyle | undefined
   /** The transcript density the cached rows were rendered with. */
   density: DensityStyle | undefined
+  /** Whether per-turn timestamp labels were rendered. */
+  timestamps: boolean
+  /** The timestamp formatter the cached rows were rendered with (test seam identity). */
+  formatTimestamp: ((epochMs: number) => string | undefined) | undefined
   /** Whether the cached rows included the transient streaming tail. */
   includeStreaming: boolean
   /**
@@ -645,6 +649,8 @@ export function createLogRenderCache(): LogRenderCache {
     rail: undefined,
     banner: undefined,
     density: undefined,
+    timestamps: false,
+    formatTimestamp: undefined,
     includeStreaming: false,
     liveReasoning: '',
     liveText: '',
@@ -668,6 +674,8 @@ function renderKeyMatches(
   rail: TurnRail,
   banner: BannerStyle,
   density: DensityStyle,
+  timestamps: boolean,
+  formatTimestamp: ((epochMs: number) => string | undefined) | undefined,
   includeStreaming: boolean,
 ): boolean {
   return cache.width === width
@@ -678,6 +686,8 @@ function renderKeyMatches(
     && cache.rail === rail
     && cache.banner === banner
     && cache.density === density
+    && cache.timestamps === timestamps
+    && cache.formatTimestamp === formatTimestamp
     && cache.includeStreaming === includeStreaming
     // File hyperlinks resolve against the session's cwd: a `/cwd` change re-renders them.
     && cache.cwd === state.cwd
@@ -1297,6 +1307,89 @@ function renderAssistantBlock(block: Extract<TurnBlock, { kind: 'assistant' }>, 
   })
 }
 
+/**
+ * Format one finite epoch timestamp as a compact local `HH:MM` label. Pure and injectable:
+ * pass an IANA `timeZone` (e.g. `'UTC'`) to make tests independent of the host timezone;
+ * absent it reads the local clock like the TUI does. Invalid values return `undefined`.
+ */
+export function formatTurnTimestamp(epochMs: unknown, timeZone?: string): string | undefined {
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs)) return undefined
+  const date = new Date(epochMs)
+  if (Number.isNaN(date.getTime())) return undefined
+  if (timeZone === undefined) {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(date)
+    const hour = parts.find(part => part.type === 'hour')?.value
+    const minute = parts.find(part => part.type === 'minute')?.value
+    if (hour === undefined || minute === undefined) return undefined
+    return `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`
+  } catch {
+    return undefined
+  }
+}
+
+/** Split one wrapped row's spans at a cell budget, preserving each span's style. */
+function splitSpansAtWidth(spans: readonly Span[], maxWidth: number): { head: Span[]; tail: Span[] } {
+  const head: Span[] = []
+  const tail: Span[] = []
+  let used = 0
+  for (const span of spans) {
+    if (span.text.length === 0) continue
+    if (used >= maxWidth) {
+      tail.push({ ...span })
+      continue
+    }
+    let headText = ''
+    let tailText = ''
+    let overflowed = false
+    for (const segment of graphemeSegments(span.text)) {
+      const cells = graphemeWidth(segment)
+      if (!overflowed && cells > 0 && used + cells > maxWidth) overflowed = true
+      if (overflowed) tailText += segment
+      else {
+        headText += segment
+        used += cells
+      }
+    }
+    if (headText.length > 0) head.push({ ...span, text: headText })
+    if (tailText.length > 0) tail.push({ ...span, text: tailText })
+  }
+  return { head: mergeSpans(head), tail: mergeSpans(tail) }
+}
+
+/**
+ * Wrap one user prompt's spans while reserving `firstWidth` cells on the first visual row
+ * (leaving room for a right-aligned timestamp label). Later rows wrap at the full `width`.
+ * Without a reserved first width this is exactly `wrapParagraphs(content, width)`.
+ */
+function wrapUserContent(content: Span[], width: number, firstWidth?: number): RenderedLine[] {
+  if (firstWidth === undefined || firstWidth >= width) return wrapParagraphs(content, width)
+  const wrapped = wrapParagraphs(content, width)
+  const first = wrapped[0]
+  if (first === undefined || cellWidth(plain(first.spans)) <= firstWidth) return wrapped
+  const split = splitSpansAtWidth(first.spans, firstWidth)
+  // The remaining text of this paragraph continues in the immediately following soft-wrapped
+  // rows (if any); keep its rows marked `softWrap` so copying joins them back.
+  const continuation: Span[] = [...split.tail]
+  let next = 1
+  while (next < wrapped.length && wrapped[next]?.softWrap === true) {
+    continuation.push(...(wrapped[next]?.spans ?? []))
+    next += 1
+  }
+  const reflowed = continuation.length > 0
+    ? wrapSpans(continuation, width).map(line => ({ spans: line.spans, softWrap: true as const }))
+    : []
+  return [
+    { spans: split.head, ...(first.softWrap === true ? { softWrap: true as const } : {}) },
+    ...reflowed,
+    ...wrapped.slice(next),
+  ]
+}
+
 /** One user prompt band: the ` › ` lead and the full-width banded rows. */
 function renderUserBlock(block: Extract<TurnBlock, { kind: 'user' }>, ctx: LogContext): RenderedLine[] {
   const w = ctx.width
@@ -1313,12 +1406,45 @@ function renderUserBlock(block: Extract<TurnBlock, { kind: 'user' }>, ctx: LogCo
       color: 'accent',
     })
   }
-  const wrapped = wrapParagraphs(content.length > 0 ? content : [{ text: '', bold: true }], w - 3)
+  // Opt-in per-turn timestamp: a compact dim local HH:MM right-aligned on the first band
+  // row. Invalid/missing timestamps draw nothing, and timestamps=false keeps the exact
+  // pre-existing rows (no reserved width, no label).
+  let stamp: string | undefined
+  if (ctx.timestamps === true) {
+    const epoch = typeof item.startedAt === 'number' && Number.isFinite(item.startedAt)
+      ? item.startedAt
+      : item.createdAt
+    if (typeof epoch === 'number' && Number.isFinite(epoch)) {
+      const formatted = ctx.formatTimestamp !== undefined
+        ? ctx.formatTimestamp(epoch)
+        : formatTurnTimestamp(epoch)
+      if (typeof formatted === 'string') {
+        const clean = fitText(sanitizeTerminalText(formatted).replace(/\s+/g, ' ').trim(), 12)
+        const stampWidth = cellWidth(clean)
+        if (stampWidth > 0 && w - 3 - stampWidth - 1 >= 4) stamp = clean
+      }
+    }
+  }
+  const fullWidth = w - 3
+  const wrapped = stamp === undefined
+    ? wrapParagraphs(content.length > 0 ? content : [{ text: '', bold: true }], fullWidth)
+    : wrapUserContent(
+        content.length > 0 ? content : [{ text: '', bold: true }],
+        fullWidth,
+        fullWidth - cellWidth(stamp) - 1,
+      )
   wrapped.forEach((line, index) => {
     const mark: Span[] = index === 0 ? [{ text: ' › ', color: 'accent', bold: true }] : [{ text: '   ' }]
     const spans: Span[] = [...mark.map(span => ({ ...span, bg: 'band' })), ...line.spans.map(span => ({ ...span, bg: 'band' }))]
     const used = cellWidth(plain(spans))
-    if (used < w) spans.push({ text: ' '.repeat(w - used), bg: 'band' })
+    if (index === 0 && stamp !== undefined) {
+      const labelWidth = cellWidth(stamp)
+      const gap = Math.max(0, w - used - labelWidth)
+      if (gap > 0) spans.push({ text: ' '.repeat(gap), bg: 'band' })
+      spans.push({ text: stamp, dim: true, bg: 'band' })
+    } else if (used < w) {
+      spans.push({ text: ' '.repeat(w - used), bg: 'band' })
+    }
     const rendered: RenderedLine = {
       spans: mergeSpans(spans),
       decor: decorOf(mark),
@@ -1469,6 +1595,10 @@ export interface LogRenderOptions {
   banner?: BannerStyle
   /** Transcript density: `comfortable` keeps inter-block spacers, `compact` drops intra-turn ones. */
   density?: DensityStyle
+  /** Render a compact local `HH:MM` label on each user turn's first band row (default off). */
+  timestamps?: boolean
+  /** Test seam replacing the default local timestamp formatter. */
+  formatTimestamp?: (epochMs: number) => string | undefined
 }
 
 /**
@@ -1496,6 +1626,8 @@ export function buildLogLinesSplit(
   const rail = options.rail ?? FREEHAND_RAIL
   const banner = options.banner ?? 'full'
   const density = options.density ?? 'comfortable'
+  const timestamps = options.timestamps === true
+  const formatTimestamp = options.formatTimestamp
   const includeStreaming = options.includeStreaming === true
   // The real terminal width decides the wrap: a 24-cell floor wrapped rows wider than a
   // narrow terminal, and the paint gate (clamp/sanitize) then silently dropped the tail of
@@ -1504,6 +1636,8 @@ export function buildLogLinesSplit(
   const w = Math.max(4, Math.floor(Number.isFinite(width) ? width : 4))
   const ctx: LogContext = {
     width: w, thinking: state.thinking, expanded, palette, profile: activeProfile, rail,
+    ...(timestamps ? { timestamps: true } : {}),
+    ...(formatTimestamp === undefined ? {} : { formatTimestamp }),
     ...(state.profileState === undefined ? {} : { profileState: state.profileState }),
     ...(typeof state.cwd === 'string' && state.cwd.length > 0 ? { cwd: state.cwd } : {}),
     ...(now === undefined ? {} : { now }),
@@ -1512,7 +1646,9 @@ export function buildLogLinesSplit(
   const liveItem = mutableTailStart(state, activeProfile)
   const liveReasoning = resolveLiveReasoning(state)
   const liveText = resolveLiveText(state)
-  const keyHit = cache !== undefined && renderKeyMatches(cache, w, expanded, state, palette, activeProfile, rail, banner, density, includeStreaming)
+  const keyHit = cache !== undefined && renderKeyMatches(
+    cache, w, expanded, state, palette, activeProfile, rail, banner, density, timestamps, formatTimestamp, includeStreaming,
+  )
   // Fold maps are validated per turn (each cached turn compares the fold reads it made), so
   // they are not part of the structural key. The whole-render identity fast path still asks
   // for the very same maps, so a tick with nothing changed costs one check.
@@ -1780,6 +1916,8 @@ export function buildLogLinesSplit(
     cache.rail = rail
     cache.banner = banner
     cache.density = density
+    cache.timestamps = timestamps
+    cache.formatTimestamp = formatTimestamp
     cache.includeStreaming = includeStreaming
     cache.liveReasoning = liveReasoning
     cache.liveText = liveText
@@ -1920,7 +2058,7 @@ export function plainTranscript(
   width: number,
   palette: Palette,
   limit = 1000,
-  options: Pick<LogRenderOptions, 'rail' | 'banner' | 'density'> = {},
+  options: Pick<LogRenderOptions, 'rail' | 'banner' | 'density' | 'timestamps' | 'formatTimestamp'> = {},
 ): string {
   // The scrollback dump is a snapshot, not a feed, so it carries the provisional tail too:
   // a still-streaming answer should not vanish from the transcript when the TUI exits.

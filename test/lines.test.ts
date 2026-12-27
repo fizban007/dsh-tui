@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, diffViewLines, duration, fitText,
+  buildLogLines, buildLogLinesSplit, cellWidth, commandKind, createLogRenderCache, diffViewLines, duration, fitText, formatTurnTimestamp,
   inlineSpans, markdownLines, mutableTailStart, pastTense, plainTranscript, reasoningTitle, sanitizeRow,
   sanitizeTerminalText, sliceViewport, streamingLines, summarySpans, wrapSpans,
   type RenderedLine, type Span,
@@ -1594,6 +1594,91 @@ describe('row decoration (mouse selection skips the gutter)', () => {
     // Every row beneath it hangs off the same spine (` │    `), which copy skips too.
     expect(lines[1]?.decor).toBe(cellWidth(' │    '))
     expect(lines[2]?.decor).toBe(cellWidth(' │    '))
+  })
+})
+
+describe('opt-in per-turn timestamps (Piece #8)', () => {
+  const stamp = new Date(2025, 0, 2, 9, 5, 0).getTime()
+  const fixed = (): string => '09:05'
+
+  it('formats local HH:MM deterministically and rejects invalid timestamps', () => {
+    expect(formatTurnTimestamp(Date.UTC(2025, 0, 2, 9, 5), 'UTC')).toBe('09:05')
+    expect(formatTurnTimestamp(Date.UTC(2025, 11, 31, 23, 59), 'UTC')).toBe('23:59')
+    expect(formatTurnTimestamp(new Date(2025, 0, 2, 14, 7).getTime())).toBe('14:07')
+    for (const bad of [NaN, Infinity, -Infinity, 8.64e15 + 1, '1700000000000', null, undefined, {}]) {
+      expect(formatTurnTimestamp(bad), String(bad)).toBeUndefined()
+    }
+    expect(formatTurnTimestamp(stamp, 'Not/AZone')).toBeUndefined()
+  })
+
+  it('renders a compact dim right-aligned HH:MM on the first user band row only when enabled', () => {
+    const item: Item = { id: 1, kind: 'user', text: 'hello', startedAt: stamp }
+    const off = buildLogLines(stateWith([item]), 60, false, p)
+    const offExplicit = buildLogLines(
+      stateWith([item]), 60, false, p, {}, undefined, undefined, undefined, { timestamps: false },
+    )
+    expect(textOf(offExplicit)).toEqual(textOf(off))
+    expect(textOf(off)[0]).not.toContain('09:05')
+
+    const on = buildLogLines(
+      stateWith([item]), 60, false, p, {}, undefined, undefined, undefined,
+      { timestamps: true, formatTimestamp: fixed },
+    )
+    expect(on).toHaveLength(off.length)
+    expect(textOf(on)[0]).toContain(' › hello')
+    expect(textOf(on)[0]?.trimEnd().endsWith('09:05')).toBe(true)
+    expect(cellWidth(textOf(on)[0] ?? '')).toBe(60)
+    expect(on[0]?.spans.find(span => span.text === '09:05')).toMatchObject({
+      text: '09:05', dim: true, bg: 'band',
+    })
+    // The label rides the existing clickable band row and adds no transcript row.
+    expect(on[0]?.click).toEqual(off[0]?.click)
+    expect(on[0]?.click).toMatchObject({ kind: 'turn', id: 1 })
+
+    // `createdAt` is accepted as a fallback timestamp field; multiline prompts keep the
+    // label on the first band row only.
+    const createdAt = buildLogLines(
+      stateWith([{ id: 2, kind: 'user', text: 'line one\nline two', createdAt: stamp }]),
+      60, false, p, {}, undefined, undefined, undefined, { timestamps: true, formatTimestamp: fixed },
+    )
+    expect(createdAt).toHaveLength(2)
+    expect(textOf(createdAt)[0]).toContain('09:05')
+    expect(textOf(createdAt)[1]).not.toContain('09:05')
+
+    // Invalid or missing timestamps draw no label even when the preference is on.
+    for (const bad of [undefined, NaN, Infinity, '1700000000000'] as const) {
+      const state = stateWith([{
+        id: 3, kind: 'user', text: 'no stamp',
+        ...(bad === undefined ? {} : { startedAt: bad as unknown as number }),
+      }])
+      const rows = buildLogLines(
+        state, 60, false, p, {}, undefined, undefined, undefined,
+        { timestamps: true, formatTimestamp: fixed },
+      )
+      expect(textOf(rows)[0]).not.toContain('09:05')
+    }
+  })
+
+  it('sanitizes injected label text and invalidates the render cache when toggled', () => {
+    const item: Item = { id: 1, kind: 'user', text: 'cache', startedAt: stamp }
+    const state = stateWith([item])
+    const cache = createLogRenderCache()
+    const before = buildLogLinesSplit(
+      state, 60, false, p, {}, cache, undefined, undefined, { timestamps: false },
+    ).lines
+    expect(textOf(before)[0]).not.toContain('09:05')
+    const after = buildLogLinesSplit(
+      state, 60, false, p, {}, cache, undefined, undefined, { timestamps: true, formatTimestamp: fixed },
+    ).lines
+    expect(textOf(after)[0]).toContain('09:05')
+
+    const dirty = buildLogLines(
+      state, 60, false, p, {}, undefined, undefined, undefined,
+      { timestamps: true, formatTimestamp: () => '09\x1b[31m:05' },
+    )
+    const text = textOf(dirty)[0] ?? ''
+    expect(text).toContain('09:05')
+    expect(text).not.toContain('\x1b')
   })
 })
 

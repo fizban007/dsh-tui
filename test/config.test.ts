@@ -246,4 +246,24 @@ describe('config.toml notify setting', () => {
     expect(loadThemeConfig(topLevel.env).ui.notify).toBeUndefined()
     expect(loadThemeConfig(topLevel.env).warnings).toEqual([])
   })
+
+  it('reads [ui] timestamps as a validated read-only boolean default', () => {
+    const valid = withConfig('[ui]\ntimestamps = true\n')
+    const loaded = loadThemeConfig(valid.env)
+    expect(loaded.ui.timestamps).toBe(true)
+    expect(loaded.warnings).toEqual([])
+    const off = withConfig('[ui]\ntimestamps = false\n')
+    expect(loadThemeConfig(off.env).ui.timestamps).toBe(false)
+
+    for (const bad of ['"yes"', '1', '3.5', '[]', '{}']) {
+      const invalid = withConfig(`[ui]\ntimestamps = ${bad}\n`)
+      const result = loadThemeConfig(invalid.env)
+      expect(result.ui.timestamps, bad).toBeUndefined()
+      expect(result.warnings.some(line => line.includes('ui.timestamps')), bad).toBe(true)
+    }
+    // A top-level timestamps key is not a [ui] default and is ignored silently.
+    const topLevel = withConfig('timestamps = true\n')
+    expect(loadThemeConfig(topLevel.env).ui.timestamps).toBeUndefined()
+    expect(loadThemeConfig(topLevel.env).warnings).toEqual([])
+  })
 })

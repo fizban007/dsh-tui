@@ -14,6 +14,7 @@
  * banner = "full"           # full | compact | hidden
  * density = "comfortable"   # comfortable | compact
  * footer = "full"           # full | minimal
+ * timestamps = false        # show local HH:MM on user turns (true | false)
  * notify = "auto"           # auto | off | bel | osc9 | osc777
  *
  * [themes.my-tokyo]
@@ -78,7 +79,7 @@ const LAYOUT_ENUMS: Record<'rail' | 'timelineRail' | 'banner' | 'density' | 'foo
 }
 
 const UI_THEME_KEYS = ['theme', 'darkTheme', 'lightTheme'] as const
-const UI_KEYS: readonly string[] = [...UI_THEME_KEYS, 'notify', ...Object.keys(LAYOUT_ENUMS)]
+const UI_KEYS: readonly string[] = [...UI_THEME_KEYS, 'timestamps', 'notify', ...Object.keys(LAYOUT_ENUMS)]
 
 /**
  * The validated `[ui]` defaults of one config file. Theme values are canonical theme ids
@@ -93,6 +94,8 @@ export interface UiDefaults {
   banner?: BannerStyle
   density?: DensityStyle
   footer?: FooterStyle
+  /** Optional per-turn local timestamp labels (`false` when missing). */
+  timestamps?: boolean
   /** Terminal notification mode (`auto` when missing or invalid). */
   notify?: NotifyMode
 }
@@ -381,6 +384,13 @@ function parseUiDefaults(
     } else {
       warnings.push(`config ${file}: ui.notify: must be one of ${NOTIFY_MODES.join(', ')} (got ${JSON.stringify(rawUi.notify)}) — falling back to auto`)
       ui.notify = 'auto'
+    }
+  }
+  if (rawUi.timestamps !== undefined) {
+    if (typeof rawUi.timestamps === 'boolean') {
+      ui.timestamps = rawUi.timestamps
+    } else {
+      warnings.push(`config ${file}: ui.timestamps: must be true or false (got ${JSON.stringify(rawUi.timestamps)}) — ignored`)
     }
   }
   return { ui, warnings }

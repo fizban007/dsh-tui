@@ -186,8 +186,9 @@ export const LAYOUT_DEFAULTS: Readonly<{
  * Merge the saved `preferences.json` with the `config.toml [ui]` defaults at TUI start.
  *
  * Precedence, highest first: `DSH_TUI_THEME` env > `preferences.json` > `config.toml [ui]`
- * > the built-in defaults (`auto`, `freehand`, `auto`, `full`, `comfortable`, `full`). The
- * env override only covers the theme: layout knobs and `notify` are saved/config choices.
+ * > the built-in defaults (`auto`, `freehand`, `auto`, `full`, `comfortable`, `full`,
+ * `timestamps: false`). The env override only covers the theme: layout knobs, `notify`
+ * and `timestamps` are saved/config choices.
  */
 export function resolveStartupPreferences(
   prefs: TuiPreferences,
@@ -204,6 +205,7 @@ export function resolveStartupPreferences(
     banner: prefs.banner ?? ui.banner ?? LAYOUT_DEFAULTS.banner,
     density: prefs.density ?? ui.density ?? LAYOUT_DEFAULTS.density,
     footer: prefs.footer ?? ui.footer ?? LAYOUT_DEFAULTS.footer,
+    timestamps: prefs.timestamps ?? ui.timestamps ?? false,
     notify: prefs.notify ?? ui.notify ?? DEFAULT_NOTIFY_MODE,
   }
 }
@@ -442,10 +444,11 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // an unknown or deleted id falls back to `auto`).
   const themeEntry = resolveThemeEntry(themePreference, detected, themeConfig.registry, themeConfig.autoPair)
   let activePalette: Palette = themeEntry.palette
-  let activeLayout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle } = {
+  let activeLayout: { rail: TurnRail; banner: BannerStyle; density: DensityStyle; timestamps: boolean } = {
     rail: turnRailById(prefs.rail),
     banner: prefs.banner ?? LAYOUT_DEFAULTS.banner,
     density: prefs.density ?? LAYOUT_DEFAULTS.density,
+    timestamps: prefs.timestamps ?? false,
   }
   const altScreen = createAltScreenSession(sequence => { process.stdout.write(sequence) })
   if (fullscreen) {

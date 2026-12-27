@@ -113,6 +113,17 @@ describe('slash commands', () => {
     expect(resolveCommand('/context')?.group).toBe('Session')
     expect(resolveCommand('/context')?.kind).toBe('local')
   })
+  it('offers /timestamps as a local Setup command', () => {
+    const setup = commandGroups().find(group => group.group === 'Setup')
+    expect(setup?.commands.map(command => command.name)).toContain('/timestamps')
+    expect(resolveCommand('/timestamps')).toMatchObject({ name: '/timestamps', group: 'Setup', kind: 'local' })
+    expect(resolveCommand('/timestamps')?.about).toContain('/timestamps [on|off]')
+    expect(parseSlash('/timestamps on')).toEqual({ name: '/timestamps', args: 'on' })
+    expect(parseSlash('/timestamps off')).toEqual({ name: '/timestamps', args: 'off' })
+    expect(isNativeCommand('/timestamps')).toBe(false)
+    expect(menuMatches('/time').map(command => command.name)).toEqual(['/timestamps'])
+    expect(shownCommands().some(command => command.name === '/timestamps')).toBe(true)
+  })
   it('offers /diff in the Session group', () => {
     const session = commandGroups().find(group => group.group === 'Session')
     expect(session?.commands.map(command => command.name)).toContain('/diff')

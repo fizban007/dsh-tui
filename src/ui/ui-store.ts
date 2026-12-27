@@ -80,6 +80,8 @@ export interface UiPrefsState {
   banner: BannerStyle
   density: DensityStyle
   footer: FooterStyle
+  /** Show a compact local HH:MM label on each user turn (`false` by default). */
+  timestamps: boolean
   /** Terminal notification mode (`auto` by default; `/config` persists it to preferences.json). */
   notify: NotifyMode
 }
