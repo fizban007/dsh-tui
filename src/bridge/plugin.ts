@@ -30,7 +30,11 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { BRIDGE_METHODS, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import {
+  BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION,
+  BRIDGE_METHODS,
+  BRIDGE_STREAM_NOTIFICATION,
+} from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { collectSessionContext } from './context.js'
 import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
@@ -48,6 +52,9 @@ import {
 } from './sessions.js'
 import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
+import { collectPlugins, setBundleEnabled, setPluginEnabled, type PluginMutationResult } from './plugins.js'
+import { availableNativeCommands } from '../dsh/profile.js'
+import type { DshRow } from '../types.js'
 /**
  * Logs read whole from a persistence backend without an event count (the jsonl
  * store): the newest `session/history` page of a resume reads the log, and every
@@ -124,9 +131,51 @@ function serviceOf(ctx: any, name: string): any {
   }
 }
 
+/**
+ * Native slash commands the composed profile can serve, recomputed from the live
+ * Loader entry tree (the same module probe `availableNativeCommands` applies to a
+ * `--dump-config` snapshot). `undefined` when this context has no Loader.
+ */
+function nativeCommandsForContext(ctx: any): string[] | undefined {
+  const loader = serviceOf(ctx, 'loader')
+  if (loader === undefined || loader === null || typeof loader.entries !== 'function') return undefined
+  try {
+    const rows: DshRow[] = []
+    for (const entry of loader.entries()) {
+      const options = entry?.options ?? {}
+      if (options.group === true || typeof options.name !== 'string') continue
+      let disabled = options.disabled === true
+      try {
+        if (typeof entry.disabled === 'boolean') disabled = entry.disabled || options.disabled === true
+      } catch { /* keep the options value */ }
+      rows.push({
+        id: typeof options.id === 'string' ? options.id : String(entry?.id ?? ''),
+        name: options.name,
+        disabled,
+        config: {},
+      })
+    }
+    return [...availableNativeCommands(rows)]
+  } catch {
+    return undefined
+  }
+}
+
+/** The `dsh-tui/capabilities-changed` payload: fresh `dshTui` capabilities plus live native commands. */
+function capabilitiesChangedPayload(ctx: any): Record<string, unknown> {
+  const capabilities = bridgeCapabilities(ctx)
+  const nativeCommands = nativeCommandsForContext(ctx)
+  return {
+    ...capabilities,
+    ...(nativeCommands === undefined ? {} : { nativeCommands }),
+  }
+}
+
 class BridgeServer extends BaseServer {
   private readonly ctxRef: any
   private readonly dstBtw: DstBtwRunner
+  private capabilitiesNotifier: ((force?: boolean) => void) | undefined
+  private pluginMutationDepth = 0
 
   constructor(ctx: any, transport: any, options: any) {
     super(ctx, transport, options)
@@ -145,6 +194,46 @@ class BridgeServer extends BaseServer {
   async shutdown(): Promise<void> {
     this.dstBtw.cancelAll()
     await super.shutdown()
+  }
+
+  /** Wire the live capability-refresh notification sink (set by `apply`). */
+  setCapabilitiesNotifier(notifier: ((force?: boolean) => void) | undefined): void {
+    this.capabilitiesNotifier = notifier
+  }
+
+  /** Whether a plugin/bundle mutation is currently running (config reloads during it are its own). */
+  isMutatingPlugins(): boolean {
+    return this.pluginMutationDepth > 0
+  }
+
+  /** Emit the fresh capability snapshot; a closed transport is not an error. */
+  emitCapabilitiesChanged(force = false): void {
+    try { this.capabilitiesNotifier?.(force) } catch { /* transport closed */ }
+  }
+
+  /** Refuse plugin mutations while a turn is running, then announce an applied change. */
+  private async mutatePlugins(operation: () => Promise<PluginMutationResult>): Promise<PluginMutationResult> {
+    if (this.hasActiveTurn()) throw new Error('cannot change plugins while a turn is running')
+    this.pluginMutationDepth += 1
+    try {
+      const result = await operation()
+      if (result.application === 'applied') this.emitCapabilitiesChanged(true)
+      return result
+    } finally {
+      this.pluginMutationDepth = Math.max(0, this.pluginMutationDepth - 1)
+    }
+  }
+
+  private hasActiveTurn(): boolean {
+    try {
+      for (const record of this.sessionsMap().values()) {
+        if ((record as { status?: unknown } | undefined)?.status === 'running') return true
+        const agent = record?.handle?.agent
+        if (agent?.status === 'running') return true
+        if (agent?.session?.status === 'running') return true
+      }
+    } catch { /* no live sessions */ }
+    return false
   }
 
   async initialize(params: any): Promise<any> {
@@ -228,6 +317,9 @@ class BridgeServer extends BaseServer {
       case BRIDGE_METHODS.sessionSetPermission: return this.setPermission(params)
       case BRIDGE_METHODS.presetList: return this.presetList(params)
       case BRIDGE_METHODS.presetSelect: return this.presetSelect(params)
+      case BRIDGE_METHODS.pluginsList: return await collectPlugins(this.ctxRef)
+      case BRIDGE_METHODS.pluginsSetEnabled: return await this.mutatePlugins(() => setPluginEnabled(this.ctxRef, params))
+      case BRIDGE_METHODS.pluginsSetBundleEnabled: return await this.mutatePlugins(() => setBundleEnabled(this.ctxRef, params))
       default: return super.handleRequest(method, params)
     }
   }
@@ -648,6 +740,21 @@ export function apply(ctx: any, config: any = {}): void {
     maxTokensAsSuccess: false,
     startupWaitMs: Number(config?.startupWaitMs ?? 0),
   })
+  // Deduplicate watcher reloads after a mutation: an applied RPC always announces its
+  // fresh snapshot, while an external config reload only announces a real change.
+  let lastCapabilitiesSignature: string | undefined
+  server.setCapabilitiesNotifier((force = false) => {
+    const payload = capabilitiesChangedPayload(ctx)
+    const signature = JSON.stringify({
+      methods: payload.methods ?? [],
+      profile: payload.profile ?? null,
+      nativeCommands: payload.nativeCommands ?? null,
+      notifications: payload.notifications ?? [],
+    })
+    if (force !== true && signature === lastCapabilitiesSignature) return
+    lastCapabilitiesSignature = signature
+    try { transport.notify(BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION, payload) } catch { /* transport closed */ }
+  })
   try { ctx.provide?.('sdkSessionActivation', { ready: true }) } catch { /* already provided */ }
 
   const root = CordisContext !== undefined ? ctx[CordisContext.root] : undefined
@@ -677,18 +784,33 @@ export function apply(ctx: any, config: any = {}): void {
   const wireOptionalStreams = (): void => { optionalStreams.wire() }
   wireOptionalStreams()
   let detachServiceListener: (() => void) | undefined
+  let detachConfigReloadListener: (() => void) | undefined
   if (typeof ctx.on === 'function') {
     const onService = (): void => { wireOptionalStreams() }
+    const onConfigReload = (): void => {
+      // A mutation's own reconcile reload is announced once the RPC settles (when it
+      // applied); only an external CLI/hand-edit reload needs the listener's notice.
+      if (!server.isMutatingPlugins()) server.emitCapabilitiesChanged()
+    }
     try {
       const dispose = ctx.on('internal/service', onService)
       detachServiceListener = typeof dispose === 'function'
         ? () => { try { dispose() } catch { /* already detached */ } }
         : () => { try { ctx.off?.('internal/service', onService) } catch { /* already detached */ } }
     } catch { /* this Cordis build has no internal/service event */ }
+    try {
+      const dispose = ctx.on('app-boot/config-reload', onConfigReload)
+      detachConfigReloadListener = typeof dispose === 'function'
+        ? () => { try { dispose() } catch { /* already detached */ } }
+        : () => { try { ctx.off?.('app-boot/config-reload', onConfigReload) } catch { /* already detached */ } }
+    } catch { /* this Cordis build has no app-boot/config-reload event */ }
   }
   ctx.effect(() => () => {
     detachServiceListener?.()
     detachServiceListener = undefined
+    detachConfigReloadListener?.()
+    detachConfigReloadListener = undefined
+    server.setCapabilitiesNotifier(undefined)
     optionalStreams.dispose()
   }, 'dsh-tui.optional-streams')
 

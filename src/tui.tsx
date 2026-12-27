@@ -247,12 +247,9 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Start connecting immediately (v0.6.2 Pass 2 P2): from `cli.ts` the promise is already in
   // flight, overlapping `import('./tui.js')`; otherwise it starts here, before the theme
   // probe, so the dsh boot overlaps the OSC 11 round-trip too.
-  let connectionPromise: Promise<Connection>
-  if (options.pendingConnection !== undefined) {
-    connectionPromise = options.pendingConnection
-  } else {
+  const startConnection = (): Promise<Connection> => {
     try {
-      connectionPromise = connectFn({
+      return connectFn({
         profile: options.profile,
         mode: options.mode,
         ...(options.bridgePath === undefined ? {} : { bridgePath: options.bridgePath }),
@@ -262,8 +259,14 @@ export async function runTui(options: TuiOptions): Promise<number> {
         signal: ownAbort.signal,
       })
     } catch (error) {
-      connectionPromise = Promise.reject(error)
+      return Promise.reject(error)
     }
+  }
+  let connectionPromise: Promise<Connection>
+  if (options.pendingConnection !== undefined) {
+    connectionPromise = options.pendingConnection
+  } else {
+    connectionPromise = startConnection()
   }
   let connectOutcome: { connection: Connection } | { error: unknown } | undefined
   const connected: Promise<Connection | undefined> = connectionPromise.then(
@@ -348,7 +351,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
   // Mount immediately with the deferred controller: the banner, composer and footer paint at
   // once (`Connecting to <profile>…`), the composer is editable, and input submitted now is
   // queued by the controller and dispatched when `attach()` adopts the connection.
-  const controller = SessionController.pending(options.profile)
+  // Reconnect reuses the exact connect options above: `connect()` runs a fresh
+  // `--dump-config` whose cache fingerprint includes cordis.patch.yml/package.json, so
+  // plugin/profile changes take effect on the respawned child.
+  const controller = SessionController.pending(options.profile, {
+    reconnectFactory: () => startConnection(),
+  })
   // Non-fatal `config.toml` theme warnings (a skipped malformed custom theme, an invalid
   // `[ui]` value) surface once as startup notices instead of being swallowed silently.
   for (const warning of themeConfig.warnings) controller.addNotice(warning, 'warn')

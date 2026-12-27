@@ -4,7 +4,13 @@ import type { Connection, ConnectionExit } from '../dsh/connection.js'
 import { environmentSecretValues, redactSecrets } from '../core/redact.js'
 import { dshProcessEnv } from '../dsh/spawn.js'
 import { VERSION } from '../version.js'
-import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import {
+  BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION,
+  BRIDGE_METHODS,
+  BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_STREAM_NOTIFICATION,
+} from '../core/bridge-contract.js'
+import type { PluginsListResult, PluginMutationResult } from '../bridge/plugins.js'
 import { buildPromptContentBlocks, formatImageBadge, type PromptImage } from '../core/images.js'
 import {
   boundSessionSearchLimit, lookupResumeSessionId, normalizeSessionSearchQuery, normalizeSessionSearchResult,
@@ -410,6 +416,23 @@ interface ConnectionFacts {
   profile: ProfileExtension
 }
 
+/** Options accepted by `SessionController` beyond its initial connection. */
+export interface SessionControllerOptions {
+  /**
+   * Respawn the underlying `dsh` child and dial a fresh connection (re-running
+   * `--dump-config`). Supplied by the interactive TUI; omitted in tests and one-shot
+   * callers that never reconnect.
+   */
+  reconnectFactory?: () => Promise<Connection>
+}
+
+/** Outcome of {@link SessionController.reconnect}. */
+export interface ReconnectResult {
+  ok: boolean
+  resumedSessionId?: string
+  error?: string
+}
+
 /** One session's conversation state, fed by the bridge's notifications and server requests. */
 export class SessionController {
   private state: SessionState
@@ -672,6 +695,17 @@ export class SessionController {
   profile: ProfileExtension
   /** The live connection: the real one, or the deferred placeholder until `attach()`. */
   private connection: Connection
+  /** Optional respawn seam for {@link reconnect}. */
+  private readonly reconnectFactory: (() => Promise<Connection>) | undefined
+  /**
+   * Monotonic binding generation: every connection-bound handler captures its epoch
+   * and ignores calls once the controller has moved on, so a dying connection's late
+   * notifications or exit/close cannot race with the replacement.
+   */
+  private connectionEpoch = 0
+  private connectionDisposers: Array<() => void> = []
+  /** Connections this controller already closed, so a retry never double-closes one. */
+  private readonly closedConnections = new WeakSet<Connection>()
   /**
    * The permission catalog fetched for the attached connection. The bridge's catalog is
    * static for a connection, so `seedDefaultPermission`, `/permission`, and Shift+Tab share
@@ -692,8 +726,15 @@ export class SessionController {
   /** Tail of the serialized Shift+Tab permission-switch chain. */
   private permissionCycleTail: Promise<void> = Promise.resolve()
 
-  constructor(connection: Connection, deferred = false) {
+  constructor(
+    connection: Connection,
+    deferredOrOptions: boolean | SessionControllerOptions = false,
+    options: SessionControllerOptions = {},
+  ) {
+    const deferred = typeof deferredOrOptions === 'boolean' ? deferredOrOptions : false
+    const resolvedOptions = typeof deferredOrOptions === 'boolean' ? options : (deferredOrOptions ?? {})
     this.connection = connection
+    this.reconnectFactory = resolvedOptions.reconnectFactory
     // A deferred controller has no capabilities or rows yet: resolve the profile by the
     // dsh profile name only, and let `attach()` make the capability-first decision.
     const facts: ConnectionFacts = deferred
@@ -726,6 +767,7 @@ export class SessionController {
       thinking: 'titles',
       bridgeMethods: facts.bridgeMethods,
       ...(facts.bridgeProfile === undefined ? {} : { bridgeProfile: facts.bridgeProfile }),
+      hasEvents: false,
       profileExtension: this.profile,
       stepChars: 0,
       streamChars: 0,
@@ -744,9 +786,7 @@ export class SessionController {
     }
     // Registered once: on a deferred controller these land on the placeholder, which
     // forwards them to the real client when `attach()` binds it.
-    connection.client.onNotification((method, params) => { this.onNotification(method, params) })
-    connection.client.onRequest((method, params) => this.onRequest(method, params))
-    connection.onExit?.((exit) => { this.onChildExit(exit) })
+    this.bindConnectionHandlers(connection, ++this.connectionEpoch)
     if (!deferred) this.afterConnectionBound(facts.capabilities)
     if (!deferred) this.notifyProfileSessionReady()
   }
@@ -762,8 +802,8 @@ export class SessionController {
    * and dispatch once it is attached (after any startup resume/continue registered
    * through {@link registerStartupTask}).
    */
-  static pending(profile: ResolvedProfile): SessionController {
-    return new SessionController(new DeferredConnection(profile), true)
+  static pending(profile: ResolvedProfile, options: SessionControllerOptions = {}): SessionController {
+    return new SessionController(new DeferredConnection(profile), true, options)
   }
 
   /** Everything a live connection contributes to the controller's state and profile. */
@@ -788,6 +828,79 @@ export class SessionController {
         profile: connection.profile.dshProfile,
       }),
     }
+  }
+
+  /**
+   * Bind a connection generation's client notification/request, exit, and any optional
+   * close/error handlers. Each closure ignores calls after its epoch is superseded, and
+   * any disposer the connection API returns is retained for explicit detaching.
+   */
+  private bindConnectionHandlers(connection: Connection, epoch: number): void {
+    const disposers: Array<() => void> = []
+    const remember = (result: unknown): void => {
+      if (typeof result === 'function') disposers.push(result as () => void)
+    }
+    try {
+      remember(connection.client.onNotification((method, params) => {
+        if (this.connectionEpoch !== epoch) return
+        this.onNotification(method, params)
+      }))
+    } catch { /* a fake connection without notification wiring */ }
+    try {
+      remember(connection.client.onRequest((method, params) => {
+        if (this.connectionEpoch !== epoch) return Promise.resolve({})
+        return this.onRequest(method, params)
+      }))
+    } catch { /* a fake connection without request wiring */ }
+    const optional = connection as unknown as Record<string, unknown>
+    try {
+      if (typeof optional.onClose === 'function') {
+        remember((optional.onClose as (handler: () => void) => unknown)(() => {
+          if (this.connectionEpoch !== epoch) return
+          this.onChildExit({ code: null, signal: null })
+        }))
+      }
+    } catch { /* optional close hook */ }
+    try {
+      if (typeof optional.onError === 'function') {
+        remember((optional.onError as (handler: (error: unknown) => void) => unknown)((error: unknown) => {
+          if (this.connectionEpoch !== epoch) return
+          this.addNotice(`connection error: ${error instanceof Error ? error.message : String(error)}`, 'err')
+        }))
+      }
+    } catch { /* optional error hook */ }
+    try {
+      connection.onExit?.((exit) => {
+        if (this.connectionEpoch !== epoch) return
+        this.onChildExit(exit)
+      })
+    } catch { /* fake connection without exit wiring */ }
+    // DeferredConnection forwards the handlers registered at construction; on attach the
+    // real connection's handlers are rebound with the newer epoch, replacing them.
+    this.connectionDisposers = disposers
+  }
+
+  /**
+   * Invalidate and remove the handlers bound to `connection` before it is closed. The
+   * epoch bump makes any handler the connection API could not unregister a no-op, and
+   * the client slots are overwritten with inert handlers where the transport allows it.
+   */
+  private detachConnectionHandlers(connection: Connection): void {
+    this.connectionEpoch += 1
+    const disposers = this.connectionDisposers
+    this.connectionDisposers = []
+    for (const dispose of disposers) {
+      try { dispose() } catch { /* already detached */ }
+    }
+    try { connection.client.onNotification(() => {}) } catch { /* no slot */ }
+    try { connection.client.onRequest(async () => ({})) } catch { /* no slot */ }
+    const optional = connection as unknown as Record<string, unknown>
+    try {
+      if (typeof optional.onClose === 'function') (optional.onClose as (handler: () => void) => unknown)(() => {})
+    } catch { /* optional close hook */ }
+    try {
+      if (typeof optional.onError === 'function') (optional.onError as (handler: (error: unknown) => void) => unknown)(() => {})
+    } catch { /* optional error hook */ }
   }
 
   /** Warn once when the attached bridge speaks a different protocol version. */
@@ -828,6 +941,152 @@ export class SessionController {
     } catch {
       /* a profile's background read must never disturb the session */
     }
+  }
+
+  /** Mark the current session as non-empty (has emitted/replayed events). */
+  private markHasEvents(): void {
+    if (this.state.hasEvents !== true) this.set({ hasEvents: true })
+  }
+
+  /**
+   * Apply a fresh `capabilities.dshTui` snapshot carried by a live notification or a
+   * plugin-mutation response. Accepts the flat payload, `{ dshTui: ... }`, or an
+   * `initialize`-shaped `{ capabilities: { dshTui: ... } }` envelope; updates
+   * capabilities/profile/native commands immediately and re-resolves the active
+   * profile. When `dst/skills` appeared or disappeared, re-runs the profile's session
+   * ready hook so dynamic slash menus stay accurate without restart.
+   */
+  private applyCapabilitiesUpdate(raw: unknown, nativeCommandsOverride?: unknown): void {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return
+    const record = raw as Record<string, unknown>
+    let payload: Record<string, unknown> = record
+    if (record.dshTui !== null && typeof record.dshTui === 'object' && !Array.isArray(record.dshTui)) {
+      payload = record.dshTui as Record<string, unknown>
+    } else if (record.capabilities !== null && typeof record.capabilities === 'object' && !Array.isArray(record.capabilities)) {
+      const caps = record.capabilities as Record<string, unknown>
+      if (caps.dshTui !== null && typeof caps.dshTui === 'object' && !Array.isArray(caps.dshTui)) {
+        payload = caps.dshTui as Record<string, unknown>
+      } else if (Array.isArray(caps.methods) || typeof caps.version === 'number') {
+        payload = caps
+      }
+    }
+    const hasMethods = Array.isArray(payload.methods)
+    const methods = hasMethods
+      ? (payload.methods as unknown[]).filter((method): method is string => typeof method === 'string' && method.length > 0)
+      : undefined
+    const hasProfileField = Object.prototype.hasOwnProperty.call(payload, 'profile')
+    const rawProfile = payload.profile
+    const profile = rawProfile !== null && typeof rawProfile === 'object' && !Array.isArray(rawProfile)
+      ? rawProfile as Record<string, unknown>
+      : undefined
+    const capabilitiesRecord = record.capabilities !== null && typeof record.capabilities === 'object'
+      ? record.capabilities as Record<string, unknown>
+      : undefined
+    const rawNative = nativeCommandsOverride
+      ?? record.nativeCommands
+      ?? payload.nativeCommands
+      ?? capabilitiesRecord?.nativeCommands
+    const nativeCommands = Array.isArray(rawNative)
+      ? new Set(rawNative.filter((name): name is string => typeof name === 'string' && name.length > 0))
+      : undefined
+
+    const oldMethods = this.state.bridgeMethods
+    const oldSkills = oldMethods.includes('dst/skills')
+    const patch: Partial<SessionState> = {}
+    let methodsChanged = false
+    if (methods !== undefined) {
+      methodsChanged = methods.length !== oldMethods.length || methods.some((method, index) => method !== oldMethods[index])
+      patch.bridgeMethods = methods
+    }
+    if (hasMethods || hasProfileField || typeof payload.version === 'number') {
+      patch.bridgeProfile = profile
+    }
+    const effectiveMethods = methods ?? oldMethods
+    if (methodsChanged) {
+      const nextProfile = resolveProfile({
+        bridgeMethods: effectiveMethods,
+        ...(this.connection.rows === undefined ? {} : { rows: this.connection.rows }),
+        profile: this.connection.profile.dshProfile,
+      })
+      this.profile = nextProfile
+      patch.profileExtension = nextProfile
+    }
+    if (nativeCommands !== undefined) this.nativeCommands = nativeCommands
+    if (Object.keys(patch).length > 0) this.set(patch)
+
+    const newSkills = effectiveMethods.includes('dst/skills')
+    if (methodsChanged && (newSkills || oldSkills)) this.notifyProfileSessionReady()
+  }
+
+  /**
+   * `dsh-tui/capabilities-changed`: live capability refresh emitted after a plugin or
+   * bundle change applied (or an external config reload settled).
+   */
+  private onCapabilitiesChanged(params: Record<string, unknown>): void {
+    this.applyCapabilitiesUpdate(params)
+  }
+
+  /** Refuse plugin mutations while connecting, switching, or while a turn is running. */
+  private assertPluginMutationAllowed(): void {
+    if (this.closing) throw new Error('session is closing')
+    if (this.state.connecting === true) throw new Error('cannot change plugins while connecting')
+    if (this.state.switching || this.switchDepth > 0) {
+      this.set({ hint: 'switching session' })
+      throw new Error('session switch already in progress')
+    }
+    if (this.state.inFlight || this.state.status === 'running') {
+      throw new Error('cannot change plugins while a turn is running')
+    }
+  }
+
+  /** `plugins/list`: read-only listing (safe while a turn runs or another read is in flight). */
+  async listPlugins(): Promise<PluginsListResult> {
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.pluginsList)) {
+      throw new Error('plugins/list is not supported by this profile')
+    }
+    return await this.connection.client.request(BRIDGE_METHODS.pluginsList, {}) as PluginsListResult
+  }
+
+  /** `plugins/set-enabled`: toggle one plugin entry and apply the fresh capability snapshot. */
+  async setPluginEnabled(
+    entryId: string,
+    enabled: boolean,
+    opts: { confirm?: boolean } = {},
+  ): Promise<PluginMutationResult> {
+    this.assertPluginMutationAllowed()
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.pluginsSetEnabled)) {
+      throw new Error('this profile cannot change plugins (plugins/set-enabled is not advertised)')
+    }
+    const result = await this.connection.client.request(BRIDGE_METHODS.pluginsSetEnabled, {
+      entryId,
+      enabled,
+      ...(opts.confirm === undefined ? {} : { confirm: opts.confirm }),
+    }) as PluginMutationResult
+    if (result !== null && typeof result === 'object' && result.capabilities !== undefined) {
+      this.applyCapabilitiesUpdate(result.capabilities)
+    }
+    return result
+  }
+
+  /** `plugins/set-bundle-enabled`: toggle one bundle layer and apply the fresh snapshot. */
+  async setBundleEnabled(
+    name: string,
+    enabled: boolean,
+    opts: { confirm?: boolean } = {},
+  ): Promise<PluginMutationResult> {
+    this.assertPluginMutationAllowed()
+    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.pluginsSetBundleEnabled)) {
+      throw new Error('this profile cannot change bundles (plugins/set-bundle-enabled is not advertised)')
+    }
+    const result = await this.connection.client.request(BRIDGE_METHODS.pluginsSetBundleEnabled, {
+      name,
+      enabled,
+      ...(opts.confirm === undefined ? {} : { confirm: opts.confirm }),
+    }) as PluginMutationResult
+    if (result !== null && typeof result === 'object' && result.capabilities !== undefined) {
+      this.applyCapabilitiesUpdate(result.capabilities)
+    }
+    return result
   }
 
   /**
@@ -879,6 +1138,10 @@ export class SessionController {
     this.resetPermissionCatalog()
     this.connection = connection
     proxy.bind(connection)
+    // The placeholder forwarded the constructor's handlers; rebind the real connection
+    // with the current epoch (replacing the forwarded slots) so the generation guard
+    // tracks the adopted connection rather than the abandoned placeholder.
+    this.bindConnectionHandlers(connection, ++this.connectionEpoch)
     const facts = this.connectionFacts(connection)
     this.nativeCommands = facts.nativeCommands
     this.profile = facts.profile
@@ -2059,6 +2322,7 @@ export class SessionController {
         sessionId: querySessionId,
         contentBlocks: buildPromptContentBlocks(clean, attached),
       })
+      this.markHasEvents()
       // The server has admitted the session/turn: a steer that waited for admission may go.
       pendingAdmission.settle(true)
       this.recordQueryReceipt(querySessionId, receipt)
@@ -2374,6 +2638,7 @@ export class SessionController {
         sessionId: this.state.sessionId,
         contentBlocks: buildPromptContentBlocks(clean, attached),
       })
+      this.markHasEvents()
       if (asQuery) this.recordQueryReceipt(steerSessionId, receipt)
       this.untrackPendingEcho(echoId)
     } catch (error) {
@@ -2461,6 +2726,7 @@ export class SessionController {
       const sessionId = randomUUID()
       this.set({
         sessionId, title: '', cwd: this.connection.profile.cwd, status: 'idle', inFlight: false, items: [],
+        hasEvents: false,
         // A brand-new agent is built from the original connection options, so show that
         // route (and no stale context window) until the selection is reapplied below.
         route: this.connection.route, contextWindow: undefined,
@@ -2862,6 +3128,7 @@ export class SessionController {
     const deferredFollowUps = this.state.connecting === true ? this.queuedEntries : []
     this.set({
       sessionId, title, cwd, route, contextWindow: undefined, status: 'idle', inFlight: false, live: emptyLive(), draft: undefined, workerProgress: {}, profileState: undefined, programOutcome: undefined,
+      hasEvents: events.length > 0 || (eventTotal ?? 0) > 0 || replayed.items.length > 0,
       usage: undefined, sessionUsage: replayed.sessionUsage, pendingQuestion: undefined, permissionPreset,
       // Pass the replayed selection unconditionally: a session with no
       // `agent-preset/selected` event clears the previous session's preset badge instead
@@ -2950,6 +3217,153 @@ export class SessionController {
     // replayed preset stays authoritative (the seed never overwrites it).
     if (permissionPreset === undefined) void this.seedDefaultPermission(sessionId)
     return { sessionId, title, turns: replayed.turns, hiddenTurns: replayed.hiddenTurns, replayed: events.length > 0 }
+  }
+
+  /**
+   * Reconnect to a freshly spawned `dsh` child through the configured
+   * {@link SessionControllerOptions.reconnectFactory}. Runs under the session-switch
+   * lock, refuses while busy/connecting/switching, detaches and closes the old
+   * connection (so its late notifications or exit cannot touch the new session), binds
+   * the new connection's handlers, refreshes capabilities/model/route from the new
+   * initialization, resumes the current session when it has events (or starts a fresh
+   * session when empty), and re-runs the profile's session-ready hook. Any failure is
+   * surfaced as an error notice/program outcome and returned as `{ ok: false, error }`;
+   * the switch lock is always released.
+   */
+  async reconnect(): Promise<ReconnectResult> {
+    if (this.reconnectFactory === undefined) {
+      return { ok: false, error: 'reconnect is not configured for this session' }
+    }
+    if (this.closing) return { ok: false, error: 'session is closing' }
+    if (this.state.connecting === true) return { ok: false, error: 'cannot reconnect while connecting' }
+    if (this.state.switching || this.switchDepth > 0) {
+      return { ok: false, error: 'session switch already in progress' }
+    }
+    if (this.state.inFlight || this.state.status === 'running') {
+      return { ok: false, error: 'cannot reconnect while a turn is running' }
+    }
+    return await this.withSwitch(async () => {
+      const resumeSessionId = this.state.hasEvents === true ? this.state.sessionId : undefined
+      const route = this.state.route
+      const cwd = this.state.cwd
+      const previousConnection = this.connection
+      const fail = (error: unknown): ReconnectResult => {
+        const raw = error instanceof Error ? error.message : String(error)
+        let message = raw
+        try {
+          message = redactSecrets(raw, environmentSecretValues(dshProcessEnv(previousConnection.profile)))
+        } catch { /* fall back to the raw message */ }
+        this.addNotice(`reconnect failed: ${message}`, 'err')
+        this.set({ programOutcome: { state: 'error', msg: `reconnect failed: ${message}` } })
+        return { ok: false, error: message }
+      }
+      try {
+        // Detach before closing: the old connection's exit/close and any queued late
+        // notification become no-ops and cannot race the replacement.
+        this.detachConnectionHandlers(previousConnection)
+        this.cancelApprovals()
+        this.cancelQuestions()
+        this.resetPermissionCatalog()
+        if (!this.closedConnections.has(previousConnection)) {
+          this.closedConnections.add(previousConnection)
+          try { await previousConnection.close() } catch { /* the old child is going away */ }
+        }
+        const next = await this.reconnectFactory!()
+        if (this.closing || this.childTerminated) {
+          await next.close().catch(() => {})
+          return fail(new Error('session closed during reconnect'))
+        }
+        this.connection = next
+        this.childTerminated = false
+        this.bindConnectionHandlers(next, ++this.connectionEpoch)
+        const facts = this.connectionFacts(next)
+        if (resumeSessionId !== undefined) {
+          try {
+            await next.client.request('session/resume', { sessionId: resumeSessionId })
+          } catch (error) {
+            this.detachConnectionHandlers(next)
+            this.closedConnections.add(next)
+            await next.close().catch(() => {})
+            return fail(error)
+          }
+        }
+        this.nativeCommands = facts.nativeCommands
+        this.profile = facts.profile
+        this.resetPermissionCatalog()
+        const nextRoute = facts.route.provider.length > 0 && facts.route.model.length > 0 ? facts.route : route
+        const nextCwd = cwd.length > 0 ? cwd : next.profile.cwd
+        const basePatch: Partial<SessionState> = {
+          profile: next.profile.name,
+          dshProfile: next.profile.dshProfile,
+          cwd: nextCwd,
+          route: nextRoute,
+          bridgeMethods: facts.bridgeMethods,
+          bridgeProfile: facts.bridgeProfile,
+          profileExtension: this.profile,
+          status: 'idle',
+          inFlight: false,
+          stopping: false,
+          live: emptyLive(),
+          draft: undefined,
+          workerProgress: {},
+          programOutcome: undefined,
+          hint: '',
+          contextWindow: undefined,
+          pendingApproval: undefined,
+          pendingQuestion: undefined,
+          restoredDraft: undefined,
+          hasEvents: resumeSessionId !== undefined,
+        }
+        if (resumeSessionId === undefined) {
+          // An empty session has nothing to resume: reset to a brand-new id.
+          this.cancelApprovals()
+          this.cancelQuestions()
+          this.resetCaptureAbort()
+          this.turnCount = 0
+          this.turnCountAuthoritative = true
+          this.turnCountUnknownReason = undefined
+          this.checkpointSkipNotice = undefined
+          this.stepStartedAt = undefined
+          this.turnPrompts = []
+          this.pendingTurnPrompt = undefined
+          this.lastTurnOutcome = undefined
+          this.resetQueryCompletionTracking()
+          this.unparkQueue()
+          this.clearInFlightCommand()
+          this.queuedEntries = []
+          this.pendingEchoes.clear()
+          this.publishPendingEchoes()
+          this.set({
+            ...basePatch,
+            sessionId: randomUUID(),
+            title: '',
+            items: [this.bannerItem(nextCwd)],
+            usage: undefined,
+            sessionUsage: undefined,
+            permissionPreset: undefined,
+            preset: undefined,
+            profileState: undefined,
+            queuedPrompts: [],
+            tokensPerSec: undefined,
+            runStartedAt: undefined,
+            streamStartedAt: undefined,
+            stepChars: 0,
+            streamChars: 0,
+          })
+          this.resetPermissionCycle()
+          this.profile.onSessionReset?.(this.profileHost)
+        } else {
+          this.resetQueryCompletionTracking()
+          this.clearInFlightCommand()
+          this.set(basePatch)
+        }
+        this.afterConnectionBound(facts.capabilities)
+        this.notifyProfileSessionReady()
+        return { ok: true, ...(resumeSessionId === undefined ? {} : { resumedSessionId: resumeSessionId }) }
+      } catch (error) {
+        return fail(error)
+      }
+    })
   }
 
   /**
@@ -3844,6 +4258,10 @@ export class SessionController {
       // worker rolls, a subagent runner's child activity): the bridge advertises one
       // only when the service that emits it is mounted, and the active profile decides
       // what to do with it. The trace records the raw event before the session filter.
+      if (method === BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION) {
+        this.onCapabilitiesChanged(p)
+        return
+      }
       if (method === 'dsh-tui/worker-progress') traceWorkerProgress(p)
       if (p.sessionId === this.state.sessionId) this.profile.onNotification?.(method, p, this.profileHost)
       return
@@ -3855,6 +4273,7 @@ export class SessionController {
     if (method === 'session.status') {
       if (p.sessionId !== this.state.sessionId) return
       if (p.status === 'running') {
+        this.markHasEvents()
         this.set({
           status: 'running', inFlight: true, stopping: false, programOutcome: undefined,
           ...(this.state.runStartedAt === undefined ? { runStartedAt: Date.now() } : {}),
@@ -3951,6 +4370,7 @@ export class SessionController {
   }
 
   private onEvent(event: Record<string, any>): void {
+    this.markHasEvents()
     const data = (event.data ?? {}) as Record<string, any>
     const time = typeof event.time === 'number' ? event.time : Date.now()
     // The active profile folds every raw session event into its own state first (its

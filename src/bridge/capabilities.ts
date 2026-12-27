@@ -39,7 +39,12 @@
  * the Flare template disables both services so those DST-only verbs stay off its surface.
  */
 
-import { BRIDGE_METHODS, BRIDGE_PROTOCOL_VERSION, BRIDGE_STREAM_NOTIFICATION } from '../core/bridge-contract.js'
+import {
+  BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION,
+  BRIDGE_METHODS,
+  BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_STREAM_NOTIFICATION,
+} from '../core/bridge-contract.js'
 
 /**
  * Protocol version advertised under `capabilities.dshTui.version`. It is the shared
@@ -55,6 +60,7 @@ export const NOTIFICATIONS = [
   'dsh-tui/worker-progress',
   'dsh-tui/trunk-progress',
   'dsh-tui/subagent-progress',
+  BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION,
 ] as const
 
 /** Optional profile services an advertised verb or channel can depend on. */
@@ -80,6 +86,9 @@ export type BridgeServiceName =
   | 'sessionSearch'
   | 'sessionDelete'
   | 'tools'
+  | 'loader'
+  | 'pluginManager'
+  | 'pluginManagerBundles'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -161,6 +170,21 @@ export interface BridgeServiceAvailability {
   sessionDelete?: boolean
   /** The profile mounts the DSH tools service (`@deepseek-ai/dsh-tools` provides `tools` with `getAll`). */
   tools?: boolean
+  /**
+   * The profile's Cordis loader exposes `entries()`: read-only plugin listing works
+   * on bare/0.3.x profiles even when `pluginManager` is absent.
+   */
+  loader?: boolean
+  /**
+   * The profile mounts DSH's plugin manager with `listPlugins` and `setPluginEnabled`
+   * (`@deepseek-ai/dsh-plugin-manager`, 0.4.x): persistent plugin enablement.
+   */
+  pluginManager?: boolean
+  /**
+   * The plugin manager also exposes `listBundles` and `setBundleEnabled`: bundle layers
+   * can be listed and toggled alongside plugins.
+   */
+  pluginManagerBundles?: boolean
 }
 
 /** One advertised entry and the services it needs (if any). */
@@ -223,6 +247,13 @@ const METHODS: readonly MethodEntry[] = [
   { method: BRIDGE_METHODS.sessionSetPermission, needs: 'permissionPresets' },
   { method: BRIDGE_METHODS.presetList, needs: 'agentPresets' },
   { method: BRIDGE_METHODS.presetSelect, needs: 'agentPresets' },
+  // Plugin/bundle management: listing works through the plugin manager when mounted or
+  // falls back to the Cordis loader's read-only entry view (bare/0.3.x profiles). A
+  // mutation needs the exact plugin-manager callables; bundle listing/toggling
+  // additionally needs the bundle methods.
+  { method: BRIDGE_METHODS.pluginsList, anyOf: ['loader', 'pluginManager'] },
+  { method: BRIDGE_METHODS.pluginsSetEnabled, needs: 'pluginManager' },
+  { method: BRIDGE_METHODS.pluginsSetBundleEnabled, needs: 'pluginManagerBundles' },
   // `dst/btw` forks the parent transcript into an in-memory ephemeral child agent: it needs
   // `sessionData` for the fork and `agents` (`createFromData`) to start that child. It never
   // touches the subagent runner, so `subagents` gates only the progress stream below.
@@ -282,6 +313,9 @@ const NOTIFICATION_ENTRIES: readonly NotificationEntry[] = [
   { channel: 'dsh-tui/worker-progress', needs: 'flare' },
   { channel: 'dsh-tui/trunk-progress', needs: 'flare' },
   { channel: 'dsh-tui/subagent-progress', needs: 'subagents' },
+  // The live capability refresh rides plugin-manager mutations / config reloads; a
+  // profile without the manager has nothing to mutate but may still announce reloads.
+  { channel: BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION, needs: 'pluginManager' },
 ]
 
 /** The `dshTui` capabilities block the bridge returns from `initialize`. */
@@ -343,21 +377,94 @@ export function advertisedNotifications(availability: BridgeServiceAvailability 
 
 /** The complete `capabilities.dshTui` block for a profile's available services. */
 export function bridgeCapabilities(
-  availability: BridgeServiceAvailability = {},
+  availability?: BridgeServiceAvailability,
+  profile?: Record<string, unknown>,
+): BridgeCapabilities
+/**
+ * Recompute the `capabilities.dshTui` block straight from a mounted context (or a
+ * service-lookup function). Service probes run fresh on every call, so a mutation
+ * result reflects what is actually mounted now rather than a stale snapshot.
+ */
+export function bridgeCapabilities(
+  context: BridgeServiceLookup | BridgeCapabilityContext,
+  profile?: Record<string, unknown>,
+): BridgeCapabilities
+export function bridgeCapabilities(
+  source: unknown,
+  profile?: Record<string, unknown>,
+): BridgeCapabilities
+export function bridgeCapabilities(
+  source: unknown = {},
   profile?: Record<string, unknown>,
 ): BridgeCapabilities {
+  let availability: BridgeServiceAvailability
+  let resolvedProfile = profile
+  let profileLookup: BridgeServiceLookup | undefined
+  if (typeof source === 'function') {
+    const lookup = source as BridgeServiceLookup
+    profileLookup = lookup
+    availability = probeServiceAvailability(lookup)
+  } else if (isContextLike(source as object)) {
+    const lookup = contextLookup(source as BridgeCapabilityContext)
+    profileLookup = lookup
+    availability = probeServiceAvailability(lookup)
+  } else {
+    availability = source as BridgeServiceAvailability
+  }
+  if (resolvedProfile === undefined && profileLookup !== undefined) {
+    const flare = profileLookup('flare')
+    if (flare !== undefined && flare !== null) {
+      resolvedProfile = { allowUnsafe: (flare as { allowUnsafe?: unknown }).allowUnsafe === true }
+    }
+  }
   return {
     version: PROTOCOL_VERSION,
     methods: advertisedMethods(availability),
     notifications: advertisedNotifications(availability),
-    ...(profile === undefined ? {} : { profile }),
+    ...(resolvedProfile === undefined ? {} : { profile: resolvedProfile }),
   }
 }
 
 /** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
 export type BridgeServiceLookup = (
   name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry' | 'compaction'
+    | 'loader' | 'pluginManager' | 'hmr'
 ) => unknown
+
+/** A Cordis-style context the capability probe can read services from. */
+export interface BridgeCapabilityContext {
+  get?(name: string): unknown
+  [key: string]: unknown
+}
+
+/**
+ * Whether a source is a mounted context rather than an availability shape. Every
+ * availability field is a boolean; a context carries either `get()` or actual service
+ * objects under its well-known names.
+ */
+function isContextLike(value: object): boolean {
+  const record = value as Record<string, unknown>
+  if (typeof record.get === 'function') return true
+  if (typeof record.serviceOf === 'function') return true
+  for (const key of ['loader', 'pluginManager', 'hmr', 'flare', 'profileContext']) {
+    const candidate = record[key]
+    if (candidate !== undefined && candidate !== null && typeof candidate !== 'boolean') return true
+  }
+  return false
+}
+
+/** Resolve one service through a Cordis-like context (get() then property). */
+function contextLookup(context: BridgeCapabilityContext): BridgeServiceLookup {
+  return name => {
+    try {
+      if (typeof context.get === 'function') {
+        const value = context.get(name)
+        if (value !== undefined) return value
+      }
+    } catch { /* an unmounted service's get() can trip an inject guard */ }
+    try { return context[name] } catch { return undefined }
+  }
+}
 
 /** Whether `service` exposes a callable `name` — the narrowest probe a verb can make. */
 function hasFunction(service: unknown, name: string): boolean {
@@ -428,7 +535,19 @@ function probeSessionDelete(persistence: unknown, workspaceRegistry: unknown): b
  * `mcpResources` services in both 0.3.x and 0.4.x. The subagent-control and job verbs
  * probe the exact service functions (`interrupt`, `list`, `kill`) their handlers call.
  */
-export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability {
+export function probeServiceAvailability(serviceOf: BridgeServiceLookup): BridgeServiceAvailability
+export function probeServiceAvailability(ctx: BridgeCapabilityContext): BridgeServiceAvailability
+export function probeServiceAvailability(
+  source: BridgeServiceLookup | BridgeCapabilityContext,
+): BridgeServiceAvailability {
+  let serviceOf: BridgeServiceLookup
+  if (typeof source === 'function') {
+    serviceOf = source
+  } else if (source !== null && typeof source === 'object') {
+    serviceOf = contextLookup(source as BridgeCapabilityContext)
+  } else {
+    serviceOf = () => undefined
+  }
   const sessionData = serviceOf('sessionData')
   const permissionPresets = serviceOf('permissionPresets')
   const agentPresets = serviceOf('agentPresets')
@@ -445,6 +564,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
   const sessionPersistence = serviceOf('sessionPersistence')
   const workspaceRegistry = serviceOf('workspaceRegistry')
   const tools = serviceOf('tools')
+  const loader = serviceOf('loader')
+  const pluginManager = serviceOf('pluginManager')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
     permissionPresets: permissionPresets !== undefined && hasFunction(permissionPresets, 'catalog'),
@@ -471,5 +592,8 @@ export function probeServiceAvailability(serviceOf: BridgeServiceLookup): Bridge
     sessionSearch: probeSessionSearch(sessionSearch),
     sessionDelete: probeSessionDelete(sessionPersistence, workspaceRegistry),
     tools: tools !== undefined && hasFunction(tools, 'getAll'),
+    loader: typeof (loader as { entries?: unknown } | undefined | null)?.entries === 'function',
+    pluginManager: hasFunction(pluginManager, 'listPlugins') && hasFunction(pluginManager, 'setPluginEnabled'),
+    pluginManagerBundles: hasFunction(pluginManager, 'listBundles') && hasFunction(pluginManager, 'setBundleEnabled'),
   }
 }

@@ -54,6 +54,9 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   sessionSearch: ['session/search'],
   sessionDelete: ['session/delete'],
   tools: ['session/tool-filter'],
+  loader: ['plugins/list'],
+  pluginManager: ['plugins/list', 'plugins/set-enabled'],
+  pluginManagerBundles: ['plugins/set-bundle-enabled'],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -79,6 +82,9 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   sessionSearch: [],
   sessionDelete: [],
   tools: [],
+  loader: [],
+  pluginManager: ['dsh-tui/capabilities-changed'],
+  pluginManagerBundles: [],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -101,6 +107,9 @@ const ALL_METHODS = [
   'session/set-permission',
   'preset/list',
   'preset/select',
+  'plugins/list',
+  'plugins/set-enabled',
+  'plugins/set-bundle-enabled',
   'dst/btw',
   'dst/btw-cancel',
   'dst/skills',
@@ -147,6 +156,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionSearch: false,
       sessionDelete: false,
       tools: false,
+      loader: false,
+      pluginManager: false,
+      pluginManagerBundles: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -157,13 +169,13 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
   it('each optional service unlocks exactly its own verbs', () => {
     // `dst/mcp` has two interchangeable sources: either the manager or the resource runtime
     // is enough, so the cross-check below exempts that shared verb between the pair.
-    const sharedDstMcp = new Set<keyof BridgeServiceAvailability>(['mcpManager', 'mcpResources'])
+    const shared = new Set<keyof BridgeServiceAvailability>(['mcpManager', 'mcpResources', 'loader', 'pluginManager'])
     for (const service of SERVICES) {
       const methods = advertisedMethods({ [service]: true })
       for (const verb of SERVICE_METHODS[service]) expect(methods, `${service} adds ${verb}`).toContain(verb)
       for (const other of SERVICES) {
         if (other === service) continue
-        if (sharedDstMcp.has(service) && sharedDstMcp.has(other)) continue
+        if (shared.has(service) && shared.has(other)) continue
         for (const verb of SERVICE_METHODS[other]) expect(methods, `${service} must not add ${verb}`).not.toContain(verb)
       }
       expect(methods.filter(method => !ALWAYS_AVAILABLE.includes(method))).toEqual(
@@ -196,9 +208,12 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionSearch: true,
       sessionDelete: true,
       tools: true,
+      loader: true,
+      pluginManager: true,
+      pluginManagerBundles: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(33)
+    expect(advertisedMethods(all)).toHaveLength(36)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -295,7 +310,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       'dsh-tui/subagent-progress',
     ])
     // Both mounted: every channel, in declaration order.
-    expect(advertisedNotifications({ flare: true, subagents: true })).toEqual([...NOTIFICATIONS])
+    expect(advertisedNotifications({ flare: true, subagents: true, pluginManager: true })).toEqual([...NOTIFICATIONS])
   })
 
   it('bridgeCapabilities carries the version and the profile-gated methods and notifications', () => {
@@ -531,6 +546,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionSearch: true,
       sessionDelete: true,
       tools: true,
+      loader: false,
+      pluginManager: false,
+      pluginManagerBundles: false,
     })
     expect(probeServiceAvailability(lookup({
       sessionData: {},
@@ -568,6 +586,9 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessionSearch: false,
       sessionDelete: false,
       tools: false,
+      loader: false,
+      pluginManager: false,
+      pluginManagerBundles: false,
     })
   })
 

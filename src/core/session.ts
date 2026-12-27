@@ -414,6 +414,13 @@ export interface SessionState<P = unknown> {
    */
   bridgeProfile?: Record<string, unknown>
   /**
+   * Whether this session has produced or replayed any events. `true` for a session with
+   * conversation history or an admitted turn; `false` for a brand-new empty session.
+   * Used by the reconnect seam to decide whether to resume the current session id or
+   * start a fresh one.
+   */
+  hasEvents?: boolean
+  /**
    * The active profile extension (`flare` or `dst`), resolved once for the connection.
    * Stable for the session's lifetime; the core reads it to decide what a profile owns.
    */

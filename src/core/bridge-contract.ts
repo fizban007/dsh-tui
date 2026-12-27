@@ -25,6 +25,14 @@ export const BRIDGE_PROTOCOL_VERSION = 1
 export const BRIDGE_STREAM_NOTIFICATION = 'dsh-tui/stream'
 
 /**
+ * The live capability-refresh channel: emitted after a plugin/bundle change applies
+ * (or an external profile reload settles) with the fresh `dshTui` capabilities
+ * payload plus the current native-command set, so the attached TUI can update its
+ * slash-command gates and profile state without restarting.
+ */
+export const BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION = 'dsh-tui/capabilities-changed'
+
+/**
  * The core bridge verbs. Names are the wire strings; the keys are what the code reads,
  * so a verb cannot be spelled two ways in two call sites.
  */
@@ -65,6 +73,12 @@ export const BRIDGE_METHODS = {
   presetList: 'preset/list',
   /** Select an agent preset for a session. */
   presetSelect: 'preset/select',
+  /** List the active profile's plugins and bundles (read-only works with only a loader). */
+  pluginsList: 'plugins/list',
+  /** Persist and apply one plugin entry's enabled state. */
+  pluginsSetEnabled: 'plugins/set-enabled',
+  /** Persist and apply one bundle layer's enabled state. */
+  pluginsSetBundleEnabled: 'plugins/set-bundle-enabled',
   /** Cancel one live subagent child session through the host's subagent runner. */
   dstSubagentCancel: 'dst/subagent-cancel',
   /** List bounded background jobs owned by a session through the host's job registry. */
