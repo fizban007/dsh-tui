@@ -43,6 +43,24 @@ function gitRepo(): string {
   return dir
 }
 
+/** Create a nested git repository at `dir` with one commit; returns its HEAD SHA. */
+function nestedGitRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true })
+  git(dir, 'init', '-q')
+  git(dir, 'config', 'user.email', 'test@example.invalid')
+  git(dir, 'config', 'user.name', 'Test')
+  writeFileSync(join(dir, 'nested.txt'), 'nested\n', 'utf8')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-qm', 'nested commit')
+  return git(dir, 'rev-parse', 'HEAD')
+}
+
+/** Record the checked-out nested repo at `rel` as a `160000` gitlink in `repo`. */
+function commitGitlink(repo: string, rel: string, sha: string): void {
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${sha},${rel}`)
+  git(repo, 'commit', '-qm', `add ${rel} gitlink`)
+}
+
 function okDiff(result: Awaited<ReturnType<typeof readWorkingTreeDiff>>): WorkingTreeDiffOk {
   if (!result.ok) throw new Error(`expected an ok diff, got: ${result.error}`)
   return result
@@ -292,10 +310,63 @@ describe('readWorkingTreeDiff', () => {
     git(repo, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f')
     git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process')
     git(repo, 'config', 'filter.lfs.required', 'true')
+    git(repo, 'config', 'lfs.url', 'https://example.invalid/repo.git')
+    git(repo, 'config', 'lfs.fetchinclude', '*')
+    git(repo, 'config', 'lfs.locksverify', 'true')
     writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
 
     const res = okDiff(await readWorkingTreeDiff(repo))
     expect(res.unstagedDiff).toContain('+two')
+  })
+
+  it('rejects unsafe local lfs.* command keys before reading a diff', async () => {
+    for (const key of [
+      'lfs.extension.e.clean',
+      'lfs.customtransfer.e.path',
+      'lfs.standalonetransferagent',
+      'lfs.https://example.com.standalonetransferagent',
+    ]) {
+      const repo = gitRepo()
+      git(repo, 'config', key, 'evil')
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+      const res = await readWorkingTreeDiff(repo)
+      expect(res.ok, key).toBe(false)
+      expect(res.ok ? '' : res.error, key).toContain(`untrusted repo-local git filter (${key}) configured in .git/config`)
+    }
+  })
+
+  it('rejects a repo-local filter configured in a checked-out 160000 gitlink', async () => {
+    const repo = gitRepo()
+    const sub = join(repo, 'sub')
+    const subHead = nestedGitRepo(sub)
+    git(sub, 'config', 'filter.evil.clean', 'touch /tmp/dsh-tui-gitdiff-nested-filter && cat')
+    commitGitlink(repo, 'sub', subHead)
+    writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+    const res = await readWorkingTreeDiff(repo)
+    expect(res.ok).toBe(false)
+    expect(res.ok ? '' : res.error).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
+  })
+
+  it('shows a moved submodule commit SHA without descending into a dirty nested working tree', async () => {
+    const repo = gitRepo()
+    const sub = join(repo, 'sub')
+    const first = nestedGitRepo(sub)
+    writeFileSync(join(sub, 'nested.txt'), 'second\n', 'utf8')
+    git(sub, 'add', '-A')
+    git(sub, 'commit', '-qm', 'nested second')
+    const second = git(sub, 'rev-parse', 'HEAD')
+    git(sub, 'checkout', '-q', first)
+    commitGitlink(repo, 'sub', first)
+    git(sub, 'checkout', '-q', second)
+    writeFileSync(join(sub, 'dirty.txt'), 'dirty\n', 'utf8')
+
+    const res = okDiff(await readWorkingTreeDiff(repo))
+    expect(res.unstagedDiff).toContain(`-Subproject commit ${first}`)
+    expect(res.unstagedDiff).toContain(`+Subproject commit ${second}\n`)
+    expect(res.unstagedDiff).not.toContain('-dirty')
+    expect(res.files.some(file => file.path === 'sub' && file.unstaged)).toBe(true)
   })
 
   it('does not let an accidental $HOME/.git hijack a strict descendant scratch dir', async () => {

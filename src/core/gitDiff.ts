@@ -11,11 +11,14 @@
  * `core.pager=cat`, `core.hooksPath=/dev/null`, `core.sparseCheckout=false`) through
  * `GIT_CONFIG_COUNT` — and the diff calls add `--no-ext-diff` and `--no-textconv` on top,
  * so a repository cannot run an external diff driver, textconv, fsmonitor, pager, or hook
- * through `.git/config` or `.gitattributes`. A narrow repo-local `filter.*` guard (shared
- * with snapshots/restores) rejects `local`/`worktree`-scope filter commands — including
+ * through `.git/config` or `.gitattributes`. A narrow repo-local filter guard (shared
+ * with snapshots/restores) rejects `local`/`worktree`-scope `filter.*` commands — including
  * `include.path` entries — outside `filter.<name>.required` and exact stock `git-lfs`
- * clean/smudge/filter-process commands, while trusted `global`/`system` `git lfs` config
- * is allowed.
+ * clean/smudge/filter-process commands, rejects `lfs.extension.*`/`lfs.customtransfer.*`/
+ * `*.standalonetransferagent`, and recursively inspects checked-out `160000` gitlinks for
+ * the same keys, while trusted `global`/`system` `git lfs` config is allowed. The diff calls
+ * pass `--ignore-submodules=dirty` so a moved submodule commit is still shown without
+ * invoking nested working-tree filters.
  * Output is bounded: each diff stream is capped at 512 KiB and the command time at 10
  * seconds, so a huge or wedged repository cannot freeze the TUI. And nothing throws: a
  * missing `git`, a directory that is not a repository, or a failing command all come
@@ -302,9 +305,10 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
     return { ok: false, notRepo: true, error: 'Not a git repository' }
   }
 
-  // A repo-local custom `filter.*` command (including one pulled in through
-  // `include.path`) can run outside the sandbox on a diff read; stock git-lfs commands
-  // and global/system-scope configuration stay trusted.
+  // A repo-local custom `filter.*`/LFS command (including one pulled in through
+  // `include.path`, or in a checked-out nested submodule) can run outside the sandbox on a
+  // diff read; stock git-lfs commands, benign `lfs.*` settings, and global/system-scope
+  // configuration stay trusted.
   const filters = await checkRepoLocalGitFilters(repoRoot, process.env)
   if (!filters.ok) return { ok: false, error: filters.error ?? 'untrusted repo-local git filter' }
 
@@ -312,11 +316,12 @@ export async function readWorkingTreeDiff(cwd: string): Promise<WorkingTreeDiff>
 
   // `--no-ext-diff` disables an external diff driver from `.git/config` or
   // `GIT_EXTERNAL_DIFF` (`diff.external=` in `BASE_NEUTRAL_CONFIG` also clears the
-  // configured value), and `--no-textconv` stops a `.gitattributes` `diff=<driver>`
-  // textconv command from running for this diff.
-  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
+  // configured value), `--no-textconv` stops a `.gitattributes` `diff=<driver>` textconv
+  // command from running, and `--ignore-submodules=dirty` still reports moved submodule
+  // commit SHAs without recursing into nested working-tree filters.
+  const staged = await runGit(repoRoot, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!staged.ok) return { ok: false, error: firstLine(staged.stderr) || 'git diff --cached failed' }
-  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
+  const unstaged = await runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-color', '--unified=3'], GIT_DIFF_MAX_BYTES, env)
   if (!unstaged.ok) return { ok: false, error: firstLine(unstaged.stderr) || 'git diff failed' }
   const others = await runGit(repoRoot, ['ls-files', '--others', '--exclude-standard'], GIT_LISTING_MAX_BYTES, env)
   if (!others.ok) return { ok: false, error: firstLine(others.stderr) || 'git ls-files failed' }

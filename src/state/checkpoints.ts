@@ -512,6 +512,16 @@ export interface RepoLocalGitFilterCheck {
   aborted?: boolean
 }
 
+export interface RepoLocalGitFilterOptions extends GitRunOptions {
+  /** Index file to inspect instead of the repository's own index (e.g. a seeded snapshot index). */
+  indexPath?: string
+  /** Maximum nested gitlink depth before failing closed (default 4). */
+  maxDepth?: number
+}
+
+/** Maximum depth of checked-out `160000` gitlinks inspected for repo-local filters. */
+export const MAX_GITLINK_FILTER_DEPTH = 4
+
 /** Exact stock git-lfs commands trusted in repo-local `filter.*` configuration. */
 const STOCK_GIT_LFS_FILTERS = new Map([
   ['clean', 'git-lfs clean -- %f'],
@@ -519,24 +529,27 @@ const STOCK_GIT_LFS_FILTERS = new Map([
   ['process', 'git-lfs filter-process'],
 ])
 
+/** Whether a lowercase repo-local `lfs.*` config key can execute a command or extension. */
+function isUnsafeLfsConfigKey(lowerKey: string): boolean {
+  return lowerKey === 'lfs.standalonetransferagent'
+    || lowerKey.endsWith('.standalonetransferagent')
+    || lowerKey.startsWith('lfs.extension.')
+    || lowerKey.startsWith('lfs.customtransfer.')
+}
+
 /**
- * Reject repo-local `filter.*` commands outside stock `git-lfs` before git can run them.
- *
- * Runs `git config --show-scope --includes --null --get-regexp '^filter\.'` in `repoRoot`
- * with a scrubbed environment. Exit 1 (no filter entries) is the fast path. Exit 0 inspects
- * only `local` and `worktree` scope (which also covers `include.path` pulled in from
- * `.git/config`); `global`/`system` entries (where `git lfs install` writes) are trusted.
- * Local/worktree `filter.<name>.required` and exact stock `git-lfs` commands are allowed;
- * any other local/worktree filter command fails closed naming its key, as does any git
- * config failure other than exit 1.
+ * Reject repo-local/worktree `filter.*` commands and unsafe `lfs.*` command keys in
+ * `repoRoot` (including entries pulled in via `include.path`).
  */
-export async function checkRepoLocalGitFilters(
+async function checkRepoLocalFilterConfig(
   repoRoot: string,
-  env: NodeJS.ProcessEnv = process.env,
-  options: GitRunOptions = {},
+  env: NodeJS.ProcessEnv,
+  options: RepoLocalGitFilterOptions,
 ): Promise<RepoLocalGitFilterCheck> {
+  // git config's key regex is POSIX ERE (which rejects `(?:...)`), so the capturing-group
+  // alternation is the equivalent pattern; `\\.` is double-escaped so git receives `\.`.
   const listed = await gitRun(
-    ['config', '--show-scope', '--includes', '--null', '--get-regexp', '^filter\.'],
+    ['config', '--show-scope', '--includes', '--null', '--get-regexp', '^(filter|lfs)\\.'],
     repoRoot,
     cleanGitEnv({ env }),
     options,
@@ -562,13 +575,118 @@ export async function checkRepoLocalGitFilters(
     const newline = entry.indexOf('\n')
     const key = newline === -1 ? entry : entry.slice(0, newline)
     const value = newline === -1 ? '' : entry.slice(newline + 1)
-    const variable = key.slice(key.lastIndexOf('.') + 1).toLowerCase()
-    // `required` is boolean metadata and never executes; stock git-lfs commands are safe.
-    if (variable === 'required') continue
-    if (STOCK_GIT_LFS_FILTERS.get(variable) === value.trim()) continue
-    return { ok: false, error: `untrusted repo-local git filter (${key}) configured in .git/config` }
+    const lowerKey = key.toLowerCase()
+    if (lowerKey.startsWith('filter.')) {
+      const variable = key.slice(key.lastIndexOf('.') + 1).toLowerCase()
+      // `required` is boolean metadata and never executes; stock git-lfs commands are safe.
+      if (variable === 'required') continue
+      if (STOCK_GIT_LFS_FILTERS.get(variable) === value.trim()) continue
+      return { ok: false, error: `untrusted repo-local git filter (${key}) configured in .git/config` }
+    }
+    if (lowerKey.startsWith('lfs.')) {
+      if (isUnsafeLfsConfigKey(lowerKey)) {
+        return { ok: false, error: `untrusted repo-local git filter (${key}) configured in .git/config` }
+      }
+      // Benign LFS settings (`lfs.url`, `lfs.fetchinclude`, `lfs.locksverify`, …) never execute.
+      continue
+    }
+    return { ok: false, error: `unexpected repo-local git config key (${key})` }
   }
   return { ok: true }
+}
+
+/**
+ * Recursively reject repo-local/worktree `filter.*` and unsafe `lfs.*` keys in the root
+ * repository, then in every checked-out `160000` gitlink it records in its index (bounded by
+ * `maxDepth`, fail-closed when the depth is exceeded). An uninitialized gitlink (no `.git`
+ * entry) is skipped so git never walks up to the parent repository.
+ */
+async function checkRepoAndGitlinkFilters(
+  currentRoot: string,
+  env: NodeJS.ProcessEnv,
+  options: RepoLocalGitFilterOptions,
+  depth: number,
+  prefix: string,
+): Promise<RepoLocalGitFilterCheck> {
+  const configCheck = await checkRepoLocalFilterConfig(currentRoot, env, options)
+  if (!configCheck.ok) return configCheck
+  const maxDepth = options.maxDepth ?? MAX_GITLINK_FILTER_DEPTH
+  const listingOptions: GitRunOptions = {
+    maxBuffer: GIT_LISTING_MAX_BYTES,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }
+  const listEnv = cleanGitEnv({
+    env,
+    ...(options.indexPath === undefined ? {} : { indexPath: options.indexPath }),
+  })
+  const listed = await gitChecked(['ls-files', '-s', '-z'], currentRoot, listEnv, listingOptions)
+  if (listed.aborted === true || options.signal?.aborted === true) {
+    return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+  }
+  if (!listed.ok) {
+    const detail = listed.overflow === true
+      ? 'git ls-files output exceeded the listing limit'
+      : gitDetail(listed.stderr, listed.code === null ? 'git ls-files failed' : `git ls-files exited ${listed.code}`)
+    return { ok: false, error: `could not inspect nested gitlink filters: ${detail}` }
+  }
+  const gitlinks: string[] = []
+  const seen = new Set<string>()
+  for (const entry of listed.stdout.split('\0')) {
+    if (entry.length === 0) continue
+    const tab = entry.indexOf('\t')
+    if (tab === -1) continue
+    const meta = entry.slice(0, tab)
+    if (!meta.startsWith('160000 ')) continue
+    const rel = entry.slice(tab + 1)
+    if (rel.length === 0 || seen.has(rel)) continue
+    seen.add(rel)
+    gitlinks.push(rel)
+  }
+  for (const rel of gitlinks) {
+    if (isAborted(options.signal)) return { ok: false, aborted: true, error: ABORTED_CAPTURE }
+    const childRoot = join(currentRoot, rel)
+    if (lstatOrUndefined(join(childRoot, '.git')) === undefined) continue
+    const shown = prefix.length === 0 ? rel : `${prefix}/${rel}`
+    if (depth >= maxDepth) {
+      return { ok: false, error: `refusing git operation: nested submodule depth exceeded limit at ${shown}` }
+    }
+    // Recurse with the nested repository's own index: never pass the outer `indexPath` in.
+    const nested = await checkRepoAndGitlinkFilters(
+      childRoot,
+      env,
+      { ...(options.signal === undefined ? {} : { signal: options.signal }), maxDepth },
+      depth + 1,
+      shown,
+    )
+    if (!nested.ok) return nested
+  }
+  return { ok: true }
+}
+
+/**
+ * Reject repo-local `filter.*` commands outside stock `git-lfs` before git can run them.
+ *
+ * Runs `git config --show-scope --includes --null --get-regexp '^(filter|lfs)\.'` in
+ * `repoRoot` with a scrubbed environment. Exit 1 (no matching entries) is the fast path. Exit
+ * 0 inspects only `local` and `worktree` scope (which also covers `include.path` pulled in
+ * from `.git/config`); `global`/`system` entries (where `git lfs install` writes) are
+ * trusted. Local/worktree `filter.<name>.required` and exact stock `git-lfs` commands are
+ * allowed; `lfs.extension.*`, `lfs.customtransfer.*` and `*.standalonetransferagent` are
+ * refused while benign `lfs.*` settings stay allowed. Every other local/worktree entry
+ * fails closed naming its key, as does any git config failure other than exit 1.
+ *
+ * Checked-out `160000` gitlinks recorded in the index are inspected recursively (using
+ * `options.indexPath` for the root listing when provided, and each nested repository's own
+ * index below it), bounded by `options.maxDepth` (default
+ * {@link MAX_GITLINK_FILTER_DEPTH}); exceeding the depth fails closed. A `git ls-files`
+ * failure or overflow also fails closed.
+ */
+export async function checkRepoLocalGitFilters(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: RepoLocalGitFilterOptions = {},
+): Promise<RepoLocalGitFilterCheck> {
+  return await checkRepoAndGitlinkFilters(repoRoot, env, options, 0, '')
 }
 
 function isTreeId(value: unknown): value is string {
@@ -743,9 +861,6 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
   if (inspected.kind === 'error') return { ok: false, error: inspected.error }
   const root = inspected.root
   const runOptions = signal === undefined ? {} : { signal }
-  const filterCheck = await checkRepoLocalGitFilters(root, process.env, runOptions)
-  if (filterCheck.aborted === true || isAborted(signal)) return abortedSnapshot()
-  if (!filterCheck.ok) return { ok: false, error: filterCheck.error ?? 'untrusted repo-local git filter' }
   let dir: string
   try {
     dir = mkdtempSync(join(tmpdir(), 'dsh-tui-checkpoint-'))
@@ -757,6 +872,23 @@ export async function snapshotWorkingTree(cwd: string, options: SnapshotOptions 
     const env = cleanGitEnv({ indexPath })
     await seedTemporaryIndex(root, indexPath, env, signal)
     if (isAborted(signal)) return abortedSnapshot()
+    // Inspect repo-local filters and checked-out `160000` gitlinks against the seeded
+    // temporary index BEFORE `git add -A`: even when `.git/index` was deleted on disk (so
+    // `seedTemporaryIndex` fell back to `git read-tree HEAD`), the HEAD-seeded gitlinks are
+    // still caught, and a nested repository's file filters never get to run.
+    const filterCheck = await checkRepoLocalGitFilters(root, process.env, { ...runOptions, indexPath })
+    if (filterCheck.aborted === true || isAborted(signal)) return abortedSnapshot()
+    if (!filterCheck.ok) {
+      // An index-listing failure (e.g. a corrupt `.git/index` copied into the temporary
+      // index) is still fail-closed; surface `git add -A`'s own error when it fails too, so
+      // the capture names the real index failure rather than an internal pre-check.
+      if (filterCheck.error?.startsWith('could not inspect nested gitlink filters:') === true) {
+        const failedAdd = await gitChecked(['add', '-A'], root, env, runOptions)
+        if (failedAdd.aborted === true || isAborted(signal)) return abortedSnapshot()
+        if (!failedAdd.ok) return { ok: false, error: gitStepError('git add -A', failedAdd) }
+      }
+      return { ok: false, error: filterCheck.error ?? 'untrusted repo-local git filter' }
+    }
     let added = await gitChecked(['add', '-A'], root, env, runOptions)
     if (added.aborted === true || isAborted(signal)) return abortedSnapshot()
     if (!added.ok && /does not have a commit checked out/i.test(added.stderr)) {

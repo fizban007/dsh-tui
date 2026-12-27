@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,8 @@ const git = (cwd, args) => execFileSync(
   ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args],
   { cwd, encoding: 'utf8' },
 );
+
+const DEFAULT_FRESH_GIT_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n';
 
 async function tempDir(prefix) {
   return await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -262,13 +264,11 @@ test('fresh git init never promotes worker hooks or repository-local filter conf
     await assert.rejects(fs.lstat(path.join(repo, '.git', 'hooks', 'pre-commit')), { code: 'ENOENT' },
       'the worker executable hook was not promoted');
     const config = await fs.readFile(path.join(repo, '.git', 'config'), 'utf8');
-    assert.equal(config.includes('filter.evil.clean'), false, 'worker repo-local filter config was not promoted');
-    assert.equal(config.includes('filter.'), false);
-    assert.match(config, /\[core\]/);
-    assert.match(config, /repositoryformatversion = 0/);
-    assert.match(config, /filemode = true/);
-    assert.match(config, /bare = false/);
-    assert.match(config, /logallrefupdates = true/);
+    assert.equal(config, DEFAULT_FRESH_GIT_CONFIG, 'the promoted config is exactly the minimal safe core defaults');
+    const filterConfig = spawnSync('git', ['config', '--get-regexp', '^filter\\.'], { cwd: repo, encoding: 'utf8' });
+    assert.equal(filterConfig.status, 1, 'no worker repo-local filter.* keys were promoted');
+    assert.equal(filterConfig.stdout, '');
+    assert.equal(filterConfig.stderr, '');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
     await fs.rm(markerDir, { recursive: true, force: true });
@@ -343,6 +343,146 @@ test('fresh git init claim refuses an EEXIST race before touching regular files'
     await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
   } finally {
     fs.mkdir = realMkdir;
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init preserves sha256 object format and promotes cleanly', async (t) => {
+  const repo = await tempDir('flare-plain-git-sha256-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      'git init -q -b main --object-format=sha256 && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init',
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], 'fresh sha256 git init applies without conflicts');
+    assert.equal(applied.unpreserved, undefined);
+    assert.ok(applied.modified_paths.includes('README.md'));
+    assert.equal(await fs.readFile(path.join(repo, 'README.md'), 'utf8'), 'hello\n');
+    assert.equal(
+      await fs.readFile(path.join(repo, '.git', 'config'), 'utf8'),
+      '[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[extensions]\n\tobjectformat = sha256\n',
+    );
+    assert.equal(git(repo, ['rev-parse', '--show-object-format']).trim(), 'sha256');
+    assert.equal(git(repo, ['rev-parse', 'HEAD']).trim().length, 64);
+    assert.equal(git(repo, ['log', '-1', '--pretty=%s']).trim(), 'init');
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+    assert.equal(git(repo, ['fsck', '--full']).trim(), '');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init preserves reftable ref storage and promotes cleanly', async (t) => {
+  const repo = await tempDir('flare-plain-git-reftable-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      'git init -q -b main --ref-format=reftable && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init',
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], 'fresh reftable git init applies without conflicts');
+    assert.equal(applied.unpreserved, undefined);
+    assert.ok(applied.modified_paths.includes('README.md'));
+    assert.equal(await fs.readFile(path.join(repo, 'README.md'), 'utf8'), 'hello\n');
+    assert.equal(
+      await fs.readFile(path.join(repo, '.git', 'config'), 'utf8'),
+      '[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[extensions]\n\trefstorage = reftable\n',
+    );
+    assert.equal((await fs.lstat(path.join(repo, '.git', 'reftable'))).isDirectory(), true);
+    assert.equal(git(repo, ['rev-parse', '--show-ref-format']).trim(), 'reftable');
+    assert.equal(git(repo, ['log', '-1', '--pretty=%s']).trim(), 'init');
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+    assert.equal(git(repo, ['fsck', '--full']).trim(), '');
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init fails closed on an unrecognized extensions key in upper .git/config', async (t) => {
+  const repo = await tempDir('flare-plain-git-unsupported-extension-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      `git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init && printf '\\n[extensions]\\n\\tworktreeconfig = true\\n' >> .git/config`,
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(applied.unpreserved, true);
+    assert.deepEqual(applied.modified_paths, [], 'no regular working-tree file lands on a rejected fresh repo format');
+    const conflict = applied.conflicts.find(entry => entry.rel === '.git/config');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /unsupported fresh repository format/);
+    assert.match(conflict.reason, /extensions\.worktreeconfig/);
+    await assert.rejects(fs.lstat(path.join(repo, '.git')), { code: 'ENOENT' });
+    await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('fresh git init fails closed on .git/modules and .git/commondir entries', async (t) => {
+  for (const scenario of [
+    { entry: '.git/modules', create: 'mkdir -p .git/modules' },
+    { entry: '.git/commondir', create: "printf '../\\n' > .git/commondir" },
+  ]) {
+    const repo = await tempDir('flare-plain-git-unsupported-entry-');
+    try {
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const result = await workspace.shell(
+        `git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init && ${scenario.create}`,
+        '.', 30,
+      );
+      assert.equal(result.isError, false, result.content);
+
+      const applied = await workspace.applyToRepo();
+      assert.equal(applied.unpreserved, true, `${scenario.entry} must fail closed`);
+      assert.deepEqual(applied.modified_paths, [], `${scenario.entry}: no regular working-tree file lands`);
+      const conflict = applied.conflicts.find(entry => entry.rel === scenario.entry);
+      assert.ok(conflict !== undefined, `${scenario.entry}: ${JSON.stringify(applied.conflicts)}`);
+      assert.equal(conflict.kind, 'structural');
+      assert.ok(conflict.reason.includes(scenario.entry), conflict.reason);
+      await assert.rejects(fs.lstat(path.join(repo, '.git')), { code: 'ENOENT' });
+      await assert.rejects(fs.lstat(path.join(repo, 'README.md')), { code: 'ENOENT' });
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('fresh git init promotes info/exclude and lfs/objects while skipping other metadata', async (t) => {
+  const repo = await tempDir('flare-plain-git-allowlist-');
+  try {
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const result = await workspace.shell(
+      "git init -q -b main && git config user.name worker && git config user.email worker@example.invalid && echo hello > README.md && git add README.md && git commit -qm init && printf '*.secret\\n' > .git/info/exclude && mkdir -p .git/info/other .git/lfs/objects/ab .git/lfs/tmp && echo x > .git/info/other/file && echo y > .git/lfs/objects/ab/cd && echo z > .git/lfs/tmp/file",
+      '.', 30,
+    );
+    assert.equal(result.isError, false, result.content);
+
+    const applied = await workspace.applyToRepo();
+    assert.deepEqual(applied.conflicts, [], 'allowlisted .git entries promote without conflicts');
+    assert.equal(applied.unpreserved, undefined);
+    assert.equal(await fs.readFile(path.join(repo, '.git', 'info', 'exclude'), 'utf8'), '*.secret\n');
+    assert.equal(await fs.readFile(path.join(repo, '.git', 'lfs', 'objects', 'ab', 'cd'), 'utf8'), 'y\n');
+    await assert.rejects(fs.lstat(path.join(repo, '.git', 'info', 'other')), { code: 'ENOENT' });
+    await assert.rejects(fs.lstat(path.join(repo, '.git', 'lfs', 'tmp')), { code: 'ENOENT' });
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+  } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }
 });

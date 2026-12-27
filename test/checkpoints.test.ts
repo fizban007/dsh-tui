@@ -72,6 +72,25 @@ function gitRepo(): string {
   return dir
 }
 
+/** Create a nested git repository at `dir` with one commit; returns its HEAD SHA. */
+function nestedGitRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true })
+  git(dir, 'init', '-q')
+  git(dir, 'config', 'user.email', 'test@example.invalid')
+  git(dir, 'config', 'user.name', 'Test')
+  writeFileSync(join(dir, 'nested.txt'), 'nested\n', 'utf8')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-qm', 'nested commit')
+  return git(dir, 'rev-parse', 'HEAD')
+}
+
+/** Record the checked-out nested repo at `rel` as a `160000` gitlink in `repo`. */
+function commitGitlink(repo: string, rel: string): void {
+  const sha = git(join(repo, rel), 'rev-parse', 'HEAD')
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${sha},${rel}`)
+  git(repo, 'commit', '-qm', `add ${rel} gitlink`)
+}
+
 function stateEnv(): { env: NodeJS.ProcessEnv; home: string } {
   const home = tempDir('dsh-tui-checkpoint-state-')
   return { env: { HOME: home, XDG_STATE_HOME: join(home, 'state') } as NodeJS.ProcessEnv, home }
@@ -600,6 +619,9 @@ describe('repository-configured commands (audit S11)', () => {
     git(repo, 'config', 'filter.lfs.process', 'git-lfs filter-process')
     git(repo, 'config', 'filter.lfs.required', 'true')
     git(repo, 'config', 'filter.other.required', 'false')
+    git(repo, 'config', 'lfs.url', 'https://example.invalid/repo.git')
+    git(repo, 'config', 'lfs.fetchinclude', '*')
+    git(repo, 'config', 'lfs.locksverify', 'true')
     writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
 
     const snap = await snapshotWorkingTree(repo)
@@ -633,6 +655,100 @@ describe('repository-configured commands (audit S11)', () => {
     const restored = await restoreGitTree(repo, authentic, { currentTree: current })
     expect(restored.ok).toBe(true)
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+})
+
+describe('nested gitlink and LFS repo-local filters (audit follow-up)', () => {
+  it('refuses a repo-local filter in a checked-out 160000 gitlink, with or without .git/index', async () => {
+    const repo = gitRepo()
+    const marker = join(tempDir('dsh-tui-checkpoint-gitlink-filter-markers-'), 'ran')
+    const nested = join(repo, 'sub')
+    nestedGitRepo(nested)
+    git(nested, 'config', 'filter.evil.clean', `touch '${marker}' && cat`)
+    commitGitlink(repo, 'sub')
+
+    const withIndex = await snapshotWorkingTree(repo)
+    expect(withIndex.ok).toBe(false)
+    expect(withIndex.error).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
+    expect(existsSync(marker)).toBe(false)
+
+    // Without `.git/index`, `seedTemporaryIndex` falls back to `git read-tree HEAD`;
+    // the seeded temporary index still records the `160000` gitlink and must be inspected.
+    rmSync(join(repo, '.git', 'index'), { force: true })
+    const withoutIndex = await snapshotWorkingTree(repo)
+    expect(withoutIndex.ok).toBe(false)
+    expect(withoutIndex.error).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
+    expect(existsSync(marker)).toBe(false)
+  })
+
+  it('refuses a repo-local filter in a depth-2 nested gitlink', async () => {
+    const repo = gitRepo()
+    const marker = join(tempDir('dsh-tui-checkpoint-gitlink-depth2-markers-'), 'ran')
+    const outer = join(repo, 'outer')
+    nestedGitRepo(outer)
+    const inner = join(outer, 'inner')
+    nestedGitRepo(inner)
+    git(inner, 'config', 'filter.evil.clean', `touch '${marker}' && cat`)
+    commitGitlink(outer, 'inner')
+    commitGitlink(repo, 'outer')
+
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(false)
+    expect(snap.error).toMatch(/untrusted repo-local git filter \(filter\.evil\.clean\) configured in \.git\/config/)
+    expect(existsSync(marker)).toBe(false)
+  })
+
+  it('fails closed when nested gitlinks exceed the depth limit', async () => {
+    const repo = gitRepo()
+    let parent = repo
+    for (let depth = 1; depth <= 5; depth += 1) {
+      const rel = `nested${depth}`
+      const child = join(parent, rel)
+      nestedGitRepo(child)
+      commitGitlink(parent, rel)
+      parent = child
+    }
+
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(false)
+    expect(snap.error).toMatch(/refusing git operation: nested submodule depth exceeded limit at nested1\/nested2\/nested3\/nested4\/nested5/)
+  })
+
+  it('snapshots a clean 160000 gitlink without a nested repo-local filter', async () => {
+    const repo = gitRepo()
+    const nested = join(repo, 'sub')
+    const nestedHead = nestedGitRepo(nested)
+    commitGitlink(repo, 'sub')
+
+    const snap = await snapshotWorkingTree(repo)
+    expect(snap.ok).toBe(true)
+    const listing = await gitTreeEntriesResult(repo, snap.tree as string)
+    expect(listing.ok).toBe(true)
+    if (!listing.ok) return
+    expect(listing.gitlinks.has('sub')).toBe(true)
+    expect(git(nested, 'rev-parse', 'HEAD')).toBe(nestedHead)
+  })
+
+  it('rejects unsafe local lfs.* command keys before snapshot or restore', async () => {
+    for (const [key, value] of [
+      ['lfs.extension.e.clean', 'evil'],
+      ['lfs.customtransfer.e.path', '/bin/true'],
+      ['lfs.standalonetransferagent', 'true'],
+      ['lfs.https://example.com.standalonetransferagent', 'true'],
+    ] as const) {
+      const repo = gitRepo()
+      const before = await snapshotWorkingTree(repo)
+      expect(before.ok, key).toBe(true)
+      git(repo, 'config', key, value)
+      writeFileSync(join(repo, 'a.txt'), 'two\n', 'utf8')
+
+      const snap = await snapshotWorkingTree(repo)
+      expect(snap.ok, key).toBe(false)
+      expect(snap.error, key).toContain(`untrusted repo-local git filter (${key}) configured in .git/config`)
+      const restored = await restoreGitTree(repo, before.tree as string)
+      expect(restored.ok, key).toBe(false)
+      expect(restored.error, key).toContain(key)
+    }
   })
 })
 

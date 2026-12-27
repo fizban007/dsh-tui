@@ -2513,18 +2513,158 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
   }
 }
 
+/** Top-level `.git` entries a fresh `git init` may promote. */
+const FRESH_GIT_COPY_TOP_LEVEL = new Set([
+  'HEAD', 'index', 'objects', 'refs', 'packed-refs', 'logs', 'reftable', 'shallow',
+]);
+/** Known disposable top-level `.git` entries a fresh `git init` may leave behind. */
+const FRESH_GIT_SKIP_TOP_LEVEL = new Set([
+  'hooks', 'config', 'description', 'branches',
+  'COMMIT_EDITMSG', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD', 'MERGE_MSG',
+  'MERGE_MODE', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock',
+]);
+/** Allowed fresh-repository extensions, keyed by lowercase extension name. */
+const FRESH_GIT_EXTENSION_VALUES = new Map([
+  ['objectformat', new Set(['sha1', 'sha256'])],
+  ['refstorage', new Set(['files', 'reftable'])],
+]);
 /** The minimal safe `.git/config` written when promoting a worker's fresh `.git` root. */
 const FRESH_ROOT_GIT_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n';
 
 /**
+ * Build the minimal safe config for a promoted fresh repository: standard `git init` core
+ * defaults, keeping the worker's validated repository format version, plus any validated
+ * extension keys (worker remotes and `user.*` identity are dropped).
+ *
+ * @param {string} formatVersion validated `'0'` or `'1'`
+ * @param {Map<string, string>} extensions validated lowercase extension values by name
+ * @returns {string}
+ */
+function freshRootGitConfig(formatVersion, extensions) {
+  const lines = [
+    '[core]',
+    `\trepositoryformatversion = ${formatVersion}`,
+    '\tfilemode = true',
+    '\tbare = false',
+    '\tlogallrefupdates = true',
+  ];
+  if (extensions.size > 0) {
+    lines.push('[extensions]');
+    const objectFormat = extensions.get('objectformat');
+    if (objectFormat !== undefined) lines.push(`\tobjectformat = ${objectFormat}`);
+    const refStorage = extensions.get('refstorage');
+    if (refStorage !== undefined) lines.push(`\trefstorage = ${refStorage}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Validate a worker's fresh upper `.git/config` without following `include.path`, and build
+ * the minimal safe config that will replace it in the promoted repository.
+ *
+ * `core.repositoryformatversion` must be absent, `'0'`, or `'1'` (kept verbatim); the only
+ * accepted `extensions.*` keys are `objectformat` in `{'sha1','sha256'}` and `refstorage` in
+ * `{'files','reftable'}` (case-insensitive keys, lowercase values). Anything else — including
+ * an unreadable config — fails closed.
+ *
+ * @param {string} upperRootGit path to the upper layer's `.git`
+ * @param {string} repoRoot canonical repository root
+ * @returns {Promise<{ ok: true, config: string } | { ok: false, rel: string, reason: string }>}
+ */
+async function validateFreshRootGitConfig(upperRootGit, repoRoot) {
+  /** @param {string} detail @returns {{ ok: false, rel: string, reason: string }} */
+  const fail = (detail) => ({
+    ok: false,
+    rel: '.git/config',
+    reason: `unsupported fresh repository format — ${detail}; kept the live checkout untouched`,
+  });
+  const configPath = path.join(upperRootGit, 'config');
+  const configStat = await lstatOrUndefined(configPath);
+  let formatVersion = '0';
+  /** @type {Map<string, string>} */
+  const extensions = new Map();
+  if (configStat !== undefined) {
+    if (!configStat.isFile()) return fail('.git/config is not a regular file');
+    const listed = await runGitCommand(repoRoot, ['config', '--file', configPath, '--no-includes', '--null', '--list']);
+    if (listed.code !== 0) {
+      const detail = listed.stderr.trim().split('\n')[0] || `git config exited ${listed.code ?? 'null'}`;
+      return fail(`could not read .git/config (${detail})`);
+    }
+    for (const record of listed.stdout.split('\0')) {
+      if (record.length === 0) continue;
+      const newline = record.indexOf('\n');
+      const rawKey = newline === -1 ? record : record.slice(0, newline);
+      const rawValue = newline === -1 ? '' : record.slice(newline + 1);
+      const key = rawKey.toLowerCase();
+      if (key === 'core.repositoryformatversion') {
+        const value = rawValue.trim();
+        if (value !== '0' && value !== '1') {
+          return fail(`unsupported core.repositoryformatversion ${JSON.stringify(value.length > 0 ? value : '(empty)')} in .git/config`);
+        }
+        formatVersion = value;
+        continue;
+      }
+      if (!key.startsWith('extensions.')) continue;
+      const name = key.slice('extensions.'.length);
+      const allowed = FRESH_GIT_EXTENSION_VALUES.get(name);
+      if (allowed === undefined) return fail(`unsupported extensions.${name} in .git/config`);
+      const value = rawValue.trim().toLowerCase();
+      if (!allowed.has(value)) {
+        return fail(`unsupported extensions.${name} value ${JSON.stringify(rawValue.trim())} in .git/config`);
+      }
+      extensions.set(name, value);
+    }
+  }
+  return { ok: true, config: freshRootGitConfig(formatVersion, extensions) };
+}
+
+/**
+ * Classify every top-level entry of a worker's fresh upper `.git` directory. Besides the
+ * copy allowlist and known disposable entries, `info` (only `info/exclude` is copied) and
+ * `lfs` (only `lfs/objects` is copied) are accepted containers; anything else — `modules`,
+ * `worktrees`, `commondir`, `config.worktree`, … — fails closed before any live file is
+ * touched.
+ *
+ * @param {string} upperRootGit path to the upper layer's `.git`
+ * @returns {Promise<{ ok: true } | { ok: false, rel: string, reason: string }>}
+ */
+async function validateFreshRootGitEntries(upperRootGit) {
+  let names;
+  try {
+    names = await fsp.readdir(upperRootGit);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      rel: '.git/HEAD',
+      reason: `unsupported fresh repository layout — could not read the worker's .git directory (${message}); kept the live checkout untouched`,
+    };
+  }
+  for (const name of names.sort()) {
+    if (name === '.wh..wh..opq' || name.startsWith('.wh.')) continue;
+    if (FRESH_GIT_COPY_TOP_LEVEL.has(name) || FRESH_GIT_SKIP_TOP_LEVEL.has(name)) continue;
+    if (name === 'info' || name === 'lfs') continue;
+    return {
+      ok: false,
+      rel: `.git/${name}`,
+      reason: `unsupported fresh repository layout — unexpected .git/${name} entry; kept the live checkout untouched`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
  * Copy a worker's brand-new upper `.git` tree into the live repository.
  *
- * Only directories and regular files are copied: entries are inspected with `lstat`, so a
- * symlink inside the overlay's `.git` (for example one pointing outside the repository) is
- * skipped instead of being followed, and every destination stays inside `repoRoot`. The
- * root `.git/hooks` directory and `.git/config` are skipped: `promoteFreshRootGit` writes
- * the minimal safe config, so a worker's fresh `git init` can never install live hooks or
- * repository-local `filter.*`/`core.hooksPath`/`core.fsmonitor`/`include.path` commands.
+ * Only directories and regular files on the copy allowlist are copied: entries are inspected
+ * with `lstat`, so a symlink inside the overlay's `.git` (for example one pointing outside
+ * the repository) is skipped instead of being followed, and every destination stays inside
+ * `repoRoot`. Top-level `HEAD`, `index`, `objects`, `refs`, `packed-refs`, `logs`, `reftable`
+ * and `shallow`, plus `info/exclude` and `lfs/objects`, are copied; hooks, config,
+ * description, branches, transient files and other `info/`/`lfs/` entries are skipped.
+ * `promoteFreshRootGit` writes the minimal safe config, so a worker's fresh `git init` can
+ * never install live hooks or repository-local
+ * `filter.*`/`core.hooksPath`/`core.fsmonitor`/`include.path` commands.
  *
  * @param {string} upperDir upper-layer directory to copy from
  * @param {string} liveDir destination directory (already claimed by the caller)
@@ -2536,12 +2676,25 @@ async function copyFreshGitTree(upperDir, liveDir, repoRoot, relDir) {
   const entries = await fsp.readdir(upperDir, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === '.wh..wh..opq' || entry.name.startsWith('.wh.')) continue;
-    if (relDir === '.git' && (entry.name === 'hooks' || entry.name === 'config')) continue;
-    const upperPath = path.join(upperDir, entry.name);
     const rel = `${relDir}/${entry.name}`;
+    const upperPath = path.join(upperDir, entry.name);
     const dest = path.join(liveDir, entry.name);
     const stat = await lstatOrUndefined(upperPath);
     if (stat === undefined || stat.isSymbolicLink()) continue;
+    if (relDir === '.git') {
+      if (entry.name === 'info' || entry.name === 'lfs') {
+        if (stat.isDirectory()) {
+          await fsp.mkdir(dest);
+          await copyFreshGitTree(upperPath, dest, repoRoot, rel);
+        }
+        continue;
+      }
+      if (!FRESH_GIT_COPY_TOP_LEVEL.has(entry.name)) continue;
+    } else if (relDir === '.git/info' && entry.name !== 'exclude') {
+      continue;
+    } else if (relDir === '.git/lfs' && entry.name !== 'objects') {
+      continue;
+    }
     if (stat.isDirectory()) {
       await fsp.mkdir(dest);
       await copyFreshGitTree(upperPath, dest, repoRoot, rel);
@@ -4854,15 +5007,16 @@ export class OverlayWorkspace {
    *
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
-  async promoteFreshRootGit() {
+  async promoteFreshRootGit(config = FRESH_ROOT_GIT_CONFIG) {
     const liveRootGit = path.join(this.repoRoot, '.git');
     const upperRootGit = path.join(this.upper, '.git');
     try {
       await copyFreshGitTree(upperRootGit, liveRootGit, this.repoRoot, '.git');
       // The promoted repository gets standard `git init` core defaults and zero executable
-      // keys: the worker's `.git/config` (filters, hooksPath, fsmonitor, include.path) was
-      // skipped above and never reaches the live checkout.
-      await fsp.writeFile(path.join(liveRootGit, 'config'), FRESH_ROOT_GIT_CONFIG, 'utf8');
+      // keys: the worker's `.git/config` (remotes, user identity, filters, hooksPath,
+      // fsmonitor, include.path) was validated and replaced above and never reaches the live
+      // checkout.
+      await fsp.writeFile(path.join(liveRootGit, 'config'), config, 'utf8');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return {
@@ -5070,6 +5224,7 @@ export class OverlayWorkspace {
     let promoteFreshGit = false;
     let claimedFreshRootGit = false;
     let promotedFreshRootGit = false;
+    let freshRootGitConfig = FRESH_ROOT_GIT_CONFIG;
     if (upperGit.hasMutations && !gitManaged) {
       const upperGitStat = await lstatOrUndefined(path.join(this.upper, '.git'));
       const liveRootGitAbsent = await lstatOrUndefined(path.join(this.repoRoot, '.git')) === undefined;
@@ -5092,6 +5247,32 @@ export class OverlayWorkspace {
           unpreserved: true,
         };
       }
+    }
+    if (promoteFreshGit) {
+      // Pre-flight the worker's fresh `.git` before claiming the live `.git` or touching any
+      // working-tree file: validate the repository format/extension keys and classify every
+      // top-level entry (allowlist, known disposable, or fail closed). A rejected fresh repo
+      // leaves `modified_paths: []`, the live working tree untouched, and `unpreserved: true`.
+      const upperRootGit = path.join(this.upper, '.git');
+      const format = await validateFreshRootGitConfig(upperRootGit, this.repoRoot);
+      if (format.ok === false) {
+        return {
+          changes,
+          modified_paths: [],
+          conflicts: [{ rel: format.rel, kind: 'structural', reason: format.reason, candidates: [] }],
+          unpreserved: true,
+        };
+      }
+      const entries = await validateFreshRootGitEntries(upperRootGit);
+      if (entries.ok === false) {
+        return {
+          changes,
+          modified_paths: [],
+          conflicts: [{ rel: entries.rel, kind: 'structural', reason: entries.reason, candidates: [] }],
+          unpreserved: true,
+        };
+      }
+      freshRootGitConfig = format.config;
     }
     const applyIndexLockPath = path.join(this.repoRoot, '.git', 'index.lock');
     let applyLockHandle;
@@ -5590,7 +5771,7 @@ export class OverlayWorkspace {
       this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
     }
     if (promoteFreshGit) {
-      const promoted = await this.promoteFreshRootGit();
+      const promoted = await this.promoteFreshRootGit(freshRootGitConfig);
       if (!promoted.ok) {
         walkUnpreserved = true;
         conflicts.push({
