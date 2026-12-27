@@ -151,7 +151,6 @@ export const BRIDGE_PROTECTED_PLUGINS = Object.freeze({
       'pwsh-sandbox',
       // DSH's protected management plugins and their row ids.
       'plugin-manager',
-      'tool-plugin-manager',
       'hmr',
       'loader',
       'include',
@@ -390,8 +389,17 @@ function moduleMatches(
   },
 ): boolean {
   if (module.full.length === 0) return false
+  // The plugin manager's `/tools` subpath export is the optional agent tool row
+  // (`tool-plugin-manager`, disabled by default), NOT the management service itself
+  // (`plugin-manager` root package). Keep the root package locked without locking the
+  // optional subpath export through package-name matching.
+  const toolSubpath = module.full === '@deepseek-ai/dsh-plugin-manager/tools'
+    || module.full.startsWith('@deepseek-ai/dsh-plugin-manager/tools/')
+    || module.full.endsWith('/@deepseek-ai/dsh-plugin-manager/tools')
+    || module.full.includes('/@deepseek-ai/dsh-plugin-manager/tools/')
   if (module.packageName !== undefined) {
-    if (rule.packages?.has(module.packageName) === true) return true
+    if (rule.packages?.has(module.packageName) === true
+      && !(toolSubpath && module.packageName === '@deepseek-ai/dsh-plugin-manager')) return true
     if (rule.packagePrefixes?.some(prefix => module.packageName?.startsWith(prefix) === true) === true) return true
   }
   if (rule.packages?.has(module.full) === true) return true
@@ -896,10 +904,6 @@ function mutationResult(rawResult: unknown, capabilities: BridgeCapabilities): P
     : {}
   const changed = record.changed === true
   const rawApplication = record.application
-  const application: PluginChangeApplication = typeof rawApplication === 'string'
-    && APPLICATIONS.has(rawApplication as PluginChangeApplication)
-    ? rawApplication as PluginChangeApplication
-    : changed ? 'applied' : 'failed'
   const restartReason = optionalText(record.restartReason, 80)
   const warnings = Array.isArray(record.warnings)
     ? record.warnings
@@ -908,6 +912,10 @@ function mutationResult(rawResult: unknown, capabilities: BridgeCapabilities): P
       .slice(0, MAX_WARNINGS)
     : []
   const error = formatError(record.error)
+  const application: PluginChangeApplication = typeof rawApplication === 'string'
+    && APPLICATIONS.has(rawApplication as PluginChangeApplication)
+    ? rawApplication as PluginChangeApplication
+    : error !== undefined ? 'failed' : 'applied'
   return {
     ok: true,
     changed,

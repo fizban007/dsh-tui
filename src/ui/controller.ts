@@ -1711,8 +1711,11 @@ export class SessionController {
    * the bridge cannot report it (no method, no model control, an error), so the
    * caller can fall back to the connection route.
    */
-  private async readSessionRoute(sessionId: string): Promise<ModelRoute | undefined> {
-    if (!this.state.bridgeMethods.includes(BRIDGE_METHODS.sessionSetConfig)) return undefined
+  private async readSessionRoute(
+    sessionId: string,
+    bridgeMethods: readonly string[] = this.state.bridgeMethods,
+  ): Promise<ModelRoute | undefined> {
+    if (!bridgeMethods.includes(BRIDGE_METHODS.sessionSetConfig)) return undefined
     try {
       const result = await this.connection.client.request(BRIDGE_METHODS.sessionSetConfig, { sessionId }) as {
         selection?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
@@ -3253,6 +3256,22 @@ export class SessionController {
         try {
           message = redactSecrets(raw, environmentSecretValues(dshProcessEnv(previousConnection.profile)))
         } catch { /* fall back to the raw message */ }
+        // The old connection has already been closed on every reconnect failure path:
+        // remember the controller is disconnected and settle any transient running state
+        // so a later retry starts from a clean, not-running snapshot.
+        this.childTerminated = true
+        this.set({
+          status: 'idle',
+          inFlight: false,
+          stopping: false,
+          live: emptyLive(),
+          draft: undefined,
+          workerProgress: {},
+          runStartedAt: undefined,
+          streamStartedAt: undefined,
+          stepChars: 0,
+          streamChars: 0,
+        })
         this.addNotice(`reconnect failed: ${message}`, 'err')
         this.set({ programOutcome: { state: 'error', msg: `reconnect failed: ${message}` } })
         return { ok: false, error: message }
@@ -3269,7 +3288,7 @@ export class SessionController {
           try { await previousConnection.close() } catch { /* the old child is going away */ }
         }
         const next = await this.reconnectFactory!()
-        if (this.closing || this.childTerminated) {
+        if (this.closing) {
           await next.close().catch(() => {})
           return fail(new Error('session closed during reconnect'))
         }
@@ -3277,6 +3296,7 @@ export class SessionController {
         this.childTerminated = false
         this.bindConnectionHandlers(next, ++this.connectionEpoch)
         const facts = this.connectionFacts(next)
+        let resumedRoute: ModelRoute | undefined
         if (resumeSessionId !== undefined) {
           try {
             await next.client.request('session/resume', { sessionId: resumeSessionId })
@@ -3286,11 +3306,15 @@ export class SessionController {
             await next.close().catch(() => {})
             return fail(error)
           }
+          // Match `resumeSession`: the resumed agent's own selection (a user's `/model`
+          // override) wins over the fresh connection's default route.
+          resumedRoute = await this.readSessionRoute(resumeSessionId, facts.bridgeMethods)
         }
         this.nativeCommands = facts.nativeCommands
         this.profile = facts.profile
         this.resetPermissionCatalog()
-        const nextRoute = facts.route.provider.length > 0 && facts.route.model.length > 0 ? facts.route : route
+        const nextRoute = resumedRoute
+          ?? (facts.route.provider.length > 0 && facts.route.model.length > 0 ? facts.route : route)
         const nextCwd = cwd.length > 0 ? cwd : next.profile.cwd
         const basePatch: Partial<SessionState> = {
           profile: next.profile.name,

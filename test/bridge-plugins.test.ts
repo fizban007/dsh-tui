@@ -98,9 +98,22 @@ describe('bridge plugin protection guard', () => {
       moduleName: '@DEEPSEEK-AI/DSH-AGENT-LOOP',
     })).toMatchObject({ tier: 'locked' })
     expect(classifyPluginProtection({
-      id: 'x',
+      id: 'tool-plugin-manager',
       moduleName: '@deepseek-ai/dsh-plugin-manager/tools',
-    })).toMatchObject({ tier: 'locked' })
+    })).toEqual({ tier: 'optional' })
+    expect(classifyPluginProtection({
+      id: 'renamed-tool-plugin-manager',
+      moduleName: '/opt/dsh/node_modules/@deepseek-ai/dsh-plugin-manager/tools',
+    })).toEqual({ tier: 'optional' })
+    expect(classifyPluginProtection({ id: 'plugin-manager' })).toMatchObject({ tier: 'locked', readOnlyReason: 'tui-required' })
+    expect(classifyPluginProtection({
+      id: 'custom-pm',
+      moduleName: '@deepseek-ai/dsh-plugin-manager',
+    })).toMatchObject({ tier: 'locked', readOnlyReason: 'tui-required' })
+    expect(classifyPluginProtection({
+      id: 'custom-pm-other',
+      moduleName: '@deepseek-ai/dsh-plugin-manager/other',
+    })).toMatchObject({ tier: 'locked', readOnlyReason: 'tui-required' })
     expect(classifyPluginProtection({ id: 'renamed-sdk', moduleName: '@deepseek-ai/dsh-sdk-app' }))
       .toMatchObject({ tier: 'locked' })
     for (const id of ['sandbox', 'sandbox-policy', 'approval', 'subprocess', 'fs-sandbox', 'bash-sandbox', 'pwsh-sandbox', 'loader', 'hmr', 'plugin-manager', 'include']) {
@@ -654,6 +667,23 @@ describe('setPluginEnabled and setBundleEnabled RPCs', () => {
     expect(bundleOn.application).toBe('restart-required')
     expect(bundleSpy).toHaveBeenCalledWith('@deepseek-ai/dsh-experimental-forge-bundle', true)
   })
+
+  it('treats an unrecognized mutation application as applied for a no-op and failed only with an error', async () => {
+    const rows = [row({ entryId: 'include:tool-todo', patchId: 'tool-todo', moduleName: '@deepseek-ai/dsh-tool-todo' })]
+    let resultShape: Record<string, unknown> = { changed: false }
+    const pm = fakePluginManager(rows, [], {
+      setPluginEnabled: vi.fn(async () => resultShape),
+    })
+    const ctx = contextWith({ pluginManager: pm, profileContext: { name: 'dsh-tui' } })
+    const noop = await setPluginEnabled(ctx, { entryId: 'include:tool-todo', enabled: false })
+    expect(noop).toMatchObject({ ok: true, changed: false, application: 'applied' })
+    expect(noop.error).toBeUndefined()
+    resultShape = { changed: false, error: { code: 'operation-error', diagnostic: 'disk full' } }
+    const failed = await setPluginEnabled(ctx, { entryId: 'include:tool-todo', enabled: false })
+    expect(failed).toMatchObject({
+      ok: true, changed: false, application: 'failed', error: 'operation-error: disk full',
+    })
+  })
 })
 
 describe('SessionController plugins + live capabilities refresh', () => {
@@ -849,6 +879,59 @@ describe('SessionController.reconnect seam', () => {
     }
   })
 
+  it('succeeds after a prior child exit/crash (childTerminated only belonged to the old child)', async () => {
+    const oldFake = fakeConnection({}, { methods: ['session/cancel'] })
+    const oldClose = spyClose(oldFake.connection)
+    const newFake = fakeConnection({ 'session/resume': () => ({}) }, {
+      methods: ['session/cancel', 'session/resume'],
+    })
+    const controller = new SessionController(oldFake.connection, {
+      reconnectFactory: async () => newFake.connection,
+    })
+    const oldId = controller.getSnapshot().sessionId
+    oldFake.notify('session.event', {
+      sessionId: oldId,
+      event: { type: 'session/title', data: { title: 'survive exit' } },
+    })
+    oldFake.exit({ code: 1, signal: null })
+    expect(controller.getSnapshot().programOutcome).toMatchObject({ state: 'error' })
+    const result = await controller.reconnect()
+    expect(result).toEqual({ ok: true, resumedSessionId: oldId })
+    expect(oldClose).toHaveBeenCalledTimes(1)
+    expect(newFake.calls.find(call => call[0] === 'session/resume'))
+      .toEqual(['session/resume', { sessionId: oldId }])
+    expect(controller.getSnapshot().sessionId).toBe(oldId)
+    expect(controller.getSnapshot().programOutcome).toBeUndefined()
+    expect(controller.getSnapshot().switching).toBe(false)
+  })
+
+  it('preserves the resumed session model route over the fresh connection default', async () => {
+    const oldFake = fakeConnection({}, { methods: ['session/cancel'] })
+    spyClose(oldFake.connection)
+    const newFake = fakeConnection({
+      'session/resume': () => ({}),
+      'session/set-config': (params: any) => {
+        expect(params).toEqual({ sessionId: oldId })
+        return { selection: { provider: 'flare', model: 'override-model', reasoningEffort: 'high' } }
+      },
+    }, { methods: ['session/cancel', 'session/resume', 'session/set-config'] })
+    ;(newFake.connection as unknown as { route: unknown }).route = { provider: 'flare', model: 'fresh-default' }
+    const controller = new SessionController(oldFake.connection, {
+      reconnectFactory: async () => newFake.connection,
+    })
+    const oldId = controller.getSnapshot().sessionId
+    oldFake.notify('session.event', {
+      sessionId: oldId,
+      event: { type: 'session/title', data: { title: 'route override' } },
+    })
+    const result = await controller.reconnect()
+    expect(result).toEqual({ ok: true, resumedSessionId: oldId })
+    expect(newFake.calls.find(call => call[0] === 'session/set-config'))
+      .toEqual(['session/set-config', { sessionId: oldId }])
+    expect(controller.getSnapshot().route)
+      .toEqual({ provider: 'flare', model: 'override-model', reasoningEffort: 'high' })
+  })
+
   it('refuses while inFlight/switching/connecting or without a reconnectFactory', async () => {
     const oldFake = fakeConnection({}, { methods: ['session/cancel'] })
     const oldClose = spyClose(oldFake.connection)
@@ -950,6 +1033,9 @@ describe('SessionController.reconnect seam', () => {
     expect(first.error).toContain('spawn exploded')
     expect(oldClose).toHaveBeenCalledTimes(1)
     expect(controller.getSnapshot().switching).toBe(false)
+    expect(controller.getSnapshot().status).toBe('idle')
+    expect(controller.getSnapshot().inFlight).toBe(false)
+    expect((controller as unknown as { childTerminated: boolean }).childTerminated).toBe(true)
     expect(controller.getSnapshot().items.some(item =>
       item.kind === 'notice' && item.style === 'err' && item.text.includes('reconnect failed: spawn exploded'))).toBe(true)
     expect(controller.getSnapshot().programOutcome).toMatchObject({
@@ -960,6 +1046,7 @@ describe('SessionController.reconnect seam', () => {
     const second = await controller.reconnect()
     expect(second).toEqual({ ok: true, resumedSessionId: oldId })
     expect(controller.getSnapshot().switching).toBe(false)
+    expect((controller as unknown as { childTerminated: boolean }).childTerminated).toBe(false)
     expect(newFake.calls.find(call => call[0] === 'session/resume'))
       .toEqual(['session/resume', { sessionId: oldId }])
 
@@ -983,6 +1070,7 @@ describe('SessionController.reconnect seam', () => {
     expect(failedResume.error).toContain('resume exploded')
     expect(badClose).toHaveBeenCalledTimes(1)
     expect(controller2.getSnapshot().switching).toBe(false)
+    expect((controller2 as unknown as { childTerminated: boolean }).childTerminated).toBe(true)
     expect(controller2.getSnapshot().programOutcome).toMatchObject({
       state: 'error', msg: expect.stringContaining('resume exploded'),
     })
