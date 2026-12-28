@@ -15,6 +15,7 @@ import {
   writeEscapesRepo,
 } from './containment.js';
 import { cleanGitChildEnv } from './git-env.js';
+import { semanticGitIndexesEqual } from './git-index.js';
 import {
   atomicReplaceFile, atomicReplaceSymlink, liveEntryChangedFromBase, mergeModifyWorkspaces, writeConflictCandidate,
 } from './merge.js';
@@ -2203,6 +2204,26 @@ function readGitIndexBytes(indexPath) {
   }
 }
 
+/**
+ * The repository's object format (`sha1` or `sha256`) as Git reports it, or `undefined`
+ * when git cannot answer (older git, or not a repository). The index comparator then
+ * auto-detects the format from a valid SHA-1 or SHA-256 index checksum and fails closed.
+ * @param {string} repoRoot
+ * @returns {'sha1' | 'sha256' | undefined}
+ */
+function detectGitObjectFormat(repoRoot) {
+  try {
+    const listed = spawnSync('git', ['-C', repoRoot, 'rev-parse', '--show-object-format'], {
+      env: cleanGitChildEnv(), encoding: 'utf8', timeout: CHECK_IGNORE_TIMEOUT_MS,
+    });
+    if (listed.status !== 0) return undefined;
+    const value = String(listed.stdout ?? '').trim().toLowerCase();
+    return value === 'sha1' || value === 'sha256' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A SHA-1 or SHA-256 object id: 40 or 64 lowercase hex characters. */
 const GIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
@@ -2861,6 +2882,15 @@ export class OverlayWorkspace {
     this.gitIndexPath = resolveGitIndexPath(this.repoRoot);
     /** @type {Buffer | undefined} */
     this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
+    /**
+     * The repository's hash algorithm when known (`sha1`/`sha256`), used to validate the
+     * DIRC checksum in semantic index comparisons; `undefined` lets the comparator
+     * auto-detect a matching checksum.
+     * @type {'sha1' | 'sha256' | undefined}
+     */
+    this.gitObjectFormat = this.hadRootGitAtOpen
+      ? detectGitObjectFormat(this.repoRoot)
+      : undefined;
     /**
      * The repository's Git state when this workspace opened (v0.7.0 Pass 4A): the raw
      * `.git/HEAD` text, every ref tip as `git for-each-ref` resolved it, and the baseline
@@ -4386,7 +4416,13 @@ export class OverlayWorkspace {
     const result = await runCommand(
       'unshare',
       unshareArgs,
-      { cwd: this.repoRoot, env: process.env, signal, timeoutMs: timeout * 1000, onOutput },
+      {
+        cwd: this.repoRoot,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+        signal,
+        timeoutMs: timeout * 1000,
+        onOutput,
+      },
     );
     // The mount's `work/work` directory is left at mode `000` by `userxattr`, so a plain
     // removal would fail and keep the run tree alive until the workspace is disposed.
@@ -5016,7 +5052,18 @@ export class OverlayWorkspace {
           if (oid !== undefined) looseRefs.set(rel.slice('.git/'.length), oid);
           continue;
         }
-        if (rel === '.git/index' && stat.isFile()) hasIndex = true;
+        if (rel === '.git/index' && stat.isFile()) {
+          // A stat-cache-only refresh (the overlay `git status`/`git diff` copy-up) is
+          // semantically the baseline index and is not a mutation: keep `hasIndex` false
+          // so no live index lock, preflight or publication is needed. A real semantic
+          // change, a missing baseline, unreadable bytes or a corrupt/split index fails
+          // closed as a mutation.
+          const upperIndexBytes = await fsp.readFile(full).catch(() => undefined);
+          const semanticallyEqual = upperIndexBytes !== undefined
+            && this.gitIndexBase !== undefined
+            && semanticGitIndexesEqual(this.gitIndexBase, upperIndexBytes, this.gitIndexOptions()).equal;
+          if (!semanticallyEqual) hasIndex = true;
+        }
       }
     };
     const upperGit = path.join(this.upper, '.git');
@@ -5037,6 +5084,28 @@ export class OverlayWorkspace {
       effectiveWorkerRefs: delta.effectiveWorkerRefs,
       hasMutations: delta.updates.size > 0 || delta.deletions.length > 0 || headChanged || hasIndex,
     };
+  }
+
+  /**
+   * Options for the shared semantic index comparator (the repository's object format when
+   * known; otherwise the comparator auto-detects a valid SHA-1/SHA-256 checksum).
+   * @returns {{ objectFormat?: 'sha1' | 'sha256' }}
+   */
+  gitIndexOptions() {
+    return this.gitObjectFormat === undefined ? {} : { objectFormat: this.gitObjectFormat };
+  }
+
+  /**
+   * Whether two index byte buffers are semantically equal. A missing side is never equal;
+   * the shared comparator ignores stat-cache fields and cache extensions, includes
+   * entries/flags/REUC, and fails closed on anything it cannot prove equal.
+   * @param {Buffer | undefined} aBytes
+   * @param {Buffer | undefined} bBytes
+   * @returns {boolean}
+   */
+  indexesSemanticallyEqual(aBytes, bBytes) {
+    if (aBytes === undefined || bBytes === undefined) return false;
+    return semanticGitIndexesEqual(aBytes, bBytes, this.gitIndexOptions()).equal;
   }
 
   /**
@@ -5188,7 +5257,7 @@ export class OverlayWorkspace {
       const liveBytes = liveStat?.isFile() === true ? await fsp.readFile(this.gitIndexPath).catch(() => undefined) : undefined;
       const unchanged = this.gitIndexBase === undefined
         ? liveBytes === undefined
-        : liveBytes !== undefined && this.gitIndexBase.equals(liveBytes);
+        : this.indexesSemanticallyEqual(this.gitIndexBase, liveBytes);
       if (!unchanged) {
         return {
           rel: '.git/index',
@@ -5565,6 +5634,37 @@ export class OverlayWorkspace {
     /** Upper directories that shadow a live repository directory, for one batched opacity check. */
     const opaqueUpperDirs = new Map();
     const opaqueMarkerDirs = new Set();
+    /**
+     * Whether a nested repo's upper `.git` directory carries only a benign refresh:
+     * `.git/index` semantically equal to the live nested index (stat-cache-only copy-up),
+     * and/or a regular `index.lock` stale lock; nothing else. A nested `.git` index whose
+     * semantic state differs (or a missing/corrupt/linked index) is a real mutation.
+     * @param {string} relDir nested repository path, repository-relative
+     * @param {string} upperGitPath absolute path to the upper nested `.git` directory
+     * @returns {Promise<boolean>}
+     */
+    const nestedUpperGitIsBenign = async (relDir, upperGitPath) => {
+      const gitEntries = await fsp.readdir(upperGitPath).catch(() => undefined);
+      if (gitEntries === undefined) return false;
+      if (gitEntries.some(name => name !== 'index' && name !== 'index.lock')) return false;
+      if (gitEntries.includes('index.lock')) {
+        const lockStat = await lstatOrUndefined(path.join(upperGitPath, 'index.lock'));
+        if (lockStat?.isFile() !== true) return false;
+      }
+      if (!gitEntries.includes('index')) return true;
+      const upperIndexPath = path.join(upperGitPath, 'index');
+      const upperIndexStat = await lstatOrUndefined(upperIndexPath);
+      if (upperIndexStat?.isFile() !== true) return false;
+      const liveIndexPath = path.join(this.repoRoot, relDir, '.git', 'index');
+      const liveIndexStat = await lstatOrUndefined(liveIndexPath);
+      if (liveIndexStat?.isFile() !== true) return false;
+      const [upperIndexBytes, liveIndexBytes] = await Promise.all([
+        fsp.readFile(upperIndexPath).catch(() => undefined),
+        fsp.readFile(liveIndexPath).catch(() => undefined),
+      ]);
+      if (upperIndexBytes === undefined || liveIndexBytes === undefined) return false;
+      return semanticGitIndexesEqual(upperIndexBytes, liveIndexBytes).equal;
+    };
     const walkUpper = async (dir, relDir) => {
       const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
       if (relDir.length > 0 && hasOpaqueMarkerEntry(entries)) opaqueMarkerDirs.add(relDir);
@@ -5576,11 +5676,12 @@ export class OverlayWorkspace {
             const upperGitStat = await lstatOrUndefined(upperGitPath);
             if (upperGitStat?.isDirectory() === true) {
               // OverlayFS stat-cache refreshes from `git status` / `git diff` copy up only
-              // `.git/index` (and transiently `index.lock`): treat that benign directory as
-              // untouched instead of reporting a skipped nested-repo git mutation.
-              const gitEntries = await fsp.readdir(upperGitPath).catch(() => undefined);
-              const benignRefresh = gitEntries !== undefined
-                && gitEntries.every(name => name === 'index' || name === 'index.lock');
+              // `.git/index` (and transiently `index.lock`). Treat that benign directory as
+              // untouched only when its index has the same semantic state as the live nested
+              // index; a semantic change (staged add/rm, skip-worktree, assume-unchanged,
+              // intent-to-add, REUC) or any extra metadata reports the skipped-mutation
+              // notice.
+              const benignRefresh = await nestedUpperGitIsBenign(relDir, upperGitPath);
               if (!benignRefresh) nestedGitRepos.add(relDir);
             } else {
               // Any non-directory entry (whiteout char device, regular file, symlink) is a
@@ -5804,7 +5905,7 @@ export class OverlayWorkspace {
         : undefined;
       const indexUnchanged = this.gitIndexBase === undefined
         ? liveIndexBytes === undefined
-        : liveIndexBytes !== undefined && this.gitIndexBase.equals(liveIndexBytes);
+        : this.indexesSemanticallyEqual(this.gitIndexBase, liveIndexBytes);
       if (headOk && indexUnchanged && workerIndexBytes !== undefined) {
         await applyLockHandle.writeFile(workerIndexBytes);
         await applyLockHandle.chmod(upperIndexStat.mode & 0o777).catch(() => {});
@@ -5864,6 +5965,7 @@ export class OverlayWorkspace {
         this.gitRefBaseSnapshot = base.snapshot;
         this.gitIndexPath = resolveGitIndexPath(this.repoRoot);
         this.gitIndexBase = readGitIndexBytes(this.gitIndexPath);
+        this.gitObjectFormat = detectGitObjectFormat(this.repoRoot);
       }
     }
     const seen = new Set();

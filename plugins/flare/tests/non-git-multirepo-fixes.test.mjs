@@ -93,6 +93,7 @@ test('Flare git child env scrubs repository pointers and pins the fail-closed fl
   assert.equal(env.GIT_NO_LAZY_FETCH, '1');
   assert.equal(env.GIT_NO_REPLACE_OBJECTS, '1');
   assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+  assert.equal(env.GIT_OPTIONAL_LOCKS, '0');
   // Explicit overrides win after the scrub (the upper-layer index).
   const overridden = cleanGitChildEnv({ GIT_INDEX_FILE: '/host/index' }, { GIT_INDEX_FILE: '/tmp/upper-index' });
   assert.equal(overridden.GIT_INDEX_FILE, '/tmp/upper-index');
@@ -153,6 +154,7 @@ test('nested git status and diff stat-cache refreshes apply cleanly without a fa
   try {
     await fs.mkdir(repoA);
     await fs.writeFile(path.join(repoA, 'a.txt'), 'base\n');
+    await fs.writeFile(path.join(repoA, 'b.txt'), 'clean\n');
     git(repoA, ['init', '-q']);
     git(repoA, ['add', '-A']);
     git(repoA, ['commit', '-qm', 'init']);
@@ -163,7 +165,10 @@ test('nested git status and diff stat-cache refreshes apply cleanly without a fa
     if (!(await requireOverlayShell(t, workspace))) return;
     const wrote = await workspace.write('repo-a/a.txt', 'worker change\n');
     assert.equal(wrote.isError, false, wrote.content);
-    const status = await workspace.shell('cd repo-a && git status --short && git diff --stat', '.', 30);
+    // Touch a clean tracked file so `git diff` refreshes its stat cache: the overlay's
+    // GIT_OPTIONAL_LOCKS=0 keeps `git status` from copying up the index, so the benign
+    // stat-only copy-up has to come from `git diff`.
+    const status = await workspace.shell('cd repo-a && touch b.txt && git status --short && git diff --stat', '.', 30);
     assert.equal(status.isError, false, status.content);
 
     // The benign OverlayFS stat-cache refresh copies up only the nested index.

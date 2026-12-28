@@ -10,7 +10,8 @@ const GIT_ENV_KEYS = [
  * The clean environment every Flare Git child gets: inherited repository pointers,
  * `GIT_EXTERNAL_DIFF` and all `GIT_CONFIG*` variables are removed; lazy promisor fetches,
  * replace refs and interactive terminal prompts are disabled (matching the core neutraliser
- * and the AGENTS.md invariant).
+ * and the AGENTS.md invariant). `GIT_OPTIONAL_LOCKS=0` keeps read-only git commands from
+ * taking optional index locks or refreshing the index as a side effect.
  *
  * `overrides` are merged after the scrub, so an explicit value such as the upper-layer
  * `GIT_INDEX_FILE` wins.
@@ -28,6 +29,7 @@ export function cleanGitChildEnv(baseEnv = process.env, overrides = undefined) {
   env.GIT_NO_LAZY_FETCH = '1';
   env.GIT_NO_REPLACE_OBJECTS = '1';
   env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_OPTIONAL_LOCKS = '0';
   if (overrides !== undefined) Object.assign(env, overrides);
   return env;
 }
