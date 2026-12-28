@@ -24,8 +24,8 @@ enableCompileCache()
 const USAGE = `dst — a small, terminal-native TUI for the DeepSeek Harness
 
 Usage:
-  dst [tui] [-w [name]] [options]      interactive UI
-  dst tui [--] <prompt...> [options]   interactive UI with an initial prompt
+  dst [dir] [-w [name]] [options]      interactive UI in dir (default: current directory)
+  dst tui [--] <prompt...> [options]   interactive UI with an initial prompt ("dst tui ." sets cwd)
   dst -i <prompt> [options]            interactive UI with an initial prompt
   dst probe [options]                 connect, report route/capabilities/diagnostics, exit
   dst raw [options] <prompt...>       send one prompt and print raw notifications
@@ -40,7 +40,7 @@ Options:
   --provider <name>     override provider route
   -m, --model <name>    override model
   -e, --effort <name>   override reasoning effort
-  --cwd <dir>           workspace directory (default: current directory)
+  --cwd <dir>           workspace directory (default: positional [dir] or current directory)
   --repo <dir>          alias for --cwd (not with dst update, which uses --repo as a URL)
   --add-dir <dir>       grant an extra writable directory to the sandbox (repeatable)
   --max-tokens <n>      per-turn generation budget forwarded to dsh (positive integer)
@@ -193,6 +193,10 @@ export function parseMaxTokens(raw: string): number {
 export interface CwdFlagValues {
   cwd?: string
   repo?: string
+  /** Positional launch directory (`.` or another existing directory), resolved to a path. */
+  directory?: string
+  /** True when the positional launch directory was literally `.`: an explicit --cwd/--repo wins. */
+  directoryIsDot?: boolean
 }
 
 /**
@@ -203,24 +207,62 @@ export interface CwdFlagValues {
  * rather than a silent last-one-wins, and the aliased directory is checked to exist before
  * `dsh` spawns so `resolveProfile` never fails with a confusing "cwd" message for `--repo`.
  *
+ * A positional launch directory (`dst .`, `dst /path/to/repo`, `dst tui .`) sets the
+ * workspace like `--cwd`. An explicit `--cwd`/`--repo` wins over a bare `.` (a launcher may
+ * append `.` to an invocation that already passed one), while an explicit flag plus a
+ * different positional directory is rejected as conflicting.
+ *
  * @param values the parsed `--cwd` / `--repo` values
  * @param command the resolved subcommand (`'update'` keeps `--repo` as its URL)
  * @returns the directory to use, or `undefined` for the default
  */
 export function resolveCwdFlag(values: CwdFlagValues, command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (command === 'update') return values.cwd
-  if (values.repo === undefined) return values.cwd
-  if (values.repo.trim().length === 0) throw new Error('--repo needs a directory path')
-  if (values.cwd !== undefined) throw new Error('choose either --cwd or --repo (they name the same workspace directory)')
-  const dir = resolve(expandHome(values.repo, env))
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-    throw new Error(`--repo ${JSON.stringify(values.repo)} does not exist or is not a directory`)
+  let explicit = values.cwd
+  if (values.repo !== undefined) {
+    if (values.repo.trim().length === 0) throw new Error('--repo needs a directory path')
+    if (values.cwd !== undefined) throw new Error('choose either --cwd or --repo (they name the same workspace directory)')
+    const dir = resolve(expandHome(values.repo, env))
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      throw new Error(`--repo ${JSON.stringify(values.repo)} does not exist or is not a directory`)
+    }
+    explicit = dir
   }
-  return dir
+  if (values.directory === undefined) return explicit
+  if (explicit !== undefined) {
+    if (values.directoryIsDot === true) return explicit
+    const explicitResolved = resolve(expandHome(explicit, env))
+    const positionalResolved = resolve(expandHome(values.directory, env))
+    if (explicitResolved === positionalResolved) return explicit
+    throw new Error('choose either --cwd/--repo or a positional directory (they name the same workspace directory)')
+  }
+  return resolve(expandHome(values.directory, env))
 }
 
 /** The CLI subcommands: a token naming one is never taken as a `--resume` session id. */
 const SUBCOMMANDS = new Set(['tui', 'probe', 'raw', 'exec', 'setup', 'update', 'doctor', 'completions'])
+
+/**
+ * Interpret one positional token as a launch directory: `.` always names the current
+ * directory, and any other path names a directory only when it resolves to an existing
+ * directory (following symlinks). A bare subcommand name is never a directory argument,
+ * so `dst setup` runs the subcommand even when a `setup/` directory exists in cwd; use a
+ * path-qualified form (`./setup`, `/abs/path/setup`) to launch in that directory instead.
+ *
+ * @returns `path.resolve(arg)` for a directory argument, or `undefined` for anything else
+ * (a typo'd command or a missing path, which the caller still rejects as unknown).
+ */
+export function resolveLaunchDirectory(arg: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (arg.length === 0) return undefined
+  if (SUBCOMMANDS.has(arg) || arg === 'help') return undefined
+  const resolved = resolve(expandHome(arg, env))
+  try {
+    if (arg === '.' || statSync(resolved).isDirectory()) return resolved
+  } catch {
+    // Missing or unreadable path: not a directory argument.
+  }
+  return undefined
+}
 
 /** Flags that consume the token after them, so their value is never a positional word. */
 const VALUE_FLAGS = new Set([
@@ -551,7 +593,8 @@ export function extractWorktree(argv: string[]): ExtractedWorktree {
 
 /**
  * Parse CLI argv: the option values, the ordered positionals (the `raw` prompt words
- * included), the `--resume` extraction and the optional `-w/--worktree` selection.
+ * included), the positionals that came after the `--` sentinel (literal prompt text),
+ * the `--resume` extraction and the optional `-w/--worktree` selection.
  * `parseArgs` may throw — {@link main} turns that into the usage message and exit 2.
  */
 export function parseCliArgs(argv: string[]) {
@@ -564,11 +607,19 @@ export function parseCliArgs(argv: string[]) {
   // everything else stays literal prompt text, in order.
   const promptStart = rawPromptStart(fork.args)
   const { options, prompt } = partitionRawTail(fork.args.slice(promptStart))
+  const optionArgs = [...fork.args.slice(0, promptStart), ...options]
   const parsed = parseArgs({
-    args: [...fork.args.slice(0, promptStart), ...options],
+    args: optionArgs,
     allowPositionals: true,
     options: CLI_OPTIONS,
   })
+  const positionals = [...parsed.positionals, ...prompt]
+  // Tokens past the first `--` sentinel are never options; remember the trailing literal
+  // positionals so `dst tui -- .` can pass the literal prompt "." while `dst tui .` treats
+  // `.` as the working directory.
+  const sentinel = optionArgs.indexOf('--')
+  const literalCount = sentinel < 0 ? 0 : optionArgs.length - sentinel - 1
+  const literalPositionals = literalCount === 0 ? [] : positionals.slice(-literalCount)
   const worktreeRef = typeof parsed.values['worktree-ref'] === 'string' ? parsed.values['worktree-ref'] : undefined
   const worktreeSelection = worktree.worktree === undefined
     ? undefined
@@ -578,7 +629,8 @@ export function parseCliArgs(argv: string[]) {
       }
   return {
     values: parsed.values,
-    positionals: [...parsed.positionals, ...prompt],
+    positionals,
+    literalPositionals,
     resume: { ...resume, args: fork.args },
     ...(fork.forkRequested
       ? { fork: fork.forkTarget === undefined ? {} : { target: fork.forkTarget } }
@@ -698,7 +750,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.error(`${first}\n\n${USAGE}`)
     return 2
   }
-  const { values, positionals, resume, worktree: worktreeFlag, fork: forkFlag } = parsed
+  const { values, resume, worktree: worktreeFlag, fork: forkFlag, literalPositionals } = parsed
+  let positionals = parsed.positionals
+  let launchDirectory: { raw: string; resolved: string } | undefined
   const forkRequested = forkFlag !== undefined
   const forkTarget = forkFlag?.target
   if (values.version === true) {
@@ -709,10 +763,35 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     console.log(USAGE)
     return 0
   }
-  const command = positionals[0] ?? 'tui'
+  const firstPositional = positionals[0]
+  let command = firstPositional ?? 'tui'
   if (command === 'help') {
     console.log(USAGE)
     return 0
+  }
+  if (!SUBCOMMANDS.has(command)) {
+    // A bare launch directory (`dst .`, `dsh-tui /path/to/repo`) starts the TUI in that
+    // directory. Known subcommands were checked first, so `dst setup` runs the subcommand
+    // even when a `setup/` directory exists in cwd; `dst ./setup` launches in it instead.
+    // Typos and missing paths still fall through to the unknown-command error below.
+    const resolvedDirectory = positionals.length === 1
+      ? resolveLaunchDirectory(command, process.env)
+      : undefined
+    if (resolvedDirectory !== undefined) {
+      launchDirectory = { raw: command, resolved: resolvedDirectory }
+      command = 'tui'
+      positionals = []
+    }
+  }
+  if (command === 'tui' && firstPositional === 'tui') {
+    // `dst tui .` (e.g. Orca appends `.` to a configured `dst tui` command): a sole `.`
+    // names the working directory instead of sending the one-character prompt "." to the
+    // model. After the `--` sentinel (`dst tui -- .`) it stays literal prompt text.
+    const tuiWords = positionals.slice(1)
+    if (tuiWords.length === 1 && tuiWords[0] === '.' && !literalPositionals.includes('.')) {
+      launchDirectory = { raw: '.', resolved: resolve('.') }
+      positionals = ['tui']
+    }
   }
   if (command !== 'probe' && command !== 'raw' && command !== 'exec' && command !== 'tui'
     && command !== 'setup' && command !== 'update' && command !== 'doctor' && command !== 'completions') {
@@ -846,6 +925,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     cwd = resolveCwdFlag({
       ...(values.cwd === undefined ? {} : { cwd: values.cwd }),
       ...(values.repo === undefined ? {} : { repo: values.repo }),
+      ...(launchDirectory === undefined
+        ? {}
+        : { directory: launchDirectory.resolved, directoryIsDot: launchDirectory.raw === '.' }),
     }, command)
   } catch (error) {
     return usageFail(error instanceof Error ? error.message : String(error))

@@ -976,6 +976,7 @@ describe('dst completions CLI (Piece #7)', () => {
     expect(help.code).toBe(0)
     for (const needle of [
       'dst completions <bash|zsh|fish>',
+      'dst [dir]',
       'dst tui [--] <prompt...>',
       '-i, --initial-prompt <prompt>',
       '--worktree-ref <ref>',

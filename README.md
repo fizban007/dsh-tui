@@ -73,6 +73,7 @@ npm install -g --ignore-scripts ./release/dsh-tui-<version>.tgz
 
 ```sh
 dst                               # start TUI on default profile (dsh-tui)
+dst .                             # start TUI in the current directory (also: dst /path/to/repo)
 dst -p flare                      # start TUI on the Flare profile
 dst -p <any-dsh-profile>          # attach ad-hoc to any profile in $DSH_HOME/profiles
 dst -c                            # continue the most recent session in this directory
@@ -81,6 +82,7 @@ dst --fork [id-or-title]          # fork a stored session and resume the child (
 dst -w [name]                     # start the TUI in a git worktree (branch dst/<name>)
 dst -w [name] --worktree-ref main # create the worktree from a branch, tag or commit ref
 dst tui "fix the failing tests"   # start the TUI with an initial prompt (also: dst tui -- "...")
+dst tui .                         # start the TUI in the current directory (dst tui -- . keeps literal ".")
 dst -i "continue the refactor"    # start the TUI with an initial prompt (-i/--initial-prompt)
 dst exec "Summarize src/cli.ts"   # run one headless turn (final answer on stdout only)
 dst exec -w [name] "task"         # headless run inside a git worktree
@@ -91,13 +93,15 @@ dst completions bash              # print shell completions (bash, zsh or fish)
 dst --version                     # print version
 ```
 
-Common CLI flags: `-p`/`--profile <name>`, `--provider`, `-m`/`--model <name>`, `-e`/`--effort <name>`, `--cwd <dir>` (`--repo <dir>` alias), `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen) and `--fullscreen` (default; mutually exclusive with `--inline`), `-c`/`--continue`, `--resume [id-or-title]`, `--fork [id-or-title]`, `-i`/`--initial-prompt <prompt>`, `-w`/`--worktree [name]`, `--worktree-ref <ref>`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
+Common CLI flags: `-p`/`--profile <name>`, `--provider`, `-m`/`--model <name>`, `-e`/`--effort <name>`, `--cwd <dir>` (`--repo <dir>` alias) or a single positional `[dir]`, `--dsh-home <dir>`, `--inline` (scrollback mode instead of fullscreen) and `--fullscreen` (default; mutually exclusive with `--inline`), `-c`/`--continue`, `--resume [id-or-title]`, `--fork [id-or-title]`, `-i`/`--initial-prompt <prompt>`, `-w`/`--worktree [name]`, `--worktree-ref <ref>`, `--stock` (stock SDK server instead of the bridge), `--json`, `--yes`, `--overlay`, `--help`, `-V`/`--version`.
 
 `--resume <id-or-title>` resolves in order: exact session id, unique id prefix (at least 6 characters), exact normalized title (`fix-login-bug` matches `Fix login bug`), then unique normalized title substring. Ambiguous or missing matches fail cleanly with the candidate list (`<short-id>  <title>`) instead of guessing. `dst doctor` runs entirely offline (no network, bridge startup or dsh child except `dsh --version`/`git --version`) and prints `ok`/`warn`/`fail` checks with actionable hints; `--json` returns `{ ok, checks }`.
 
 `-w` / `--worktree [name]` resolves the base repository from `--cwd`/`--repo` (or the current directory), creates or reuses a worktree at `$XDG_STATE_HOME/dsh-tui/worktrees/<repoSlug>/<name>` on branch `dst/<name>`, and switches the session's effective working directory to it. An explicit name must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` with no `..`; omitting the name generates `wt-<yyyymmdd-hhmmss>-<4hex>` (use `--` before a prompt, e.g. `dst exec -w -- "fix tests"`, when leaving the name out). `--worktree-ref <ref>` sets the start point (branch, tag, commit or other commit-ish) for a newly created worktree via `git worktree add ... -- <ref>`; it requires `-w`/`--worktree` (otherwise exit `2`), rejects empty, NUL/control-character and flag-like (`-...`/`--...`) refs before invoking git, and is ignored safely when an existing registered worktree is reused (its branch and commits are never reset or clobbered). Existing registered worktrees are reused; branch or path collisions fail with a clear error; non-git directories exit `2`. Worktrees are never auto-deleted on exit. In the TUI the path and branch appear as a startup notice; `dst exec` prints them on stderr.
 
 `-i <prompt>` / `--initial-prompt <prompt>` starts the interactive TUI with an initial prompt; `dst tui <prompt>` and `dst tui -- <prompt>` are equivalent (multiple positional words are joined with spaces). The prompt dispatches only after startup session selection (`--resume`/`-c`/`--fork`) completes, so it lands in the selected session, and a failed selection hands it back as an editable draft instead of submitting it into the wrong session. Combining `-i` with a positional `tui` prompt exits `2`, `-i` on `exec`/`probe`/`raw`/`setup`/`update`/`doctor`/`completions` exits `2`, and bare `dst <typo>` still rejects unknown subcommands with exit `2`.
+
+Interactive launch also accepts one positional directory (`dst .`, `dsh-tui .`, `dst /path/to/repo`, `dst ./subdir`) and uses it as the workspace directory like `--cwd` (e.g. `dst --profile flare .`, `dst . --resume`, `dst -i "hi" .`). Known subcommands always win over a same-named directory in the current directory (`dst setup` runs setup even if `./setup/` exists); use a path-qualified form (`dst ./setup`, `dst /abs/path/setup`) to launch in that directory instead. An explicit `--cwd`/`--repo` wins over a bare `.` (`dst --cwd /explicit .` keeps `/explicit`), while an explicit `--cwd`/`--repo` combined with a different positional directory exits `2`; typo'd commands and missing paths (`dst setp`, `dst nonexistent-dir`) still fail as unknown commands with exit `2`. With the explicit `tui` subcommand, a sole `.` sets the working directory instead of becoming an initial prompt (`dst tui .`), while `dst tui -- .` still passes the literal prompt `.` and `dst tui "explain this repo"` / `dst tui --resume <id>` are unchanged.
 
 `dst completions <bash|zsh|fish>` prints a zero-dependency, offline completion script for both `dst` and `dsh-tui` covering all subcommands and flags, value choices (`--output-format`, `--effort`, `--permission`, `--only`, `completions` shells) and dynamic `-p`/`--profile` completion. Profile names are read safely as data from `[profiles.<name>]` table headers in `~/.config/dsh-tui/config.toml` (`$XDG_CONFIG_HOME` respected) plus directories under `$DSH_HOME/profiles/`, with built-in fallbacks `dsh-tui` and `flare`; a missing or unsupported shell exits `2` with usage.
 
