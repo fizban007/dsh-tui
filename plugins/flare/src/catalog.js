@@ -106,7 +106,7 @@ function staticReadSchema() {
     ['path', {
       type: 'string',
       minLength: 1,
-      description: 'Path to a file inside the repository or a spill log path.',
+      description: 'Path to a file inside the repository or a registered shell spill log path.',
     }],
     ['start_line', {
       type: ['integer', 'null'],

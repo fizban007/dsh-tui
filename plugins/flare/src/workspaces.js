@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { Worker } from 'node:worker_threads';
 import {
   canonicalizeExisting,
@@ -24,8 +25,16 @@ const DEFAULT_READ_MAX_LINES = 2000;
 const DEFAULT_READ_MAX_BYTES = 64 * 1024;
 const DEFAULT_SHELL_TIMEOUT_SECS = 120;
 const MAX_SHELL_TIMEOUT_SECS = 600;
-const SHELL_LIVE_HEAD_BUDGET = 24 * 1024;
-const SHELL_SPILL_TAIL_BYTES = 8 * 1024;
+/** ANSI-stripped head bytes streamed live to `Append` and kept in the tool result. */
+export const SHELL_LIVE_HEAD_BUDGET = 24 * 1024;
+/** Tail bytes kept in the tool result after the head budget is exceeded. */
+export const SHELL_SPILL_TAIL_BYTES = 8 * 1024;
+/** Pending live-head bytes that trigger an intermediate `flush_prefill` Append chunk. */
+export const SHELL_FLUSH_CHUNK_BYTES = 4 * 1024;
+/** Interval that flushes pending live-head bytes when the command is otherwise quiet. */
+export const SHELL_FLUSH_INTERVAL_MS = 250;
+/** Disk-safety cap for one shell spill log; larger output gets a truncation notice. */
+export const SHELL_SPILL_MAX_BYTES = 64 * 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 /** Largest changed file `workspace.diff()` reads and diffs line-by-line. */
 export const MAX_DIFF_FILE_BYTES = 512 * 1024;
@@ -153,6 +162,45 @@ function formatSize(bytes) {
 function clampChars(text, max) {
   const first = String(text ?? '').split('\n')[0].trim();
   return first.length > max ? `${first.slice(0, max)}…` : first;
+}
+
+/**
+ * The longest prefix of `text` whose UTF-8 encoding fits `maxBytes`, never splitting a
+ * code point. Used for the live Append head and the final tool-result head alike so both
+ * compute the exact same prefix across chunk boundaries.
+ *
+ * @param {string} text
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+export function truncateUtf8Bytes(text, maxBytes) {
+  if (typeof text !== 'string' || text.length === 0) return '';
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.floor(maxBytes);
+  while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+/** The longest suffix of `text` whose UTF-8 encoding fits `maxBytes`, never splitting a code point. */
+function suffixUtf8Bytes(text, maxBytes) {
+  if (typeof text !== 'string' || text.length === 0) return '';
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let start = bytes.length - Math.floor(maxBytes);
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString('utf8');
+}
+
+/** A filesystem-safe, length-bounded stem derived from a tool call id for spill log names. */
+function sanitizeSpillStem(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^[._]+/g, '')
+    .slice(0, 64);
+  return cleaned.length > 0 ? cleaned : 'shell';
 }
 
 const hasGitComponent = containsGitComponent;
@@ -1909,22 +1957,27 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
   return stopped() ? undefined : snapshot;
 }
 
-function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
+function runCommand(command, args, { cwd, env, signal, timeoutMs, onData }) {
   return new Promise((resolve) => {
+    const emit = (chunk) => {
+      if (typeof onData !== 'function') return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      try { onData(buffer); } catch { /* consumer failure must not break the shell */ }
+    };
     // An already-aborted signal must not start the child at all: the abort event has
     // already fired, so the listener installed below would never run (review F11).
     if (signal?.aborted === true) {
-      resolve({ code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), timedOut: false, aborted: true });
+      resolve({ code: 1, signal: null, timedOut: false, aborted: true });
       return;
     }
     let child;
     try {
       child = spawn(command, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
-      resolve({ code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.from(String(error)), timedOut: false, aborted: false });
+      emit(Buffer.from(String(error)));
+      resolve({ code: 1, signal: null, timedOut: false, aborted: false });
       return;
     }
-    const chunks = [];
     let timedOut = false;
     let aborted = false;
     const kill = () => {
@@ -1944,38 +1997,17 @@ function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
     // Re-check once the listener is in place: an abort that landed between the spawn and
     // this line already fired its event, so the listener alone would miss it.
     if (signal?.aborted === true) onAbort();
-    const emit = (chunk) => {
-      chunks.push(chunk);
-      if (typeof onOutput === 'function') {
-        try { onOutput(stripAnsi(chunk.toString('utf8'))); } catch { /* consumer failure must not break the shell */ }
-      }
-    };
     child.stdout?.on('data', emit);
     child.stderr?.on('data', emit);
     child.on('error', (error) => {
-      chunks.push(Buffer.from(String(error)));
+      emit(Buffer.from(String(error)));
     });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      const combined = Buffer.concat(chunks);
-      const limit = SHELL_LIVE_HEAD_BUDGET + SHELL_SPILL_TAIL_BYTES;
-      let stdout = combined;
-      if (combined.length > limit) {
-        const head = combined.subarray(0, SHELL_LIVE_HEAD_BUDGET);
-        const tail = combined.subarray(combined.length - SHELL_SPILL_TAIL_BYTES);
-        const omitted = combined.length - head.length - tail.length;
-        stdout = Buffer.concat([
-          head,
-          Buffer.from(`\n... [${omitted} bytes omitted from shell output] ...\n`),
-          tail,
-        ]);
-      }
       resolve({
         code: typeof code === 'number' ? code : (sig ? 128 : 1),
         signal: sig,
-        stdout,
-        stderr: Buffer.alloc(0),
         timedOut,
         aborted,
       });
@@ -1985,6 +2017,278 @@ function runCommand(command, args, { cwd, env, signal, timeoutMs, onOutput }) {
 
 function stripAnsi(text) {
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+/**
+ * One shell command's bounded output: ANSI-stripped live head, rolling tail, and (only
+ * once clean output exceeds {@link SHELL_LIVE_HEAD_BUDGET}) a lazy spill log holding the
+ * full raw output from byte 0.
+ *
+ * Raw chunks are UTF-8 decoded across chunk boundaries with `StringDecoder`, and ANSI CSI
+ * sequences are stripped across chunk boundaries with a carry: a split escape or a split
+ * multi-byte character is never corrupted. The spill file is opened synchronously on the
+ * data event that crosses the head budget, written through the same chunks, capped at
+ * `spillMaxBytes` with a truncation notice, and discarded on any create/write failure so
+ * the shell degrades to the omission notice without failing.
+ */
+class ShellOutputCapture {
+  /**
+   * @param {OverlayWorkspace} workspace
+   * @param {string | undefined} callId
+   * @param {((chunk: string) => void) | undefined} onOutput
+   */
+  constructor(workspace, callId, onOutput) {
+    this.workspace = workspace;
+    this.callId = callId;
+    this.onOutput = onOutput;
+    this.headBudget = SHELL_LIVE_HEAD_BUDGET;
+    this.tailBudget = SHELL_SPILL_TAIL_BYTES;
+    this.spillMaxBytes = workspace.spillMaxBytes;
+    this.decoder = new StringDecoder('utf8');
+    this.ansiPending = '';
+    this.rawHistory = [];
+    this.spillState = 'none';
+    this.spillFd = undefined;
+    this.spillPath = undefined;
+    this.spillBytes = 0;
+    this.spillTruncated = false;
+    this.headText = '';
+    this.headClosed = false;
+    this.tailText = '';
+    this.totalBytes = 0;
+    this.finished = false;
+    this.disposed = false;
+  }
+
+  /**
+   * Strip complete CSI sequences from `text` while retaining a trailing incomplete prefix
+   * for the next chunk. Its spliced output is byte-for-byte {@link stripAnsi} of the whole
+   * decoded stream.
+   */
+  stripClean(text) {
+    const input = this.ansiPending + text;
+    this.ansiPending = '';
+    let out = '';
+    let index = 0;
+    while (index < input.length) {
+      const esc = input.indexOf('\u001b', index);
+      if (esc === -1) {
+        out += input.slice(index);
+        break;
+      }
+      if (esc > index) out += input.slice(index, esc);
+      if (esc + 1 >= input.length) {
+        this.ansiPending = input.slice(esc);
+        break;
+      }
+      if (input[esc + 1] !== '[') {
+        out += '\u001b';
+        index = esc + 1;
+        continue;
+      }
+      let cursor = esc + 2;
+      while (cursor < input.length) {
+        const code = input.charCodeAt(cursor);
+        if ((code >= 0x30 && code <= 0x39) || code === 0x3b || code === 0x3f) cursor += 1;
+        else break;
+      }
+      while (cursor < input.length) {
+        const code = input.charCodeAt(cursor);
+        if (code >= 0x20 && code <= 0x2f) cursor += 1;
+        else break;
+      }
+      if (cursor >= input.length) {
+        this.ansiPending = input.slice(esc);
+        break;
+      }
+      const final = input.charCodeAt(cursor);
+      if (final >= 0x40 && final <= 0x7e) {
+        index = cursor + 1;
+      } else {
+        out += '\u001b';
+        index = esc + 1;
+      }
+    }
+    return out;
+  }
+
+  pushRaw(raw) {
+    if (this.disposed || this.finished) return;
+    const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const spillActive = this.spillState === 'active';
+    if (this.spillState === 'none') this.rawHistory.push(buffer);
+    if (spillActive) this.writeSpill(buffer);
+    let decoded = '';
+    try { decoded = this.decoder.write(buffer); } catch { decoded = ''; }
+    if (decoded.length > 0) this.consumeDecoded(decoded);
+  }
+
+  consumeDecoded(decoded) {
+    const clean = this.stripClean(decoded);
+    if (clean.length > 0) this.consumeClean(clean);
+  }
+
+  consumeClean(clean) {
+    if (clean.length === 0) return;
+    const cleanBytes = Buffer.byteLength(clean, 'utf8');
+    this.totalBytes += cleanBytes;
+    if (!this.headClosed) {
+      const combined = this.headText + clean;
+      const capped = truncateUtf8Bytes(combined, this.headBudget);
+      if (capped.length < combined.length) this.headClosed = true;
+      this.headText = capped;
+      if (Buffer.byteLength(this.headText, 'utf8') >= this.headBudget) this.headClosed = true;
+    }
+    if (cleanBytes >= this.tailBudget) {
+      this.tailText = this.tailBudget > 0 ? suffixUtf8Bytes(clean, this.tailBudget) : '';
+    } else {
+      this.tailText = suffixUtf8Bytes(this.tailText + clean, this.tailBudget);
+    }
+    this.maybeStartSpill();
+    if (typeof this.onOutput === 'function') {
+      try { this.onOutput(clean); } catch { /* a display/append observer must not break the shell */ }
+    }
+  }
+
+  maybeStartSpill() {
+    if (this.spillState !== 'none' || this.totalBytes <= this.headBudget) return;
+    let opened;
+    try {
+      opened = typeof this.workspace.openSpillLog === 'function'
+        ? this.workspace.openSpillLog(this.callId)
+        : undefined;
+    } catch {
+      opened = undefined;
+    }
+    if (opened === undefined || opened === null
+      || typeof opened.fd !== 'number' || typeof opened.path !== 'string') {
+      this.spillState = 'failed';
+      this.rawHistory = [];
+      return;
+    }
+    this.spillFd = opened.fd;
+    this.spillPath = opened.path;
+    this.spillState = 'active';
+    this.spillBytes = 0;
+    const history = this.rawHistory;
+    this.rawHistory = [];
+    for (const buffer of history) {
+      if (this.spillState !== 'active') break;
+      this.writeSpill(buffer);
+    }
+  }
+
+  writeSpill(buffer) {
+    if (this.spillState !== 'active' || this.spillTruncated || this.spillFd === undefined) return;
+    const remaining = Math.max(0, this.spillMaxBytes - this.spillBytes);
+    if (remaining <= 0) {
+      this.markSpillTruncated();
+      return;
+    }
+    const toWrite = buffer.length <= remaining ? buffer : buffer.subarray(0, remaining);
+    try {
+      let offset = 0;
+      while (offset < toWrite.length) {
+        const written = fs.writeSync(this.spillFd, toWrite, offset, toWrite.length - offset);
+        if (!(written > 0)) throw new Error('short write to shell spill log');
+        offset += written;
+      }
+      this.spillBytes += offset;
+    } catch {
+      this.failSpill();
+      return;
+    }
+    if (buffer.length > toWrite.length) this.markSpillTruncated();
+  }
+
+  markSpillTruncated() {
+    if (this.spillTruncated || this.spillState !== 'active' || this.spillFd === undefined) return;
+    this.spillTruncated = true;
+    const notice = Buffer.from(
+      `\n[shell spill log truncated at ${this.spillMaxBytes} bytes; additional output omitted]\n`,
+      'utf8',
+    );
+    try {
+      let offset = 0;
+      while (offset < notice.length) {
+        const written = fs.writeSync(this.spillFd, notice, offset, notice.length - offset);
+        if (!(written > 0)) throw new Error('short write to shell spill log');
+        offset += written;
+      }
+    } catch {
+      this.failSpill();
+    }
+  }
+
+  failSpill() {
+    const fd = this.spillFd;
+    const spillPath = this.spillPath;
+    this.spillState = 'failed';
+    this.spillFd = undefined;
+    this.spillPath = undefined;
+    this.rawHistory = [];
+    if (typeof fd === 'number') {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    if (typeof spillPath === 'string' && typeof this.workspace.discardSpillLog === 'function') {
+      try { this.workspace.discardSpillLog(spillPath); } catch { /* best effort */ }
+    }
+  }
+
+  finish() {
+    if (this.finished) {
+      return this.spillState === 'active' && typeof this.spillPath === 'string'
+        ? { text: this.resultText(), spillLogPath: this.spillPath }
+        : { text: this.resultText() };
+    }
+    this.finished = true;
+    let decoded = '';
+    try { decoded = this.decoder.end(); } catch { decoded = ''; }
+    if (decoded.length > 0) this.consumeDecoded(decoded);
+    if (this.ansiPending.length > 0) {
+      const pending = this.ansiPending;
+      this.ansiPending = '';
+      this.consumeClean(pending);
+    }
+    if (this.spillState === 'active' && typeof this.spillFd === 'number') {
+      try { fs.closeSync(this.spillFd); } catch { /* close failure leaves the already-written bytes readable */ }
+      this.spillFd = undefined;
+    }
+    this.rawHistory = [];
+    const text = this.resultText();
+    if (this.spillState === 'active' && typeof this.spillPath === 'string') {
+      return { text, spillLogPath: this.spillPath };
+    }
+    return { text };
+  }
+
+  resultText() {
+    if (this.totalBytes <= this.headBudget) return this.headText;
+    const headBytes = Buffer.byteLength(this.headText, 'utf8');
+    const tailBytes = Buffer.byteLength(this.tailText, 'utf8');
+    const omitted = Math.max(0, this.totalBytes - headBytes - tailBytes);
+    if (this.spillState === 'active' && typeof this.spillPath === 'string') {
+      return `${this.headText}\n[... ${omitted} bytes omitted, full log at ${this.spillPath} ...]\n${this.tailText}`;
+    }
+    return `${this.headText}\n... [${omitted} bytes omitted from shell output] ...\n${this.tailText}`;
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    const fd = this.spillFd;
+    const spillPath = this.spillPath;
+    this.spillFd = undefined;
+    this.spillPath = undefined;
+    this.spillState = 'failed';
+    this.rawHistory = [];
+    if (typeof fd === 'number') {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    if (typeof spillPath === 'string' && typeof this.workspace.discardSpillLog === 'function') {
+      try { this.workspace.discardSpillLog(spillPath); } catch { /* best effort */ }
+    }
+  }
 }
 
 function unifiedDiff(rel, before, after) {
@@ -2836,7 +3140,7 @@ export async function writeRepoConflictCandidate(repoRoot, candidateRel, bytes, 
 }
 
 export class OverlayWorkspace {
-  constructor(repoRoot, { readOnly = false, pidNamespace = undefined } = {}) {
+  constructor(repoRoot, { readOnly = false, pidNamespace = undefined, spillMaxBytes = undefined } = {}) {
     // Canonical from the start: every containment check compares against real paths, and a
     // checkout reached through a symlinked parent (`/tmp` -> `/private/tmp`, a linked home)
     // would otherwise make the repository's own files look like they escape it.
@@ -2855,6 +3159,8 @@ export class OverlayWorkspace {
      */
     this.pidNamespace = pidNamespace;
     this.root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-flare-ws-'));
+    /** Canonical workspace temp root (macOS `/tmp` is a symlink to `/private/tmp`). */
+    try { this.rootReal = fs.realpathSync(this.root); } catch { this.rootReal = this.root; }
     this.upper = path.join(this.root, 'upper');
     this.merged = path.join(this.root, 'merged');
     fs.mkdirSync(this.upper, { recursive: true });
@@ -2867,6 +3173,20 @@ export class OverlayWorkspace {
      */
     this.hadRootGitAtOpen = lstatSyncOrUndefined(path.join(this.repoRoot, '.git')) !== undefined;
     this.shellSeq = 0;
+    /**
+     * Canonical absolute paths of shell spill logs created by this workspace. `read` may
+     * open exactly these paths even though they live outside the repository; `edit` and
+     * `write` refuse every path inside the workspace temp tree.
+     * @type {Set<string>}
+     */
+    this.spillLogs = new Set();
+    /** @type {string | undefined} */
+    this.spillDir = undefined;
+    this.spillSeq = 0;
+    const configuredSpillCap = Number(spillMaxBytes);
+    this.spillMaxBytes = Number.isFinite(configuredSpillCap) && configuredSpillCap >= 0
+      ? Math.trunc(configuredSpillCap)
+      : SHELL_SPILL_MAX_BYTES;
     this.authorizer = undefined;
     /**
      * The repository's own git index — the path and the bytes it held when this workspace
@@ -3404,7 +3724,132 @@ export class OverlayWorkspace {
     this.authorizer = authorizer;
   }
 
+  /**
+   * Lazily create the private `0700` spill directory inside this workspace's temp root.
+   * The path is revalidated (non-symlink directory, canonical under the temp root) on every
+   * call so a replaced directory can never redirect a spill log outside it.
+   *
+   * @returns {string | undefined} canonical spill directory, or undefined if unavailable
+   */
+  ensureSpillDir() {
+    const dir = path.join(this.rootReal, 'shell-spills');
+    try {
+      let stat;
+      try {
+        stat = fs.lstatSync(dir);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return undefined;
+        fs.mkdirSync(dir, { mode: 0o700 });
+        stat = fs.lstatSync(dir);
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        this.spillDir = undefined;
+        return undefined;
+      }
+      fs.chmodSync(dir, 0o700);
+      const real = fs.realpathSync(dir);
+      if (real !== dir || !isInsideRoot(this.rootReal, real, true)) {
+        this.spillDir = undefined;
+        return undefined;
+      }
+      this.spillDir = real;
+      return real;
+    } catch {
+      this.spillDir = undefined;
+      return undefined;
+    }
+  }
+
+  /**
+   * Create one `0600` spill log with `O_EXCL | O_NOFOLLOW` and register its canonical path.
+   * The filename is safely derived from the call id plus a monotonic counter; a collision
+   * or any failure returns undefined so the shell can degrade to its omission notice.
+   *
+   * @param {string | undefined} callId
+   * @returns {{ fd: number, path: string } | undefined}
+   */
+  openSpillLog(callId) {
+    const dir = this.ensureSpillDir();
+    if (dir === undefined) return undefined;
+    const stem = sanitizeSpillStem(callId);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const seq = ++this.spillSeq;
+      const target = path.join(dir, `${stem}-${seq}.log`);
+      let fd;
+      try {
+        const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL
+          | (fs.constants.O_NOFOLLOW ?? 0);
+        fd = fs.openSync(target, flags, 0o600);
+      } catch (error) {
+        if (error?.code === 'EEXIST') continue;
+        return undefined;
+      }
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new Error('shell spill log is not a regular file');
+        fs.fchmodSync(fd, 0o600);
+        const real = fs.realpathSync(target);
+        if (path.dirname(real) !== dir || !isInsideRoot(this.rootReal, real, true)) {
+          throw new Error('shell spill log escaped the workspace temp directory');
+        }
+        this.spillLogs.add(real);
+        return { fd, path: real };
+      } catch {
+        try { fs.closeSync(fd); } catch { /* best effort */ }
+        try { fs.unlinkSync(target); } catch { /* best effort */ }
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /** Remove a discarded spill log from the allowlist and disk (best effort). */
+  discardSpillLog(spillPath) {
+    const target = String(spillPath ?? '');
+    if (target.length === 0) return;
+    this.spillLogs.delete(target);
+    try { fs.unlinkSync(target); } catch { /* best effort */ }
+  }
+
+  /**
+   * Classify `rel` for the spill-log read exception: an exact registered path is readable;
+   * any other path inside the spill directory or workspace temp tree is rejected as
+   * unregistered; `undefined` leaves ordinary repository/external-authorizer handling.
+   *
+   * @param {string} rel
+   * @returns {{ kind: 'registered' | 'unregistered', path?: string } | undefined}
+   */
+  resolveSpillRead(rel) {
+    const raw = String(rel ?? '').trim();
+    if (raw.length === 0) return undefined;
+    const normalized = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(this.repoRoot, raw);
+    if (this.spillLogs.has(normalized)) return { kind: 'registered', path: normalized };
+    let canonical;
+    try { canonical = canonicalizeExisting(normalized); } catch { canonical = undefined; }
+    if (canonical !== undefined && this.spillLogs.has(canonical)) {
+      // Open the caller's normalized path (not the canonical target) with O_NOFOLLOW, so a
+      // final-component symlink cannot redirect the read even if its target is registered.
+      return { kind: 'registered', path: normalized };
+    }
+    const spillDir = this.spillDir ?? path.join(this.rootReal, 'shell-spills');
+    const insideSpill = (candidate) => isInsideRoot(spillDir, candidate, true);
+    const insideWorkspace = (candidate) => isInsideRoot(this.rootReal, candidate, true)
+      || isInsideRoot(this.root, candidate, true);
+    if (insideSpill(normalized) || insideWorkspace(normalized)
+      || (canonical !== undefined && (insideSpill(canonical) || insideWorkspace(canonical)))) {
+      return { kind: 'unregistered' };
+    }
+    return undefined;
+  }
+
+  /** Whether a path is a registered spill log or lies in the workspace/spill temp tree. */
+  isSpillWorkspacePath(rel) {
+    return this.resolveSpillRead(rel) !== undefined;
+  }
+
   async dispose() {
+    this.spillLogs.clear();
+    this.spillDir = undefined;
     // Restore unreadable directory bits first: an overlayfs `userxattr` mount leaves its
     // `run-N/work/work` at mode `000`, and a plain `rm -r` cannot descend into it — which
     // is how workspace trees used to leak in `/tmp`.
@@ -3504,7 +3949,12 @@ export class OverlayWorkspace {
   }
 
   async authorizeExternal(op, absolute, raw) {
-    if (typeof this.authorizer !== 'function') return { ok: true };
+    // No authorizer means no approval path: refuse out-of-repo file operations instead of
+    // letting a deliberate containment check fall through as allowed. Workers always run
+    // with an authorizer, whose default policy still allows read-only external actions.
+    if (typeof this.authorizer !== 'function') {
+      return { ok: false, reason: `external ${op} refused without an authorizer: ${raw}` };
+    }
     return this.authorizer({
       kind: 'external_file_op',
       op,
@@ -3592,7 +4042,26 @@ export class OverlayWorkspace {
     const trimmed = String(rel ?? '').trim();
     let readResult;
     try {
-      readResult = await this.readEffective(trimmed);
+      const spill = this.resolveSpillRead(trimmed);
+      if (spill?.kind === 'unregistered') {
+        throw new Error('path is not a registered shell spill log');
+      }
+      if (spill?.kind === 'registered') {
+        const spillPath = spill.path ?? trimmed;
+        let parentReal;
+        try { parentReal = fs.realpathSync(path.dirname(spillPath)); } catch { parentReal = undefined; }
+        if (this.spillDir !== undefined && parentReal !== this.spillDir) {
+          throw new Error('path is not a registered shell spill log');
+        }
+        const bounded = await readFileBounded(
+          spillPath,
+          Math.max(MAX_EFFECTIVE_READ_BYTES, this.spillMaxBytes + 4096),
+        );
+        if (bounded.ok === false) throw new Error(readEffectiveFailure(trimmed, bounded));
+        readResult = { bytes: bounded.bytes, relative: trimmed, path: spillPath };
+      } else {
+        readResult = await this.readEffective(trimmed);
+      }
     } catch (error) {
       return { content: `Error: Read ${trimmed}: ${error.message}`, summary: `Read ${trimmed}`, isError: true };
     }
@@ -4076,6 +4545,13 @@ export class OverlayWorkspace {
         isError: true,
       };
     }
+    if (this.isSpillWorkspacePath(trimmed)) {
+      return {
+        content: `Error: Edit ${trimmed}: path is outside the repository (shell spill logs are read-only)`,
+        summary: `Edit ${trimmed}`,
+        isError: true,
+      };
+    }
     let targetPath;
     let upperPath;
     let relative;
@@ -4201,6 +4677,13 @@ export class OverlayWorkspace {
         isError: true,
       };
     }
+    if (this.isSpillWorkspacePath(trimmed)) {
+      return {
+        content: `Error: Write ${trimmed}: path is outside the repository (shell spill logs are read-only)`,
+        summary: `Write ${trimmed}`,
+        isError: true,
+      };
+    }
     let upperPath;
     let relative;
     let inside = false;
@@ -4288,7 +4771,7 @@ export class OverlayWorkspace {
     };
   }
 
-  async shell(command, cwd, timeoutSeconds, signal, onOutput) {
+  async shell(command, cwd, timeoutSeconds, signal, onOutput, options = {}) {
     const commandText = String(command ?? '').trim();
     if (commandText.length === 0) {
       return { content: 'Error: Run: command must not be empty', summary: 'Run', isError: true };
@@ -4413,17 +4896,28 @@ export class OverlayWorkspace {
       'sh', '-c', wrapper, 'sh',
       this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText, ...externalGitDirs,
     ];
-    const result = await runCommand(
-      'unshare',
-      unshareArgs,
-      {
-        cwd: this.repoRoot,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
-        signal,
-        timeoutMs: timeout * 1000,
-        onOutput,
-      },
-    );
+    const callId = typeof options === 'string' ? options : options?.callId;
+    const capture = new ShellOutputCapture(this, callId, onOutput);
+    let result;
+    let output;
+    try {
+      result = await runCommand(
+        'unshare',
+        unshareArgs,
+        {
+          cwd: this.repoRoot,
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+          signal,
+          timeoutMs: timeout * 1000,
+          onData: (chunk) => capture.pushRaw(chunk),
+        },
+      );
+      output = capture.finish();
+    } catch (error) {
+      capture.dispose();
+      await removeTree(runRoot).catch(() => {});
+      throw error;
+    }
     // The mount's `work/work` directory is left at mode `000` by `userxattr`, so a plain
     // removal would fail and keep the run tree alive until the workspace is disposed.
     await removeTree(runRoot);
@@ -4438,7 +4932,7 @@ export class OverlayWorkspace {
     if (!this.readOnly && !(preCommand === undefined && (result.aborted || signal?.aborted === true))) {
       await this.recordUpperAncestors(preCommand);
     }
-    const text = stripAnsi(result.stdout.toString('utf8'));
+    const text = output.text;
     let trailer;
     if (result.timedOut) trailer = `\n[timed out after ${timeout}s; exit code: 124]`;
     else if (result.aborted) trailer = `\n[cancelled; exit code: 130]`;
@@ -4452,6 +4946,7 @@ export class OverlayWorkspace {
       summary: `${clampChars(commandText, 60)} (${result.timedOut ? `timed out after ${timeout}s` : result.aborted ? 'cancelled' : `exit ${result.code}`})`,
       isError,
       exitCode,
+      ...(typeof output.spillLogPath === 'string' ? { spillLogPath: output.spillLogPath } : {}),
     };
   }
 

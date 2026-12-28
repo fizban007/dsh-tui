@@ -438,16 +438,40 @@ thread registers only `scout`, `audit`, and `modify`:
   `@deepseek-ai/dsh-session-store` (a repo-local copy would be a different
   `Session` class and lose its private fields) and swallows every failure, so a
   host without the store or a stub session can never fail a worker call.
-- `read` / `edit` / `write` map directly to the overlay upper layer; `shell`
-  runs inside an unprivileged user-namespace mount namespace with the source
-  tree bind-mounted read-only and the merged overlay as its working directory.
+- `read` / `edit` / `write` map directly to the overlay upper layer; `read`
+  also accepts an exact canonical shell spill-log path registered by this
+  workspace's own `shell` calls, in both read-only and modify workspaces
+  (`O_NOFOLLOW` + `fstat.isFile`, normal line/offset/size limits). Unregistered
+  paths in the spill directory or workspace temp tree are rejected, and
+  `edit` / `write` reject spill paths (and out-of-repo paths without an
+  authorizer) so spill logs stay read-only. `shell` runs inside an
+  unprivileged user-namespace mount namespace with the source tree bind-mounted
+  read-only and the merged overlay as its working directory.
+- Shell output keeps at most a 24 KiB ANSI-stripped head (UTF-8 bytes, never
+  splitting a multi-byte character or CSI escape) plus an 8 KiB tail. Output
+  past 24 KiB lazily creates a `0600` spill log in the private `0700`
+  per-workspace `shell-spills/` temp directory, with a sanitized call-id and
+  monotonic filename, raw output written from byte 0, and a 64 MiB disk-safety
+  cap that appends a truncation notice instead of filling `/tmp` or failing the
+  command. The footer reads `[... N bytes omitted, full log at <path> ...]`
+  followed by the tail and `[exit code: N]`; create/write failures (ENOSPC,
+  EACCES) degrade to the old `[N bytes omitted from shell output]` notice.
+  Spill directories/files are removed when the workspace is disposed, including
+  on errors, timeouts and cancellation.
 - Worker `finish` payloads are hydrated from disk: line `pins` become numbered
   `L<n>:` blocks, vision `image_pins` become image attachments, and modify
   results include a bounded unified diff.
-- Single-shell worker calls stream their output through `ContinuationService/Append`
-  (`ephemeral_prefix_cache: true`) and continue from the appended continuation,
-  matching flare-code's zero-decode background prefill path; other tools fall
-  back to ordinary tool-result deltas.
+- Single-shell worker calls stream only the ANSI-stripped 24 KiB head through
+  `ContinuationService/Append` (`ephemeral_prefix_cache: true`), flushing
+  pending head chunks with `flush_prefill: true` every 4 KiB or 250 ms (timer
+  cleared on every flush/completion) and continuing from the appended
+  continuation, matching flare-code's zero-decode background prefill path. The
+  final `flush_prefill: false` chunk carries the exact unsent suffix plus the
+  bounded footer/tail, `[exit code: N]`, read-only mission trailer and steer
+  block, so concatenated Append text equals the fallback tool result
+  byte-for-byte. An Append error/abort or head-prefix mismatch falls back to
+  ordinary tool-result deltas and best-effort deletes any partially returned
+  continuation id; other tools fall back to ordinary tool-result deltas.
 - `/v1/systemone` safety screening ports `safety.rs`: every worker shell command
   and out-of-repo write is screened (threshold 0.85). Flagged actions
   route through DSH's `ctx.approval.request` service and fail closed when no

@@ -9,7 +9,15 @@ import {
   scoutAllowedTools,
   strictToolsEnabled,
 } from './catalog.js';
-import { OverlayWorkspace, readFileBounded, resolveEffectiveEntry } from './workspaces.js';
+import {
+  OverlayWorkspace,
+  SHELL_FLUSH_CHUNK_BYTES,
+  SHELL_FLUSH_INTERVAL_MS,
+  SHELL_LIVE_HEAD_BUDGET,
+  readFileBounded,
+  resolveEffectiveEntry,
+  truncateUtf8Bytes,
+} from './workspaces.js';
 import { containsGitComponent } from './containment.js';
 import { LoopGuard, WorkerProgressGuard } from './loop-guard.js';
 import { addTouchedFiles } from './state.js';
@@ -161,6 +169,31 @@ function createAppendQueue() {
       }
     },
   };
+}
+
+/**
+ * The continuation id carried by an `Append` response — or by a failure that opened one
+ * before the stream broke, so the caller can still delete it instead of leaking it.
+ */
+function appendContinuationId(result) {
+  const extract = (value, depth = 0) => {
+    if (value === null || typeof value !== 'object') return undefined;
+    const candidates = [
+      value.continuation?.continuation_id,
+      value.continuation_id,
+      value.continuationId,
+      value.metadata?.continuation_id,
+      value.metadata?.continuationId,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+    }
+    if (depth >= 2) return undefined;
+    return extract(value.cause, depth + 1) ?? extract(value.error, depth + 1);
+  };
+  if (result === null || typeof result !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(result, '__error')) return extract(result.__error);
+  return extract(result) ?? extract(result.error);
 }
 
 function textMessage(role, text) {
@@ -1062,7 +1095,7 @@ async function executeWorkspaceTool(workspace, capabilities, call, signal, onOut
       if (workspace.readOnly) return { content: 'Error: write is not callable in a read-only workspace', summary: 'Write', isError: true };
       return workspace.write(args.path, args.content);
     case 'shell':
-      return workspace.shell(args.command, args.cwd, args.timeout_seconds, signal, onOutput);
+      return workspace.shell(args.command, args.cwd, args.timeout_seconds, signal, onOutput, { callId: call.id });
     case 'view_image': {
       const raw = String(args.path ?? '').trim();
       if (raw.length === 0) return { content: 'Error: View: path must not be empty', summary: 'View', isError: true };
@@ -1713,21 +1746,97 @@ export async function runWorker({
         && allowedTools.includes('shell');
       let appendQueue;
       let appendPromise;
+      let appendStream;
       if (singleShell) {
         const call = done.toolCalls[0];
         appendQueue = createAppendQueue();
-        appendPromise = client.append({
-          parent_continuation_id: currentContinuationId,
-          role: ROLE.tool,
-          tool_call_id: call.id,
-          tool_name: 'shell',
-          is_error: false,
-          tools: [],
-          core_parameters: {},
-          cache_salt: '',
-          ephemeral_prefix_cache: true,
-        }, appendQueue.iterator(), signal).catch(error => ({ __error: error }));
+        appendStream = {
+          headPushed: '',
+          headPushedBytes: 0,
+          headPending: '',
+          headPendingBytes: 0,
+          headExhausted: false,
+          timer: undefined,
+        };
+        appendPromise = Promise.resolve()
+          .then(() => client.append({
+            parent_continuation_id: currentContinuationId,
+            role: ROLE.tool,
+            tool_call_id: call.id,
+            tool_name: 'shell',
+            is_error: false,
+            tools: [],
+            core_parameters: {},
+            cache_salt: '',
+            ephemeral_prefix_cache: true,
+          }, appendQueue.iterator(), signal))
+          .catch(error => ({ __error: error }));
       }
+      const clearAppendTimer = () => {
+        if (appendStream?.timer !== undefined) {
+          clearTimeout(appendStream.timer);
+          appendStream.timer = undefined;
+        }
+      };
+      const flushAppendPending = () => {
+        if (appendStream === undefined) return;
+        if (appendStream.timer !== undefined) {
+          clearTimeout(appendStream.timer);
+          appendStream.timer = undefined;
+        }
+        if (appendStream.headPending.length === 0) return;
+        const piece = appendStream.headPending;
+        appendStream.headPending = '';
+        appendStream.headPendingBytes = 0;
+        appendStream.headPushed += piece;
+        appendStream.headPushedBytes += Buffer.byteLength(piece, 'utf8');
+        appendQueue?.push(piece, true);
+      };
+      const pushAppendHead = (chunk) => {
+        if (appendStream === undefined || appendStream.headExhausted) return;
+        if (typeof chunk !== 'string' || chunk.length === 0) return;
+        const remaining = SHELL_LIVE_HEAD_BUDGET
+          - appendStream.headPushedBytes - appendStream.headPendingBytes;
+        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+        if (chunkBytes <= remaining) {
+          appendStream.headPending += chunk;
+          appendStream.headPendingBytes += chunkBytes;
+          if (appendStream.headPendingBytes >= SHELL_FLUSH_CHUNK_BYTES) flushAppendPending();
+          if (appendStream.headPushedBytes + appendStream.headPendingBytes >= SHELL_LIVE_HEAD_BUDGET) {
+            flushAppendPending();
+            appendStream.headExhausted = true;
+            clearAppendTimer();
+          } else if (appendStream.headPendingBytes > 0 && appendStream.timer === undefined) {
+            appendStream.timer = setTimeout(flushAppendPending, SHELL_FLUSH_INTERVAL_MS);
+          }
+          return;
+        }
+        const cut = truncateUtf8Bytes(chunk, Math.max(0, remaining));
+        if (cut.length > 0) {
+          appendStream.headPending += cut;
+          appendStream.headPendingBytes += Buffer.byteLength(cut, 'utf8');
+        }
+        appendStream.headExhausted = true;
+        flushAppendPending();
+        clearAppendTimer();
+      };
+      const discardAppendStream = async () => {
+        clearAppendTimer();
+        if (appendQueue === undefined) {
+          appendStream = undefined;
+          return;
+        }
+        appendQueue.end();
+        const appendResponse = await appendPromise;
+        appendQueue = undefined;
+        appendPromise = undefined;
+        appendStream = undefined;
+        const appendedId = appendContinuationId(appendResponse);
+        if (typeof appendedId === 'string' && appendedId.length > 0
+          && appendedId !== currentContinuationId) {
+          await deleteWorkerContinuation(appendedId, currentContinuationId);
+        }
+      };
       for (const call of done.toolCalls) {
         if (signal?.aborted) break;
         if (call.name === 'finish') {
@@ -1820,7 +1929,7 @@ export async function runWorker({
           emitProgress({ phase: 'output', round: round + 1, tool: 'shell', text });
         };
         const onShellOutput = (chunk) => {
-          if (appendQueue !== undefined) appendQueue.push(chunk, false);
+          if (appendStream !== undefined) pushAppendHead(chunk);
           liveOutput += chunk;
           if (liveOutput.length >= 512) flushLiveOutput();
           else if (liveOutputTimer === undefined) liveOutputTimer = setTimeout(flushLiveOutput, 80);
@@ -1854,10 +1963,12 @@ export async function runWorker({
               durationMs: Date.now() - toolStartedAt,
               isError: true,
             });
+            await discardAppendStream();
             throw error;
           }
         } finally {
           activeToolRunning = false;
+          clearAppendTimer();
           flushLiveOutput();
         }
         const toolDurationMs = Math.max(0, Date.now() - toolStartedAt);
@@ -1903,14 +2014,31 @@ export async function runWorker({
         // (and the eager single-shell append stream) instead of adding a user delta message,
         // so the Helios continuation prefix stays exact.
         const steerBlock = drainSteerBlock();
-        if (appendQueue !== undefined) {
-          if (!outcomeIsError && readOnlyTrailer.length > 0) appendQueue.push(readOnlyTrailer, true);
-          if (steerBlock.length > 0) appendQueue.push(`\n\n${steerBlock}`, true);
+        let content = outcome.content;
+        if (readOnlyTrailer.length > 0) content += readOnlyTrailer;
+        if (steerBlock.length > 0) content += `\n\n${steerBlock}`;
+        if (appendQueue !== undefined && appendStream !== undefined) {
+          clearAppendTimer();
+          // Anything still buffered in the live-head window is part of the unsent suffix:
+          // the final chunk carries it with the footer, trailers and `flush_prefill: false`.
+          appendStream.headPending = '';
+          appendStream.headPendingBytes = 0;
+          const alreadyPushed = appendStream.headPushed;
+          const prefixOk = content.startsWith(alreadyPushed);
+          if (prefixOk) {
+            const suffix = content.slice(alreadyPushed.length);
+            if (suffix.length > 0) appendQueue.push(suffix, false);
+          }
           appendQueue.end();
           const appendResponse = await appendPromise;
           appendQueue = undefined;
-          const appendedId = appendResponse?.continuation?.continuation_id;
+          appendPromise = undefined;
+          appendStream = undefined;
+          const appendFailed = appendResponse !== null && typeof appendResponse === 'object'
+            && Object.prototype.hasOwnProperty.call(appendResponse, '__error');
+          const appendedId = appendContinuationId(appendResponse);
           if (appendedId !== undefined && appendedId.length > 0
+            && prefixOk && !appendFailed
             && !outcomeIsError && !signal?.aborted && appendedId !== currentContinuationId) {
             if (workerContinuation !== undefined && workerContinuation !== appendedId) {
               await deleteWorkerContinuation(workerContinuation, appendedId);
@@ -1924,9 +2052,6 @@ export async function runWorker({
             await deleteWorkerContinuation(appendedId, currentContinuationId);
           }
         }
-        let content = outcome.content;
-        if (readOnlyTrailer.length > 0) content += readOnlyTrailer;
-        if (steerBlock.length > 0) content += `\n\n${steerBlock}`;
         if (readonlyTerminate !== undefined) terminated = readonlyTerminate;
         if (!usedAppended) {
           nextDeltas.push(toolResultMessage(
@@ -1944,13 +2069,7 @@ export async function runWorker({
         // terminated or nudged the shell before it executed). The eager append already
         // opened a server-side continuation we will never continue from: delete it, the
         // same way the error branch inside the loop does, so it does not leak.
-        appendQueue.end();
-        const appendResponse = await appendPromise;
-        appendQueue = undefined;
-        const appendedId = appendResponse?.continuation?.continuation_id;
-        if (typeof appendedId === 'string' && appendedId.length > 0 && appendedId !== currentContinuationId) {
-          await deleteWorkerContinuation(appendedId, currentContinuationId);
-        }
+        await discardAppendStream();
       }
       if (signal?.aborted) {
         workerReturn = { success: false, summary: 'cancelled', pins: [], image_pins: [] };
