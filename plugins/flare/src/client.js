@@ -234,57 +234,163 @@ export class FlareClient {
     if (signal?.aborted) throw new LlmError('Flare append was aborted', 'ABORTED');
     const client = this.client ?? await this.ensureClient();
     if (signal?.aborted) throw new LlmError('Flare append was aborted', 'ABORTED');
-    const call = client.append(this.metadata());
-    let response;
-    let failure;
+
+    let call;
+    let settled = false;
+    let resolveDone;
+    let rejectDone;
+    let wakeSettled;
     const done = new Promise((resolve, reject) => {
-      const onAbort = () => {
-        if (failure !== undefined) return;
-        failure = new LlmError('Flare append was aborted', 'ABORTED');
-        try { call.cancel(); } catch {}
-        reject(failure);
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      call.on('data', (value) => { response = value; });
-      call.on('error', (error) => {
-        signal?.removeEventListener('abort', onAbort);
-        reject(transportError(error, 'Flare append'));
-      });
-      call.on('end', () => {
-        signal?.removeEventListener('abort', onAbort);
-        if (response === undefined) reject(new LlmError('Flare append ended without a response', 'STREAM_CLOSED'));
-        else resolve(response);
-      });
+      resolveDone = resolve;
+      rejectDone = reject;
     });
-    // `done` rejects on a stream `error` or an abort, and either can happen while the
+    // `done` can reject from the unary callback, a stream `error`, or an abort while the
     // header or a chunk is still being written — before any `await done` is reached. A
     // rejection nobody is awaiting yet would surface as an unhandled rejection and take
     // the whole host process down, so a no-op handler is attached the moment the promise
     // exists. `await done` below still rethrows the exact error when it gets there.
     done.catch(() => {});
-    // Keep an error listener attached after settlement/cancel.
-    call.on('error', () => {});
-    try {
-      await new Promise((resolve, reject) => {
-        call.write({ header }, (error) => {
-          if (error) reject(transportError(error, 'Flare append'));
-          else resolve(undefined);
-        });
-      });
-      for await (const chunk of chunks) {
-        if (failure !== undefined) break;
-        await new Promise((resolve, reject) => {
-          call.write({ chunk }, (error) => {
-            if (error) reject(transportError(error, 'Flare append'));
-            else resolve(undefined);
-          });
-        });
+    const settledSignal = new Promise((resolve) => { wakeSettled = resolve; });
+    const drainWaiters = new Set();
+    const wakeDrainWaiters = () => {
+      for (const wake of [...drainWaiters]) wake();
+    };
+    const settleError = (error) => {
+      if (settled) return;
+      settled = true;
+      wakeSettled();
+      wakeDrainWaiters();
+      rejectDone(error);
+    };
+    const settleResponse = (response) => {
+      if (settled) return;
+      settled = true;
+      wakeSettled();
+      wakeDrainWaiters();
+      resolveDone(response);
+    };
+    const onCallError = (error) => {
+      settleError(transportError(error, 'Flare append'));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settleError(new LlmError('Flare append was aborted', 'ABORTED'));
+      try { call?.cancel(); } catch {}
+    };
+    const waitForDrain = () => new Promise((resolve) => {
+      if (settled || signal?.aborted) {
+        resolve(undefined);
+        return;
       }
-      call.end();
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        call.removeListener('drain', finish);
+        call.removeListener('error', finish);
+        call.removeListener('close', finish);
+        call.removeListener('finish', finish);
+        drainWaiters.delete(finish);
+        resolve(undefined);
+      };
+      call.once('drain', finish);
+      call.on('error', finish);
+      call.on('close', finish);
+      call.on('finish', finish);
+      drainWaiters.add(finish);
+    });
+    const writeFrame = async (payload) => {
+      if (settled || signal?.aborted) return;
+      let returned;
+      let callbackDone = false;
+      let callbackError;
+      let resolveWrite;
+      let rejectWrite;
+      const writePromise = new Promise((resolve, reject) => {
+        resolveWrite = resolve;
+        rejectWrite = reject;
+      });
+      const finishWrite = () => {
+        if (!callbackDone) return;
+        if (callbackError) rejectWrite(transportError(callbackError, 'Flare append'));
+        else resolveWrite(returned);
+      };
+      try {
+        returned = call.write(payload, (error) => {
+          callbackDone = true;
+          callbackError = error;
+          // A synchronous callback runs before `returned` is assigned; `finishWrite()`
+          // is called again below once the return value is known.
+          if (returned !== undefined || error) finishWrite();
+        });
+      } catch (error) {
+        rejectWrite(transportError(error, 'Flare append'));
+      }
+      // Register the drain waiter before awaiting the write callback: grpc-js may emit
+      // `drain` immediately when a buffered write completes, and a dead/errored stream
+      // must release the waiter instead of hanging forever.
+      const drainWait = returned === false && !settled && !signal?.aborted
+        ? waitForDrain()
+        : undefined;
+      if (callbackDone) finishWrite();
+      const outcome = /** @type {{ kind: 'written', result: boolean | undefined } | { kind: 'error', error: any } | { kind: 'settled' }} */ (await Promise.race([
+        writePromise.then(
+          result => ({ kind: 'written', result }),
+          error => ({ kind: 'error', error }),
+        ),
+        settledSignal.then(() => ({ kind: 'settled' })),
+      ]));
+      if (outcome.kind === 'error') throw outcome.error;
+      if (outcome.kind === 'written' && outcome.result === false && drainWait !== undefined
+        && !settled && !signal?.aborted) {
+        await drainWait;
+      }
+    };
+    const ignoreCallError = () => {};
+    try {
+      try {
+        // Append is a grpc-js client-streaming RPC: its generated stub takes
+        // `(metadata, options, callback)`, streams request messages, and delivers the
+        // single AppendResponse through the unary callback (there is no `data`/`end`).
+        call = client.append(this.metadata(), {}, (error, response) => {
+          if (error) {
+            settleError(transportError(error, 'Flare append'));
+          } else if (response === undefined || response === null) {
+            settleError(new LlmError('Flare append ended without a response', 'STREAM_CLOSED'));
+          } else {
+            settleResponse(response);
+          }
+        });
+      } catch (error) {
+        throw transportError(error, 'Flare append');
+      }
+      call.on('error', onCallError);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      await writeFrame({ header });
+      if (!settled && !signal?.aborted) {
+        for await (const chunk of chunks) {
+          if (settled || signal?.aborted) break;
+          await writeFrame({ chunk });
+        }
+      }
+      if (!settled && !signal?.aborted) call.end();
       return await done;
     } catch (error) {
-      try { call.cancel(); } catch {}
+      if (call !== undefined) {
+        if (!settled) settleError(error);
+        try { call.cancel(); } catch {}
+      }
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      wakeDrainWaiters();
+      if (call !== undefined) {
+        call.removeListener('error', onCallError);
+        // grpc-js may emit its cancellation error asynchronously after cancel();
+        // keep a listener attached until the call is discarded.
+        call.on('error', ignoreCallError);
+      }
     }
   }
 

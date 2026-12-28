@@ -1,26 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
+import grpc from '@grpc/grpc-js';
 import { FlareClient, MAX_GRPC_MESSAGE_BYTES } from '../src/client.js';
 import { startContinuationServer } from './support/grpc-server.mjs';
 
 /**
- * A fake bidirectional Append stream: an EventEmitter with the write/end/cancel surface
- * `append` uses. Like grpc-js, a pending write reports failure through its callback —
- * including when the stream is cancelled underneath it.
+ * A fake grpc-js client-streaming Append call. The generated stub method is called with
+ * `(metadata, options, callback)` (the same contract as `@grpc/grpc-js`), writes report
+ * through their callback, and the single response arrives through the unary callback —
+ * not through `data`/`end` events on the writable stream.
  */
 class FakeAppendCall extends EventEmitter {
-  constructor({ writeError, emitError, autoWrite = true, autoEnd = false } = {}) {
+  constructor({
+    writeError,
+    emitError,
+    autoWrite = true,
+    backpressure = false,
+    autoDrain = false,
+    response,
+    responseError,
+    emptyResponse = false,
+    emitCancelError = false,
+  } = {}) {
     super();
     this.writeError = writeError;
     this.emitError = emitError;
     this.autoWrite = autoWrite;
-    this.autoEnd = autoEnd;
+    this.backpressure = backpressure;
+    this.autoDrain = autoDrain;
+    this.response = response;
+    this.responseError = responseError;
+    this.emptyResponse = emptyResponse;
+    this.emitCancelError = emitCancelError;
+    this.metadata = undefined;
+    this.options = undefined;
+    this.responseCallback = undefined;
     this.pending = [];
     this.writes = [];
     this.ended = false;
     this.cancelled = false;
+    this.destroyed = false;
+    this.closed = false;
+    this.writableEnded = false;
   }
 
   write(payload, callback) {
@@ -38,7 +61,10 @@ class FakeAppendCall extends EventEmitter {
       const error = this.writeError;
       setImmediate(() => this.settleWrites(error));
     }
-    return false;
+    if (this.backpressure && this.autoDrain) {
+      setImmediate(() => { this.emit('drain'); });
+    }
+    return !this.backpressure;
   }
 
   settleWrites(error) {
@@ -49,20 +75,57 @@ class FakeAppendCall extends EventEmitter {
 
   end() {
     this.ended = true;
-    if (this.autoEnd) setImmediate(() => this.emit('end'));
+    this.writableEnded = true;
+    if (this.autoWrite) setImmediate(() => this.settleWrites(this.writeError));
+    if (this.responseError !== undefined) {
+      const error = this.responseError;
+      setImmediate(() => this.respondError(error));
+    } else if (this.response !== undefined) {
+      const response = this.response;
+      setImmediate(() => this.respond(response));
+    } else if (this.emptyResponse) {
+      setImmediate(() => this.respond(undefined));
+    }
+  }
+
+  respond(response) {
+    this.responseCallback?.(null, response);
+  }
+
+  respondError(error) {
+    this.responseCallback?.(error);
   }
 
   cancel() {
     this.cancelled = true;
     const error = Object.assign(new Error('Cancelled'), { code: 1 });
-    setImmediate(() => this.settleWrites(error));
+    setImmediate(() => {
+      this.settleWrites(error);
+      if (this.emitCancelError) this.emit('error', error);
+    });
   }
 }
 
-function fakeClient(call) {
+function fakeClient(callOptions = {}, call = new FakeAppendCall(callOptions)) {
+  const calls = [];
   const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
-  client.client = { append: () => call, close: () => {} };
-  return client;
+  client.client = {
+    append(metadata, options, callback) {
+      calls.push({ metadata, options, callback });
+      // Enforce the real grpc-js client-streaming contract: calling `append(metadata)`
+      // must fail just like `makeClientStreamRequest` does.
+      if (!(metadata instanceof grpc.Metadata)) throw new Error('Incorrect arguments passed');
+      if (options === null || typeof options !== 'object' || typeof callback !== 'function') {
+        throw new Error('Incorrect arguments passed');
+      }
+      call.metadata = metadata;
+      call.options = options;
+      call.responseCallback = callback;
+      return call;
+    },
+    close() {},
+  };
+  return { client, call, calls };
 }
 
 /** Collect any unhandled rejection that surfaces while `body` runs. */
@@ -85,10 +148,13 @@ async function watchUnhandled(body) {
 test('append rejects cleanly and never leaks an unhandled rejection when the write and stream both fail', async () => {
   const streamError = Object.assign(new Error('stream reset'), { code: 13 });
   const writeError = Object.assign(new Error('write failed'), { code: 13 });
-  const call = new FakeAppendCall({ writeError, emitError: streamError });
-  const client = fakeClient(call);
+  const { client, call, calls } = fakeClient({
+    writeError,
+    emitError: streamError,
+    emitCancelError: true,
+  });
   const chunks = (async function* () {
-    yield { delta: 'never reached' };
+    yield { text: 'never reached', flush_prefill: true };
   })();
 
   // `done` rejects on the stream error while the header write is failing, before `append`
@@ -101,17 +167,19 @@ test('append rejects cleanly and never leaks an unhandled rejection when the wri
   assert.ok(rejection instanceof Error, 'append rejected');
   assert.match(rejection.message, /Flare append/);
   assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].metadata instanceof grpc.Metadata);
+  assert.deepEqual(calls[0].options, {});
   assert.equal(call.writes.length, 1, 'only the header write was attempted');
   assert.equal(call.cancelled, true, 'the stream was cancelled on the failure path');
   assert.equal(call.ended, false);
 });
 
-test('append still rejects with the stream error when the writes succeed and the stream fails', async () => {
+test('append rejects with the translated unary error when the writes succeed and the stream fails', async () => {
   const streamError = Object.assign(new Error('stream reset'), { code: 13 });
-  const call = new FakeAppendCall({ emitError: streamError });
-  const client = fakeClient(call);
+  const { client, call } = fakeClient({ responseError: streamError });
   const chunks = (async function* () {
-    yield { delta: 'one' };
+    yield { text: 'one', flush_prefill: false };
   })();
 
   const { result: rejection, unhandled } = await watchUnhandled(() =>
@@ -119,7 +187,8 @@ test('append still rejects with the stream error when the writes succeed and the
       .then(() => undefined, error => error));
 
   assert.ok(rejection instanceof Error, 'append rejected');
-  assert.match(rejection.message, /Flare append/);
+  assert.match(rejection.message, /Flare append failed: stream reset/);
+  assert.equal(rejection.code, 'TRANSPORT');
   assert.equal(call.writes.length, 2, 'header then one chunk were written');
   assert.equal(call.ended, true, 'the stream was closed after the chunks');
   assert.equal(call.cancelled, true, 'the stream was cancelled on the error path');
@@ -127,47 +196,364 @@ test('append still rejects with the stream error when the writes succeed and the
 });
 
 test('append aborts cleanly when the caller signal fires while a write is pending', async () => {
-  const call = new FakeAppendCall({ autoWrite: false });
-  const client = fakeClient(call);
+  const { client, call } = fakeClient({ autoWrite: false, emitCancelError: true });
   const controller = new AbortController();
   const chunks = (async function* () {
-    yield { delta: 'never reached' };
+    yield { text: 'never reached', flush_prefill: true };
   })();
 
   const { result: rejection, unhandled } = await watchUnhandled(() => {
     const pending = client.append({ continuation_id: 'cont-3' }, chunks, controller.signal);
     // Abort while the header write is still in flight.
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 1);
     controller.abort();
     return pending.then(() => undefined, error => error);
   });
 
   assert.ok(rejection instanceof Error, 'append rejected');
-  assert.match(rejection.message, /aborted|Cancelled/i);
+  assert.match(rejection.message, /Flare append was aborted/);
+  assert.equal(rejection.code, 'ABORTED');
   assert.deepEqual(unhandled, [], 'no rejection escaped append()');
   assert.equal(call.cancelled, true, 'the stream was cancelled by the abort');
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0, 'abort listener removed in finally');
 });
 
-test('append resolves the response when the stream ends normally', async () => {
-  const call = new FakeAppendCall({ autoEnd: true });
-  call.on('data', () => {});
-  const client = fakeClient(call);
-  // Emit the single AppendResponse before the stream ends.
-  const originalWrite = call.write.bind(call);
-  call.write = (payload, callback) => {
-    const result = originalWrite(payload, callback);
-    setImmediate(() => call.emit('data', { continuation_id: 'cont-4', finish_reason: 'stop' }));
-    return result;
+test('append rejects before opening the call when the caller signal is already aborted', async () => {
+  const { client, calls } = fakeClient();
+  const controller = new AbortController();
+  controller.abort();
+  const rejection = await client.append(
+    { continuation_id: 'cont-pre-aborted' },
+    (async function* () {})(),
+    controller.signal,
+  ).then(() => undefined, error => error);
+  assert.ok(rejection instanceof Error);
+  assert.match(rejection.message, /Flare append was aborted/);
+  assert.equal(rejection.code, 'ABORTED');
+  assert.equal(calls.length, 0, 'the grpc stub was never called');
+});
+
+test('append resolves the unary callback response when the stream ends normally', async () => {
+  const response = {
+    continuation: { continuation_id: 'cont-4' },
+    prompt_tokens: '12',
+    reused_tokens: '10',
   };
+  const { client, call, calls } = fakeClient({ response });
   const chunks = (async function* () {
-    yield { delta: 'one' };
+    yield { text: 'one', flush_prefill: true };
+    yield { text: 'two', flush_prefill: false };
   })();
   const { result, unhandled } = await watchUnhandled(() =>
     client.append({ continuation_id: 'cont-4' }, chunks, new AbortController().signal)
       .then(value => value, error => error));
 
   assert.ok(result !== undefined && !(result instanceof Error), `expected a response, got ${String(result)}`);
-  assert.equal(result.continuation_id, 'cont-4');
+  assert.deepEqual(result, response);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].metadata instanceof grpc.Metadata);
+  assert.deepEqual(calls[0].options, {});
+  assert.deepEqual(call.writes, [
+    { header: { continuation_id: 'cont-4' } },
+    { chunk: { text: 'one', flush_prefill: true } },
+    { chunk: { text: 'two', flush_prefill: false } },
+  ]);
+  assert.equal(call.ended, true);
+  assert.equal(call.cancelled, false);
   assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});
+
+test('append rejects with STREAM_CLOSED when the unary callback carries no response', async () => {
+  const { client } = fakeClient({ emptyResponse: true });
+  const chunks = (async function* () {})();
+  const rejection = await client.append({ continuation_id: 'cont-empty' }, chunks, new AbortController().signal)
+    .then(() => undefined, error => error);
+  assert.ok(rejection instanceof Error);
+  assert.match(rejection.message, /Flare append ended without a response/);
+  assert.equal(rejection.code, 'STREAM_CLOSED');
+});
+
+test('append waits for drain on write backpressure and resumes the remaining frames', async () => {
+  const response = { continuation: { continuation_id: 'cont-backpressure' } };
+  const { client, call } = fakeClient({ backpressure: true, autoDrain: true, response });
+  const chunks = (async function* () {
+    yield { text: 'one', flush_prefill: true };
+    yield { text: 'two', flush_prefill: false };
+  })();
+  const { result, unhandled } = await watchUnhandled(() =>
+    client.append({ continuation_id: 'cont-bp' }, chunks, new AbortController().signal)
+      .then(value => value, error => error));
+  assert.deepEqual(result, response);
+  assert.equal(call.writes.length, 3, 'header and both chunks were written across drains');
+  assert.equal(call.ended, true);
+  assert.equal(call.listenerCount('drain'), 0, 'drain listener cleaned up');
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});
+
+test('append backpressure wait is released by error, close, finish or settlement without hanging', { timeout: 5000 }, async () => {
+  for (const release of ['error', 'close', 'finish']) {
+    const response = { continuation: { continuation_id: `cont-${release}` } };
+    const { client, call } = fakeClient({ backpressure: true, response });
+    const chunks = (async function* () {})();
+    const pending = client.append({ continuation_id: `cont-${release}` }, chunks, new AbortController().signal);
+    assert.equal(call.writes.length, 1, `${release}: header write returned backpressure`);
+    setImmediate(() => {
+      if (release === 'error') {
+        call.emit('error', Object.assign(new Error('stream broke under backpressure'), { code: 13 }));
+      } else {
+        call.emit(release);
+      }
+    });
+    const { result: settled, unhandled } = await watchUnhandled(() =>
+      pending.then(value => value, error => error));
+    assert.deepEqual(unhandled, [], `${release}: no rejection escaped append()`);
+    assert.equal(call.listenerCount('drain'), 0, `${release}: drain listener cleaned up`);
+    if (release === 'error') {
+      assert.ok(settled instanceof Error, `${release}: rejected`);
+      assert.match(settled.message, /Flare append failed/);
+    } else {
+      assert.deepEqual(settled, response, `${release}: released the drain wait and completed`);
+    }
+  }
+
+  // A response settling the RPC while write backpressure is pending also releases it.
+  const { client, call } = fakeClient({ backpressure: true });
+  const pending = client.append({ continuation_id: 'cont-early-response' }, (async function* () {})(), new AbortController().signal);
+  assert.equal(call.writes.length, 1);
+  setImmediate(() => call.respondError(Object.assign(new Error('early failure'), { code: 13 })));
+  const { result: rejection, unhandled } = await watchUnhandled(() =>
+    pending.then(value => value, error => error));
+  assert.ok(rejection instanceof Error);
+  assert.match(rejection.message, /Flare append failed: early failure/);
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  assert.equal(call.listenerCount('drain'), 0);
+});
+
+test('append cancels the call and rejects cleanly when the chunks iterator throws', async () => {
+  const { client, call } = fakeClient({ emitCancelError: true });
+  const controller = new AbortController();
+  const chunks = (async function* () {
+    yield { text: 'one', flush_prefill: true };
+    throw new Error('chunk source failed');
+  })();
+  const { result: rejection, unhandled } = await watchUnhandled(() =>
+    client.append({ continuation_id: 'cont-throw' }, chunks, controller.signal)
+      .then(() => undefined, error => error));
+  assert.ok(rejection instanceof Error);
+  assert.match(rejection.message, /chunk source failed/);
+  assert.equal(call.writes.length, 2, 'header and the first chunk were written before the throw');
+  assert.equal(call.cancelled, true, 'the call was cancelled on the iterator failure');
+  assert.equal(call.ended, false);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+});
+
+test('real loopback gRPC Append streams header and chunks with Authorization and resolves AppendResponse', async () => {
+  const frames = [];
+  let authorization;
+  const server = await startContinuationServer({
+    append(call, callback) {
+      authorization = call.metadata.get('authorization');
+      call.on('data', (frame) => { frames.push(frame); });
+      call.on('end', () => {
+        callback(null, {
+          continuation: {
+            continuation_id: 'append-cont-real',
+            parent_continuation_id: 'parent-cont',
+            model_id: 'local-model',
+          },
+          prompt_tokens: 321,
+          reused_tokens: 300,
+          elapsed_ms: 11,
+        });
+      });
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, apiKey: 'secret-append-token', timeoutMs: 5000 });
+  try {
+    const header = {
+      parent_continuation_id: 'parent-cont',
+      role: 'ROLE_TOOL',
+      tool_call_id: 'call-1',
+      tool_name: 'shell',
+      is_error: false,
+      tools: [],
+      core_parameters: {},
+      cache_salt: '',
+      ephemeral_prefix_cache: true,
+    };
+    const chunks = (async function* () {
+      yield { text: 'head-one', flush_prefill: true };
+      yield { text: 'middle', flush_prefill: true };
+      yield { text: '\n[exit code: 0]', flush_prefill: false };
+    })();
+    const response = await client.append(header, chunks, new AbortController().signal);
+
+    assert.deepEqual(authorization, ['Bearer secret-append-token']);
+    assert.equal(frames.length, 4, 'server received header plus three chunk frames');
+    const receivedHeader = frames[0].header;
+    assert.ok(receivedHeader, 'first frame is the AppendHeader');
+    assert.equal(receivedHeader.parent_continuation_id, 'parent-cont');
+    assert.equal(receivedHeader.role, 'ROLE_TOOL');
+    assert.equal(receivedHeader.tool_call_id, 'call-1');
+    assert.equal(receivedHeader.tool_name, 'shell');
+    assert.equal(receivedHeader.is_error, false);
+    assert.equal(receivedHeader.ephemeral_prefix_cache, true);
+    assert.deepEqual(receivedHeader.cache_salt, '');
+    assert.deepEqual(
+      frames.slice(1).map(frame => ({ text: frame.chunk.text, flush_prefill: frame.chunk.flush_prefill })),
+      [
+        { text: 'head-one', flush_prefill: true },
+        { text: 'middle', flush_prefill: true },
+        { text: '\n[exit code: 0]', flush_prefill: false },
+      ],
+    );
+    assert.equal(response.continuation.continuation_id, 'append-cont-real');
+    assert.equal(response.continuation.parent_continuation_id, 'parent-cont');
+    assert.equal(Number(response.prompt_tokens), 321);
+    assert.equal(Number(response.reused_tokens), 300);
+    assert.equal(Number(response.elapsed_ms), 11);
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('real loopback gRPC Append rejects a server status error on stream end', async () => {
+  const frames = [];
+  const server = await startContinuationServer({
+    append(call, callback) {
+      call.on('data', (frame) => { frames.push(frame); });
+      call.on('end', () => {
+        callback({ code: grpc.status.INVALID_ARGUMENT, details: 'bad append payload' });
+      });
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+  try {
+    const chunks = (async function* () {
+      yield { text: 'one', flush_prefill: true };
+      yield { text: 'two', flush_prefill: false };
+    })();
+    const { result: rejection, unhandled } = await watchUnhandled(() =>
+      client.append({ parent_continuation_id: 'parent' }, chunks, new AbortController().signal)
+        .then(() => undefined, error => error));
+    assert.equal(frames.length, 3, 'server drained all request frames before failing');
+    assert.ok(rejection instanceof Error, 'append rejected');
+    assert.match(rejection.message, /Flare append failed: bad append payload/);
+    assert.equal(rejection.code, 'TRANSPORT');
+    assert.equal(rejection.cause?.code, grpc.status.INVALID_ARGUMENT);
+    assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('real loopback gRPC Append rejects an early mid-stream server error without hanging', { timeout: 10_000 }, async () => {
+  let headerSeen = false;
+  const server = await startContinuationServer({
+    append(call, callback) {
+      call.on('error', () => {});
+      call.on('data', (frame) => {
+        if (frame.header && !headerSeen) {
+          headerSeen = true;
+          // Reply before the client finishes writing its chunk stream.
+          callback({ code: grpc.status.FAILED_PRECONDITION, details: 'append rejected early' });
+        }
+      });
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+  try {
+    let yielded = 0;
+    const chunks = (async function* () {
+      for (let index = 0; index < 100; index += 1) {
+        await new Promise(resolve => { setTimeout(resolve, 20); });
+        yielded += 1;
+        yield { text: `chunk-${index}`, flush_prefill: true };
+      }
+      yield { text: 'tail', flush_prefill: false };
+    })();
+    const startedAt = Date.now();
+    const { result: rejection, unhandled } = await watchUnhandled(() =>
+      client.append({ parent_continuation_id: 'parent' }, chunks, new AbortController().signal)
+        .then(() => undefined, error => error));
+    const elapsed = Date.now() - startedAt;
+    assert.equal(headerSeen, true, 'server saw the header before rejecting');
+    assert.ok(rejection instanceof Error, 'append rejected');
+    assert.match(rejection.message, /Flare append failed: append rejected early/);
+    assert.equal(rejection.code, 'TRANSPORT');
+    assert.equal(rejection.cause?.code, grpc.status.FAILED_PRECONDITION);
+    assert.ok(yielded < 100, `client stopped writing early (yielded ${yielded} chunks)`);
+    assert.ok(elapsed < 5000, `early failure rejected promptly (${elapsed}ms)`);
+    assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+  } finally {
+    client.close();
+    await server.close();
+  }
+});
+
+test('real loopback gRPC Append cancels cleanly on mid-stream AbortSignal', { timeout: 10_000 }, async () => {
+  let firstFrameResolve;
+  const firstFrame = new Promise((resolve) => { firstFrameResolve = resolve; });
+  let cancelledByServer = false;
+  const server = await startContinuationServer({
+    append(call, callback) {
+      call.on('error', () => {});
+      call.on('data', () => { firstFrameResolve?.(); firstFrameResolve = undefined; });
+      call.on('cancelled', () => {
+        cancelledByServer = true;
+        callback({ code: grpc.status.CANCELLED, details: 'client cancelled' });
+      });
+      call.on('end', () => callback(null, { continuation: { continuation_id: 'unused' } }));
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+  const controller = new AbortController();
+  try {
+    const chunks = (async function* () {
+      yield { text: 'first', flush_prefill: true };
+      while (!controller.signal.aborted) {
+        await new Promise(resolve => { setTimeout(resolve, 10); });
+        yield { text: 'tick', flush_prefill: true };
+      }
+      yield { text: 'tail', flush_prefill: false };
+    })();
+    const pending = client.append({ parent_continuation_id: 'parent' }, chunks, controller.signal);
+    const deadline = Date.now() + 5000;
+    let frameArrived = false;
+    while (Date.now() < deadline && !controller.signal.aborted) {
+      const arrived = await Promise.race([
+        firstFrame.then(() => true),
+        new Promise(resolve => { setTimeout(() => resolve(false), 20); }),
+      ]);
+      if (arrived) {
+        frameArrived = true;
+        break;
+      }
+    }
+    assert.equal(frameArrived, true, 'server received the header while the client was still writing');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 1);
+    controller.abort();
+    const { result: rejection, unhandled } = await watchUnhandled(() =>
+      pending.then(() => undefined, error => error));
+    assert.ok(rejection instanceof Error, 'append rejected');
+    assert.match(rejection.message, /Flare append was aborted/);
+    assert.equal(rejection.code, 'ABORTED');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0, 'abort listener removed');
+    assert.deepEqual(unhandled, [], 'no rejection escaped append()');
+    // grpc-js server cancellation is asynchronous; wait briefly so close() can finish.
+    const closeDeadline = Date.now() + 1000;
+    while (!cancelledByServer && Date.now() < closeDeadline) {
+      await new Promise(resolve => { setTimeout(resolve, 10); });
+    }
+    assert.equal(cancelledByServer, true, 'the server observed the client cancellation');
+  } finally {
+    controller.abort();
+    client.close();
+    await server.close();
+  }
 });
 
 test('the transport and proto parse are built on the first RPC, not at construction', async () => {

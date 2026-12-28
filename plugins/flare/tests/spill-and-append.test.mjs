@@ -13,7 +13,9 @@ import {
   SHELL_SPILL_MAX_BYTES,
   SHELL_SPILL_TAIL_BYTES,
 } from '../src/workspaces.js';
+import { FlareClient } from '../src/client.js';
 import { runWorker } from '../src/worker.js';
+import { startContinuationServer } from './support/grpc-server.mjs';
 import { makeWorkspace, requireOverlayShell } from './support/workspaces.mjs';
 
 /**
@@ -225,6 +227,134 @@ test('single-shell Append sends the exact bounded result for empty, small and no
       }
     }
   } finally {
+    await cleanupDir(repo);
+  }
+});
+
+test('single-shell worker uses real loopback gRPC Append and continues from its continuation', { timeout: 30_000 }, async (t) => {
+  const repo = await makeRepo('flare-real-append-');
+  let server;
+  let client;
+  try {
+    const probe = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, probe))) return;
+    await probe.dispose();
+
+    const assignment = 'real loopback append mission';
+    const trailer = scoutTrailer(assignment);
+    const starts = [];
+    const appends = [];
+    const deletes = [];
+    server = await startContinuationServer({
+      session(call) {
+        call.on('error', () => {});
+        call.on('data', (event) => {
+          if (!event.start) return;
+          starts.push(event.start);
+          const round = starts.length;
+          const toolCall = round === 1
+            ? {
+                id: 'shell-call-1',
+                name: 'shell',
+                args: { command: "printf 'r%.0s' {1..5000}; sleep 0.35", cwd: '.', timeout_seconds: 15 },
+              }
+            : {
+                id: 'finish-call-2',
+                name: 'finish',
+                args: { success: true, summary: 'real append done', pins: [], image_pins: [] },
+              };
+          const args = JSON.stringify(toolCall.args);
+          call.write({
+            sequence: 1,
+            tool_call_delta: {
+              call_index: 0,
+              id: toolCall.id,
+              name: toolCall.name,
+              arguments_delta: args,
+              completed: true,
+              arguments_json: args,
+            },
+          });
+          call.write({
+            sequence: 2,
+            completed: {
+              continuation: { continuation_id: `worker-cont-${round}` },
+              finish_reason: 'tool_calls',
+              prompt_tokens: 100 + round,
+              reused_tokens: 90,
+              output_tokens: 10,
+            },
+          });
+        });
+      },
+      append(call, callback) {
+        const frames = [];
+        call.on('error', () => {});
+        call.on('data', (frame) => { frames.push(frame); });
+        call.on('end', () => {
+          const header = frames.find(frame => frame.header)?.header;
+          const chunks = frames
+            .filter(frame => frame.chunk)
+            .map(frame => ({ text: frame.chunk.text, flush_prefill: frame.chunk.flush_prefill }));
+          appends.push({ header, chunks });
+          callback(null, {
+            continuation: {
+              continuation_id: 'append-cont-real-1',
+              parent_continuation_id: header?.parent_continuation_id ?? '',
+              model_id: 'local-model',
+            },
+            prompt_tokens: 200,
+            reused_tokens: 180,
+            elapsed_ms: 12,
+          });
+        });
+      },
+      deleteContinuation(call, callback) {
+        deletes.push(call.request.continuation_id);
+        callback(null, { deleted: true, evicted_checkpoints: 0, evicted_pages: 0 });
+      },
+    });
+
+    client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+    const service = {
+      client,
+      adapter: { async capabilities() { return CAPS; } },
+    };
+    const result = await runWorker({
+      service,
+      kind: 'scout',
+      assignment,
+      allTurnCalls: [{ id: 'call-scout', name: 'scout', arguments: '{}', continuationId: 'trunk-cont' }],
+      activeCallId: 'call-scout',
+      repoRoot: repo,
+      signal: new AbortController().signal,
+    });
+
+    assert.match(result, /^success: true/, result);
+    assert.match(result, /real append done/);
+    assert.equal(starts.length, 2, 'the worker ran the shell round then the finish round');
+    assert.equal(starts[0].parent_continuation_id, 'trunk-cont');
+    assert.equal(starts[1].parent_continuation_id, 'append-cont-real-1', 'follow-up Session continues the appended continuation');
+    assert.deepEqual(starts[1].delta_messages, [], 'a successful real Append sends no fallback deltas');
+
+    assert.equal(appends.length, 1, 'one real Append RPC was opened over HTTP/2 gRPC');
+    const { header, chunks } = appends[0];
+    assert.ok(header, 'Append header arrived');
+    assert.equal(header.parent_continuation_id, 'worker-cont-1', 'Append continues the completed single-shell turn');
+    assert.equal(header.role, 'ROLE_TOOL');
+    assert.equal(header.tool_call_id, 'shell-call-1');
+    assert.equal(header.tool_name, 'shell');
+    assert.equal(header.ephemeral_prefix_cache, true);
+    assert.ok(chunks.length >= 2, `expected live head and final footer chunks, got ${JSON.stringify(chunks)}`);
+    assert.ok(chunks.slice(0, -1).every(chunk => chunk.flush_prefill === true), 'head chunk(s) flush prefill');
+    assert.equal(chunks[chunks.length - 1].flush_prefill, false, 'final chunk flushes no prefill');
+    assert.match(chunks[chunks.length - 1].text, /\[exit code: 0\]/);
+    const expected = `${'r'.repeat(5000)}\n[exit code: 0]${trailer}`;
+    assert.equal(chunks.map(chunk => chunk.text).join(''), expected, 'Append stream matches outcome.content byte-for-byte');
+    assert.ok(deletes.includes('append-cont-real-1'), 'the superseded appended continuation is evicted');
+  } finally {
+    client?.close();
+    if (server !== undefined) await server.close();
     await cleanupDir(repo);
   }
 });
