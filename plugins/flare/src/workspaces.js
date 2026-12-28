@@ -344,6 +344,20 @@ function isGitObject(rel) {
 
 /** Directory names that are never part of a worker's change set (flare-code's is_always_ignored_dir_name). */
 const ALWAYS_IGNORED_DIRS = new Set(['node_modules', 'target', '.venv', '__pycache__']);
+/** Compiled Python bytecode suffixes; the raw ignored-output walk skips these anywhere. */
+const ALWAYS_IGNORED_BYTECODE_SUFFIXES = ['.pyc', '.pyo'];
+/** Whether a leaf name is compiled Python bytecode (`.pyc`/`.pyo`). */
+function isBytecodeFileName(name) {
+  const leaf = String(name ?? '');
+  return ALWAYS_IGNORED_BYTECODE_SUFFIXES.some(suffix => leaf.endsWith(suffix));
+}
+/**
+ * Bytecode cache directories the raw ignored-output apply walk leaves alone: Python
+ * bytecode is volatile (it embeds source mtime/size and the interpreter version), so
+ * copying it into the live repository churns binaries and collides across workers. Tracked
+ * files inside still land through the change-set engine.
+ */
+const APPLY_WALK_IGNORED_DIRS = new Set(['__pycache__']);
 /** Whether a directory name is always ignored, including every `.git` alias form. */
 function isAlwaysIgnoredDirName(name) {
   return isGitSegment(name) || ALWAYS_IGNORED_DIRS.has(name);
@@ -360,6 +374,29 @@ function hasAlwaysIgnoredAncestor(rel) {
   const parts = rel.split('/');
   parts.pop();
   return parts.some(part => isAlwaysIgnoredDirName(part));
+}
+
+/** The outermost always-ignored directory component of `rel`, or `undefined`. */
+function alwaysIgnoredAncestorRoot(rel) {
+  const parts = String(rel ?? '').split('/');
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    if (isAlwaysIgnoredDirName(parts[index] ?? '')) return parts.slice(0, index + 1).join('/');
+  }
+  return undefined;
+}
+
+/**
+ * The ignored directory tree a skipped path belongs to: its ignored ancestor when it is
+ * nested inside one, or the path itself when it is an always-ignored directory in the
+ * repository. A tracked file merely *named* like an ignored directory returns `undefined`.
+ */
+async function ignoredRootForRepoPath(repoRoot, rel) {
+  const ancestor = alwaysIgnoredAncestorRoot(rel);
+  if (ancestor !== undefined) return ancestor;
+  const name = String(rel ?? '').split('/').pop() ?? '';
+  if (!isAlwaysIgnoredDirName(name)) return undefined;
+  const stat = await lstatOrUndefined(path.join(repoRoot, rel));
+  return stat?.isDirectory() === true ? rel : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,6 +1294,66 @@ function gitIgnoredRelPaths(repoRoot, relPaths, { noIndex = false } = {}) {
     });
     child.stdin.on('error', () => { /* child exited before reading stdin */ });
     child.stdin.end(`${requested.map(entry => entry.sent).join('\0')}\0`);
+  });
+}
+
+/**
+ * Tracked paths matching `pathspecs` (`git ls-files`), or `undefined` when git cannot
+ * answer (not a git repository, git missing, timed out). The index is the authority for
+ * "the repository explicitly tracks this": a force-added file inside an always-ignored
+ * directory keeps its legitimate edits and deletions, while untracked cache artifacts
+ * stay ignored. Index reads are hardened the same way as {@link gitIgnoredRelPaths}.
+ *
+ * @param {string} repoRoot
+ * @param {string[]} pathspecs already-safe pathspecs (`./dir`, …)
+ * @returns {Promise<Set<string> | undefined>}
+ */
+function gitTrackedRelPaths(repoRoot, pathspecs) {
+  if (!Array.isArray(pathspecs) || pathspecs.length === 0) return Promise.resolve(new Set());
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('git', [
+        '-c', 'core.fsmonitor=false',
+        '-c', 'core.hooksPath=/dev/null',
+        'ls-files', '-z', '--', ...pathspecs,
+      ], {
+        cwd: repoRoot,
+        env: cleanGitChildEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve(undefined);
+      return;
+    }
+    let settled = false;
+    let timer;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      settle(undefined);
+    }, CHECK_IGNORE_TIMEOUT_MS);
+    const chunks = [];
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.stderr.on('data', () => {});
+    child.on('error', () => settle(undefined));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        settle(undefined);
+        return;
+      }
+      const tracked = new Set();
+      for (const entry of Buffer.concat(chunks).toString('utf8').split('\0')) {
+        if (entry.length === 0) continue;
+        tracked.add(entry.startsWith('./') ? entry.slice(2) : entry);
+      }
+      settle(tracked);
+    });
   });
 }
 
@@ -4906,7 +5003,14 @@ export class OverlayWorkspace {
         unshareArgs,
         {
           cwd: this.repoRoot,
-          env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+          env: {
+            ...process.env,
+            GIT_OPTIONAL_LOCKS: '0',
+            // Python imports otherwise write `__pycache__/*.pyc` into the overlay on every
+            // worker shell run; those volatile bytecode files collided with the live
+            // repository's copies on apply. A command can still override this itself.
+            PYTHONDONTWRITEBYTECODE: '1',
+          },
           signal,
           timeoutMs: timeout * 1000,
           onData: (chunk) => capture.pushRaw(chunk),
@@ -4983,21 +5087,30 @@ export class OverlayWorkspace {
    * @param {string} lowerDir repository directory the opaque entry shadows
    * @param {string} relDir repository-relative path of both directories
    * @param {(change: { rel: string, kind: string }) => void} report collects the change
+   * @param {Set<string>} [ignoredRoots] ignored directory trees skipped here, for the
+   *   tracked-file exception the caller re-checks after the walk
    */
-  async reportOpaqueDeletions(upperDir, lowerDir, relDir, report) {
+  async reportOpaqueDeletions(upperDir, lowerDir, relDir, report, ignoredRoots = undefined) {
     const scoped = this.deletionScopes.has(relDir);
     await forEachOpaqueHiddenEntry(upperDir, lowerDir, relDir, async ({ rel, lowerStat }) => {
       if (scoped) {
         // The deletion is bounded by the scope captured when the overlay re-created `relDir`:
         // entries the editor added or changed under it afterwards stay and are reported
         // (Round-3 R14).
-        await this.reportScopedDeletion(relDir, rel, report);
+        await this.reportScopedDeletion(relDir, rel, report, ignoredRoots);
         return;
       }
       // An always-ignored directory tree (node_modules, target, …) is not part of the
       // change set whether it was created or deleted.
-      if (lowerStat.isDirectory() && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) return;
-      if (await this.isAlwaysIgnoredDeletion(rel)) return;
+      if (lowerStat.isDirectory() && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) {
+        ignoredRoots?.add(rel);
+        return;
+      }
+      if (await this.isAlwaysIgnoredDeletion(rel)) {
+        const root = alwaysIgnoredAncestorRoot(rel) ?? (lowerStat.isDirectory() ? rel : undefined);
+        if (root !== undefined) ignoredRoots?.add(root);
+        return;
+      }
       report({ rel, kind: 'deleted' });
     });
   }
@@ -5016,12 +5129,19 @@ export class OverlayWorkspace {
    * @param {string} scopeRel repository-relative path the overlay removed or re-created
    * @param {string} rel repository-relative path the deletion would remove
    * @param {(change: { rel: string, kind: string }) => void} report collects the change
+   * @param {Set<string>} [ignoredRoots] ignored directory trees skipped here, for the
+   *   tracked-file exception the caller re-checks after the walk
    * @returns {Promise<void>}
    */
-  async reportScopedDeletion(scopeRel, rel, report) {
+  async reportScopedDeletion(scopeRel, rel, report, ignoredRoots = undefined) {
     const scope = this.deletionScopes.get(scopeRel);
     if (scope === undefined) {
-      if (!(await this.isAlwaysIgnoredDeletion(rel))) report({ rel, kind: 'deleted' });
+      if (await this.isAlwaysIgnoredDeletion(rel)) {
+        const root = await ignoredRootForRepoPath(this.repoRoot, rel);
+        if (root !== undefined) ignoredRoots?.add(root);
+      } else {
+        report({ rel, kind: 'deleted' });
+      }
       return;
     }
     const absPath = path.join(this.repoRoot, rel);
@@ -5037,16 +5157,31 @@ export class OverlayWorkspace {
       // Everything under `rel` was there when the overlay removed it and is unchanged: the
       // whole entry is one deletion, as it always was.
       const stat = await lstatOrUndefined(absPath);
-      if (stat?.isDirectory() === true && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) return;
-      if (await this.isAlwaysIgnoredDeletion(rel)) return;
+      if (stat?.isDirectory() === true && isAlwaysIgnoredDirName(rel.split('/').pop() ?? '')) {
+        ignoredRoots?.add(rel);
+        return;
+      }
+      if (await this.isAlwaysIgnoredDeletion(rel)) {
+        const root = await ignoredRootForRepoPath(this.repoRoot, rel);
+        if (root !== undefined) ignoredRoots?.add(root);
+        return;
+      }
       report({ rel, kind: 'deleted' });
       return;
     }
     // Only part of the subtree is still deletable: name each entry that is, so the merge
     // removes exactly those and leaves the preserved ones (Round-3 R14).
     for (const entry of classified.removals) {
-      if (entry.lowerStat.isDirectory() && isAlwaysIgnoredDirName(entry.rel.split('/').pop() ?? '')) continue;
-      if (await this.isAlwaysIgnoredDeletion(entry.rel)) continue;
+      const leaf = entry.rel.split('/').pop() ?? '';
+      if (entry.lowerStat.isDirectory() && isAlwaysIgnoredDirName(leaf)) {
+        ignoredRoots?.add(entry.rel);
+        continue;
+      }
+      if (await this.isAlwaysIgnoredDeletion(entry.rel)) {
+        const root = await ignoredRootForRepoPath(this.repoRoot, entry.rel);
+        if (root !== undefined) ignoredRoots?.add(root);
+        continue;
+      }
       report({ rel: entry.rel, kind: 'deleted' });
     }
   }
@@ -5179,6 +5314,8 @@ export class OverlayWorkspace {
     /** Non-ignored upper directories, in traversal order, for one batched opacity query. */
     const opaqueDirs = [];
     const markerDirs = new Set();
+    /** Always-ignored directory trees met while walking, re-checked for tracked files below. */
+    const ignoredDirRoots = new Set();
     const walk = async (dir, relDir) => {
       let entries;
       try {
@@ -5195,14 +5332,19 @@ export class OverlayWorkspace {
         if (stat.isCharacterDevice()) {
           // A whiteout deletes `rel`: bounded by the scope captured when the overlay removed
           // it, so a file the editor changed afterwards is kept (Round-3 R14).
-          await this.reportScopedDeletion(rel, rel, report);
+          const ignoredRoot = await ignoredRootForRepoPath(this.repoRoot, rel);
+          if (ignoredRoot !== undefined) ignoredDirRoots.add(ignoredRoot);
+          await this.reportScopedDeletion(rel, rel, report, ignoredDirRoots);
           continue;
         }
         if (stat.isDirectory()) {
           // Always-ignored directory names (node_modules, target, .venv,
           // __pycache__) hold for the whole tree — but only for directories, so a
           // regular file (or link) that happens to share the name still counts.
-          if (isAlwaysIgnoredDirName(entry.name)) continue;
+          if (isAlwaysIgnoredDirName(entry.name)) {
+            ignoredDirRoots.add(rel);
+            continue;
+          }
           // A staged directory that replaces a tracked leaf — `rm f && mkdir f` over a
           // regular file or a symlink the workspace recorded in its base (Round-5 U22) — is
           // a structural change of its own, and it is named even when the new directory
@@ -5230,7 +5372,9 @@ export class OverlayWorkspace {
         if (entry.name === '.wh..wh..opq') continue;
         if (entry.name.startsWith('.wh.')) {
           const target = relDir.length > 0 ? `${relDir}/${entry.name.slice(4)}` : entry.name.slice(4);
-          await this.reportScopedDeletion(target, target, report);
+          const ignoredRoot = await ignoredRootForRepoPath(this.repoRoot, target);
+          if (ignoredRoot !== undefined) ignoredDirRoots.add(ignoredRoot);
+          await this.reportScopedDeletion(target, target, report, ignoredDirRoots);
           continue;
         }
         const lowerPath = path.join(this.repoRoot, rel);
@@ -5279,14 +5423,73 @@ export class OverlayWorkspace {
           path.join(this.repoRoot, candidate.rel),
           candidate.rel,
           report,
+          ignoredDirRoots,
         );
+      }
+    }
+    // Untracked trees under any always-ignored directory are skipped above. A repository
+    // that explicitly tracks a file inside one of those trees still owns it: ask git for
+    // the tracked paths matching the ignored roots, synthesise the real edits/deletions
+    // from the merged overlay view, and keep only those through the ignore filters below.
+    const trackedQuerySpecs = [...ignoredDirRoots]
+      .filter(root => !containsGitComponent(root))
+      .map(root => `./${root}`);
+    const trackedIgnored = trackedQuerySpecs.length === 0
+      ? new Set()
+      : (await gitTrackedRelPaths(this.repoRoot, trackedQuerySpecs) ?? new Set());
+    if (ignoredDirRoots.size > 0) {
+      /**
+       * Record the real change for a tracked file inside an ignored tree, comparing the
+       * merged overlay view (whiteouts and opaque directories included) with the lower
+       * repository entry.
+       * @param {string} rel
+       */
+      const reportTrackedIgnoredChange = async (rel) => {
+        const lowerPath = path.join(this.repoRoot, rel);
+        const upperPath = path.join(this.upper, rel);
+        const lowerStat = await lstatOrUndefined(lowerPath);
+        const effective = await resolveEffectiveEntry({ repoRoot: this.repoRoot, upper: this.upper }, rel);
+        if (effective === undefined) {
+          if (lowerStat !== undefined) report({ rel, kind: 'deleted' });
+          return;
+        }
+        const upperStat = await lstatOrUndefined(upperPath);
+        if (lowerStat === undefined) {
+          if (upperStat !== undefined) report({ rel, kind: 'created', after: upperPath });
+          return;
+        }
+        if (upperStat === undefined) return;
+        if (upperStat.isFile() && lowerStat.isFile()) {
+          const [upperBytes, lowerBytes] = await Promise.all([fsp.readFile(upperPath), fsp.readFile(lowerPath)]);
+          const modeChanged = (upperStat.mode & 0o777) !== (lowerStat.mode & 0o777);
+          if (!upperBytes.equals(lowerBytes) || modeChanged) {
+            report({ rel, kind: 'modified', before: lowerBytes, after: upperPath });
+          }
+          return;
+        }
+        if (upperStat.isSymbolicLink() || lowerStat.isSymbolicLink()) {
+          const a = upperStat.isSymbolicLink() ? await fsp.readlink(upperPath) : undefined;
+          const b = lowerStat.isSymbolicLink() ? await fsp.readlink(lowerPath) : undefined;
+          if (a !== b) report({ rel, kind: 'modified', after: upperPath });
+          return;
+        }
+        if (upperStat.isFile() && lowerStat.isDirectory()) {
+          report({ rel, kind: 'modified', after: upperPath });
+        } else if (upperStat.isDirectory() && !lowerStat.isDirectory()) {
+          report({ rel, kind: 'deleted' });
+        }
+      };
+      for (const rel of trackedIgnored) {
+        if (!hasAlwaysIgnoredAncestor(rel)) continue;
+        await reportTrackedIgnoredChange(rel);
       }
     }
     // Always-ignored directory names (node_modules, target, .venv, __pycache__) hold
     // for the whole tree; anything else the repository ignores is asked of git once,
     // in a single batch. Only *ancestor* directories count, so a tracked file named
     // `target` keeps its change.
-    const candidates = changes.filter(change => !hasAlwaysIgnoredAncestor(change.rel));
+    const candidates = changes.filter(change =>
+      !hasAlwaysIgnoredAncestor(change.rel) || trackedIgnored.has(change.rel));
     const candidateRels = candidates.map(change => change.rel);
     const changeByRel = new Map(candidates.map(change => [change.rel, change]));
     const isDirFor = async (rel) => {
@@ -6199,6 +6402,9 @@ export class OverlayWorkspace {
           // A whiteout deletes `rel`: the engine owns it when it is a change of the set,
           // otherwise the removal is bounded by the deletion scope captured at mutation time.
           if (changeRels.has(rel)) continue;
+          // Untracked bytecode caches are never applied to the live repository, deletions
+          // included; a tracked deletion beneath __pycache__ lands through the engine.
+          if (APPLY_WALK_IGNORED_DIRS.has(entry.name) || isBytecodeFileName(entry.name)) continue;
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
           if (candidatePaths.has(rel)) {
             conflicts.push({
@@ -6217,6 +6423,7 @@ export class OverlayWorkspace {
           const targetRel = relDir.length > 0 ? `${relDir}/${whiteoutName}` : whiteoutName;
           if (targetRel.length === 0 || containsGitComponent(targetRel)) continue;
           if (changeRels.has(targetRel)) continue;
+          if (APPLY_WALK_IGNORED_DIRS.has(whiteoutName) || isBytecodeFileName(whiteoutName)) continue;
           if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
           if (candidatePaths.has(targetRel)) {
             conflicts.push({
@@ -6231,6 +6438,9 @@ export class OverlayWorkspace {
           continue;
         }
         if (stat.isDirectory()) {
+          // Bytecode cache trees are skipped whole: their untracked artifacts are never
+          // applied or conflicted (tracked files inside land through the engine above).
+          if (APPLY_WALK_IGNORED_DIRS.has(entry.name)) continue;
           if (this.writeEscapesRepo(rel)) { block(rel); continue; }
           if (candidatePaths.has(rel)) {
             // A conflict candidate already stands at this name as a file: the staged
@@ -6309,6 +6519,7 @@ export class OverlayWorkspace {
           continue;
         }
         if (changeRels.has(rel)) continue;
+        if (isBytecodeFileName(entry.name)) continue;
         if (stat.isSymbolicLink()) {
           // The link replaces its destination, so only the destination's parent matters.
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }

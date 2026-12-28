@@ -388,6 +388,11 @@ thread registers only `scout`, `audit`, and `modify`:
   EACCES and aborted the whole apply), and any other `.git` path that cannot be
   written (`EACCES`/`EPERM`/`EEXIST`/`EROFS`) is skipped instead of failing the
   accepted change. A working-tree file that cannot be copied still throws.
+  Python bytecode stays out of both paths: the worker shell exports
+  `PYTHONDONTWRITEBYTECODE=1` by default (a command may override it), untracked
+  `__pycache__/` trees and standalone `.pyc`/`.pyo` files are skipped by the raw
+  ignored-output walk so they are never applied or conflicted, and a
+  git-tracked file inside such a tree still lands through the change set.
 - Worker tool calls stay on their forked continuation, passing tool results
   back as `ROLE_TOOL` deltas. A worker runs until it calls `finish`, the loop
   guard ends a repetition or no-progress loop, the output token limit trips,
