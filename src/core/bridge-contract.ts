@@ -163,6 +163,8 @@ export const BRIDGE_METHODS = {
   dstSubagents: 'dst/subagents',
   /** Read one owned descendant subagent's bounded transcript and current stats. */
   dstSubagentTranscript: 'dst/subagent-transcript',
+  /** Send one user-authored steer/queue message to an owned continuable child. */
+  dstSubagentSteer: 'dst/subagent-steer',
   /** List bounded background jobs owned by a session through the host's job registry. */
   dstJobs: 'dst/jobs',
   /** Request cancellation of one background job through the host's job registry. */

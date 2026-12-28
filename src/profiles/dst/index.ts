@@ -168,10 +168,10 @@ export const dstProfile: ProfileExtension = {
     { name: '/jobs', about: 'list background jobs (/jobs kill <id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstJobs },
     {
       name: '/subagents',
-      about: 'view active/recent subagents and transcripts (/subagents [<#|id|path>|cancel [#|id|path]])',
+      about: 'view/steer active and recent subagents (/subagents [<#|id|path>|cancel [#|id|path]|steer|queue <#|id|path> <text>])',
       group: 'Session',
       kind: 'local',
-      requires: [BRIDGE_METHODS.dstSubagentCancel, BRIDGE_METHODS.dstSubagents],
+      requires: [BRIDGE_METHODS.dstSubagentCancel, BRIDGE_METHODS.dstSubagents, BRIDGE_METHODS.dstSubagentSteer],
     },
     { name: '/timeline', about: 'view the session timeline (Tasks / Reports); /timeline @file imports a checkpoint', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.timelineState },
   ],

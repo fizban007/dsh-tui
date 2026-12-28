@@ -242,6 +242,11 @@ export interface ProfileOverlaySpec {
     key: ProfileOverlayKey,
     ctx: { tabIndex: number; scroll: number; viewportRows: number },
   ) => ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult>
+  /** Optional paste hook receiving bracketed-paste text while the overlay owns input. */
+  onPaste?: (
+    text: string,
+    ctx: { tabIndex: number; scroll: number; viewportRows: number },
+  ) => ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult>
   /** Optional auto-refresh interval in ms, clamped to 500..10_000 by the core. */
   autoRefreshMs?: number
   /** Optional extra footer hint tokens merged before the closing hint and width-clamped. */

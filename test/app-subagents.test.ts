@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { App } from '../src/ui/App.js'
 import { SessionController } from '../src/ui/controller.js'
 import { BRIDGE_METHODS, BRIDGE_UI_CONTROL_REQUEST, type UiControlResponse } from '../src/core/bridge-contract.js'
-import type { ProfileOverlaySpec } from '../src/profiles/types.js'
+import type { ProfileOverlayKeyResult, ProfileOverlaySpec } from '../src/profiles/types.js'
 import { makeFakeConnection } from './support/fixtures.js'
 
 class Capture extends Writable {
@@ -136,12 +136,14 @@ function setup(options: {
   snapshot?: (params: any, call: number) => unknown
   transcript?: (params: any, call: number) => unknown
   cancel?: (params: any) => unknown
+  steer?: (params: any) => unknown
   methods?: readonly string[]
   initialSnapshot?: Record<string, any>
 } = {}) {
   let snapshotCalls = 0
   const transcriptCalls: any[] = []
   const cancelCalls: any[] = []
+  const steerCalls: any[] = []
   let currentSessionId = ''
   const stamp = (reply: unknown): unknown => {
     if (reply !== null && typeof reply === 'object' && typeof (reply as any).then === 'function') {
@@ -177,19 +179,29 @@ function setup(options: {
       cancelCalls.push(params)
       return options.cancel === undefined ? { cancelled: true } : options.cancel(params)
     },
+    [BRIDGE_METHODS.dstSubagentSteer]: (params: any) => {
+      steerCalls.push(params)
+      if (options.steer === undefined) return stamp({ messageId: 'steer-msg' })
+      const result = options.steer(params)
+      if (result !== null && typeof result === 'object' && typeof (result as any).then === 'function') {
+        return (result as Promise<unknown>).then(stamp)
+      }
+      return stamp(result)
+    },
     'session/close': () => ({}),
     'session/query': () => ({ kind: 'prompt', messageId: 'm1' }),
   }, {
     methods: options.methods ?? [
       'session/cancel', 'session/close', BRIDGE_METHODS.dstSubagents,
       BRIDGE_METHODS.dstSubagentTranscript, BRIDGE_METHODS.dstSubagentCancel,
+      BRIDGE_METHODS.dstSubagentSteer,
     ],
     profile: { name: 'dst', dshProfile: 'dst', cwd: '/tmp', dshHome: '/tmp/.dsh', patches: [], env: {} },
   })
   const controller = new SessionController(fake.connection)
   currentSessionId = controller.getSnapshot().sessionId
   return {
-    fake, controller, transcriptCalls, cancelCalls,
+    fake, controller, transcriptCalls, cancelCalls, steerCalls,
     snapshotCalls: () => snapshotCalls,
   }
 }
@@ -656,6 +668,253 @@ describe('mounted App subagents overlay', () => {
       await tick()
       expect(plainFrame(stdout.lastFrame())).not.toContain('ASYNC BODY')
       expect(plainFrame(stdout.lastFrame())).toContain('Ask anything')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 30_000)
+
+  it('edits/pastes inline steer input, toggles delivery, and Enter sends with a receipt and refresh', async () => {
+    let resolveSteer: ((value: unknown) => void) | undefined
+    const { controller, steerCalls, snapshotCalls } = setup({
+      initialSnapshot: snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')]),
+      steer: () => new Promise(resolve => { resolveSteer = resolve }),
+    })
+    const sessionId = controller.getSnapshot().sessionId
+    const { app, stdin, stdout } = mountApp(controller, { columns: 100, rows: 24 })
+    try {
+      await tick()
+      await runCommand(stdin, '/subagents')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('[Subagents]'))
+      expect(plainFrame(stdout.lastFrame())).not.toContain('Steer ▸')
+
+      stdin.write('i')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸'))
+      let frame = plainFrame(stdout.lastFrame())
+      expect(frame).toContain('Enter send')
+      expect(frame).toContain('Tab steer/queue')
+      expect(frame).toContain('Esc cancel')
+      expect(frame).not.toContain('Ask anything')
+
+      stdin.write('hello')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ hello▏'))
+      stdin.write('\x1b[200~ world\x1b[201~')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ hello world▏'))
+      stdin.write('\x7f')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ hello worl▏'))
+      stdin.write('d')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ hello world▏'))
+      stdin.write('\t')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Queue ▸ hello world▏'))
+
+      const before = snapshotCalls()
+      stdin.write('\r')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Sending…'))
+      frame = plainFrame(stdout.lastFrame())
+      expect(frame).toContain('Queue ▸ hello world▏')
+      expect(steerCalls).toEqual([{
+        sessionId, childSessionId: 'aaaaaaaa-1111', text: 'hello world', delivery: 'queue',
+      }])
+
+      resolveSteer?.({ messageId: 'msg-7' })
+      await vi.waitFor(() => {
+        expect(plainFrame(stdout.lastFrame())).toContain('Queue sent to subagent #1 (aaaaaaaa) · msg-7')
+      })
+      await vi.waitFor(() => expect(snapshotCalls()).toBeGreaterThan(before))
+      frame = plainFrame(stdout.lastFrame())
+      expect(frame).not.toContain('Queue ▸')
+      expect(frame).toContain('[Subagents]')
+      expect(frame).not.toContain('Ask anything')
+      expect(screenRows(stdout.lastFrame())).toHaveLength(24)
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  }, 30_000)
+
+  it('cancels input with Esc without closing, closes with Ctrl+C from input mode, and flashes on non-continuable children', async () => {
+    const { controller, steerCalls } = setup({
+      initialSnapshot: snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')]),
+    })
+    const { app, stdin, stdout } = mountApp(controller, { columns: 100, rows: 24 })
+    try {
+      await tick()
+      await runCommand(stdin, '/subagents')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('[Subagents]'))
+      stdin.write('i')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸'))
+      stdin.write('draft')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ draft▏'))
+      stdin.write('\x1b')
+      await escSettle()
+      await tick()
+      let frame = plainFrame(stdout.lastFrame())
+      expect(frame).toContain('[Subagents]')
+      expect(frame).not.toContain('Steer ▸')
+      expect(frame).not.toContain('Ask anything')
+      expect(frame).toContain('j/k select')
+
+      stdin.write('s')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸'))
+      stdin.write('x')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸ x▏'))
+      stdin.write('\x03')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Ask anything'))
+      frame = plainFrame(stdout.lastFrame())
+      expect(frame).not.toContain('[Subagents]')
+      expect(steerCalls).toEqual([])
+    } finally {
+      app.unmount()
+      await tick()
+    }
+
+    const external = setup({
+      initialSnapshot: snapshotReply([
+        rawChild('ext-1', 'external-bot', { mode: 'external', status: 'external' }),
+      ]),
+    })
+    const mounted = mountApp(external.controller, { columns: 100, rows: 24 })
+    try {
+      await tick()
+      await runCommand(mounted.stdin, '/subagents')
+      await vi.waitFor(() => expect(plainFrame(mounted.stdout.lastFrame())).toContain('[Subagents]'))
+      mounted.stdin.write('i')
+      await vi.waitFor(() => {
+        expect(plainFrame(mounted.stdout.lastFrame())).toContain('is not continuable (mode external)')
+      })
+      const frame = plainFrame(mounted.stdout.lastFrame())
+      expect(frame).not.toContain('Steer ▸')
+      expect(external.steerCalls).toEqual([])
+    } finally {
+      mounted.app.unmount()
+      await tick()
+    }
+  }, 30_000)
+
+  it('pauses auto-refresh while inline input is active and resumes after Esc and after sending', async () => {
+    vi.useFakeTimers()
+    const runningSnapshot = () => snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')])
+    const { controller, snapshotCalls, steerCalls } = setup({ snapshot: () => runningSnapshot() })
+    const { app, stdin, stdout } = mountApp(controller, { columns: 100, rows: 24 })
+    try {
+      await vi.advanceTimersByTimeAsync(40)
+      stdin.write('/subagents')
+      await vi.advanceTimersByTimeAsync(40)
+      stdin.write('\r')
+      await vi.advanceTimersByTimeAsync(80)
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('[Subagents]'))
+      expect(snapshotCalls()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(snapshotCalls()).toBe(2)
+
+      stdin.write('i')
+      await vi.advanceTimersByTimeAsync(20)
+      expect(plainFrame(stdout.lastFrame())).toContain('Steer ▸')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(snapshotCalls()).toBe(2)
+      stdin.write('typed')
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(snapshotCalls()).toBe(2)
+
+      stdin.write('\x1b')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(plainFrame(stdout.lastFrame())).toContain('[Subagents]')
+      expect(plainFrame(stdout.lastFrame())).not.toContain('Steer ▸')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(snapshotCalls()).toBe(3)
+
+      stdin.write('i')
+      await vi.advanceTimersByTimeAsync(20)
+      stdin.write('done')
+      await vi.advanceTimersByTimeAsync(20)
+      stdin.write('\r')
+      await vi.advanceTimersByTimeAsync(50)
+      expect(steerCalls).toHaveLength(1)
+      expect(steerCalls[0]).toMatchObject({ text: 'done', delivery: 'steer' })
+      expect(plainFrame(stdout.lastFrame())).toContain('Steer sent to subagent #1 (aaaaaaaa)')
+      expect(snapshotCalls()).toBe(4)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(snapshotCalls()).toBe(5)
+
+      stdin.write('\x03')
+      await vi.advanceTimersByTimeAsync(50)
+      expect(plainFrame(stdout.lastFrame())).toContain('Ask anything')
+    } finally {
+      app.unmount()
+      await vi.advanceTimersByTimeAsync(30)
+      vi.useRealTimers()
+    }
+  }, 30_000)
+
+  it('routes bracketed paste to a custom profile onPaste hook, fences stale async results, and ignores overlays without it', async () => {
+    const { controller } = setup()
+    const seen: Array<{ text: string; ctx: any }> = []
+    let resolveAsyncPaste: (() => void) | undefined
+    const makeSpec = (body: string, onPaste?: ProfileOverlaySpec['onPaste']): ProfileOverlaySpec => ({
+      title: 'Paste',
+      tabs: [{ id: 'a', label: 'A', render: () => [{ spans: [{ text: body }] }] }],
+      ...(onPaste === undefined ? {} : { onPaste }),
+    })
+    const onPaste = (text: string, ctx: { tabIndex: number; scroll: number; viewportRows: number }): ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult> => {
+      seen.push({ text, ctx })
+      if (text === 'SYNC') return { handled: true, spec: makeSpec('PASTED SYNC', onPaste) }
+      if (text === 'ASYNC') {
+        return new Promise(resolve => {
+          resolveAsyncPaste = () => resolve({ handled: true, spec: makeSpec('PASTED ASYNC', onPaste) })
+        })
+      }
+      return { handled: true, spec: makeSpec(`PASTED ${text}`, onPaste) }
+    }
+    const hooked = makeSpec('PASTE BASE', onPaste)
+    controller.profile = {
+      ...controller.profile,
+      commands: [
+        ...(controller.profile.commands ?? []),
+        { name: '/paste1', about: 'paste hook', group: 'Session', kind: 'local' },
+        { name: '/paste2', about: 'no paste hook', group: 'Session', kind: 'local' },
+      ],
+      handleCommand: (name, _raw, _args, ctrl) => {
+        if (name === '/paste1') {
+          ctrl.openOverlay?.(hooked)
+          return true
+        }
+        if (name === '/paste2') {
+          ctrl.openOverlay?.(makeSpec('NO HOOK'))
+          return true
+        }
+        return false
+      },
+    }
+    const { app, stdin, stdout } = mountApp(controller, { columns: 100, rows: 24 })
+    try {
+      await tick()
+      await runCommand(stdin, '/paste1')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('PASTE BASE'))
+      stdin.write('\x1b[200~SYNC\x1b[201~')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('PASTED SYNC'))
+      expect(seen[0]?.text).toBe('SYNC')
+      expect(seen[0]?.ctx).toMatchObject({ tabIndex: 0, scroll: 0 })
+      expect(seen[0]?.ctx.viewportRows).toBeGreaterThan(0)
+
+      stdin.write('\x1b[200~ASYNC\x1b[201~')
+      await vi.waitFor(() => expect(seen.map(entry => entry.text)).toContain('ASYNC'))
+      stdin.write('\x03')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Ask anything'))
+      resolveAsyncPaste?.()
+      await tick()
+      await tick()
+      expect(plainFrame(stdout.lastFrame())).toContain('Ask anything')
+      expect(plainFrame(stdout.lastFrame())).not.toContain('PASTED ASYNC')
+
+      await runCommand(stdin, '/paste2')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('NO HOOK'))
+      stdin.write('\x1b[200~LEAK\x1b[201~')
+      await tick()
+      await tick()
+      expect(plainFrame(stdout.lastFrame())).toContain('NO HOOK')
+      expect(plainFrame(stdout.lastFrame())).not.toContain('LEAK')
+      stdin.write('\x03')
+      await vi.waitFor(() => expect(plainFrame(stdout.lastFrame())).toContain('Ask anything'))
     } finally {
       app.unmount()
       await tick()

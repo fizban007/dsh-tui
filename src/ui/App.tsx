@@ -6106,6 +6106,49 @@ export function App({
   // here: pasting a literal `11;rgb:0/0/0` (or a DA1 fragment) lands verbatim in the draft.
   usePaste((text) => {
     const pasted = normalizePaste(text)
+    if (pasted.length === 0 || ui.getPanel() === 'help' || diffOverlay !== undefined) return
+    // The generic profile overlay owns paste while open. A profile that declares `onPaste`
+    // may consume it (e.g. an inline input bar); overlays without the hook keep ignoring
+    // paste as before. Results are fenced by the overlay-open generation.
+    const liveOverlay = profileOverlayRef.current
+    if (profileOverlay !== undefined || liveOverlay !== undefined) {
+      if (liveOverlay === undefined) return
+      const liveState = controller.getSnapshot()
+      if (liveState.pendingApproval !== undefined || liveState.pendingQuestion !== undefined) return
+      const pasteHandler = liveOverlay.spec.onPaste
+      if (pasteHandler === undefined) return
+      const generation = profileOverlayGeneration.current
+      const lines = profileOverlayTabLines(liveOverlay.spec, liveOverlay.tabIndex, width)
+      const pasteContext = {
+        tabIndex: profileOverlayTabIndex(liveOverlay.spec, liveOverlay.tabIndex),
+        scroll: clampOverlayScroll(liveOverlay.scroll, lines.length, overlayViewport),
+        viewportRows: overlayViewport,
+      }
+      const applyPasteResult = (result: ProfileOverlayKeyResult): void => {
+        if (generation !== profileOverlayGeneration.current || profileOverlayRef.current === undefined) return
+        if (result === null || typeof result !== 'object' || result.handled !== true) return
+        const current = profileOverlayRef.current
+        const outcome = applyProfileOverlayKeyResult(current, result, {
+          width,
+          viewportRows: overlayViewport,
+        })
+        if (outcome === undefined) return
+        if (outcome.kind === 'close') closeProfileOverlay()
+        else setProfileOverlay({ spec: outcome.spec, tabIndex: outcome.tabIndex, scroll: outcome.scroll })
+      }
+      let result: ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult>
+      try {
+        result = pasteHandler(pasted, pasteContext)
+      } catch {
+        return
+      }
+      if (typeof (result as Promise<ProfileOverlayKeyResult>)?.then === 'function') {
+        void Promise.resolve(result).then(applyPasteResult).catch(() => {})
+        return
+      }
+      applyPasteResult(result as ProfileOverlayKeyResult)
+      return
+    }
     // The panel that owns the bottom rows is the one recorded synchronously (`ui.getPanel()`),
     // not the one this frame painted: a coalesced `?` + paste in one chunk must not edit the
     // composer beneath the help grid (v0.6.5 N01, the same synchronous seam as H02).

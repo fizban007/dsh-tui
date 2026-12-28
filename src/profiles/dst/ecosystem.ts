@@ -10,6 +10,7 @@
  */
 import { BRIDGE_METHODS } from '../../core/bridge-contract.js'
 import type { ContextMcpServer, ContextSkill } from '../../core/context.js'
+import { environmentSecretValues, redactSecrets } from '../../core/redact.js'
 import type { Span } from '../../ui/text.js'
 import type { ProfileController, ProfileNotificationHost } from '../types.js'
 import {
@@ -50,7 +51,7 @@ function count(value: unknown): number {
 
 function errorMessage(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error ?? '')
-  return oneLine(text, 200) || 'unknown error'
+  return oneLine(redactSecrets(text, environmentSecretValues(process.env)), 200) || 'unknown error'
 }
 
 /** Keep only valid, bounded skill summaries from an untrusted bridge reply. */
@@ -778,14 +779,21 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
   const host = controller.profileHost
   const hasCancel = snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentCancel)
   const hasList = snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagents)
-  if (!hasCancel && !hasList) {
-    host.addNotice('subagents need the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
-    return
-  }
+  const hasSteer = snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentSteer)
   const trimmed = String(rawArgs ?? '').trim()
   const sessionId = snapshot.sessionId
   const tokens = trimmed.length === 0 ? [] : trimmed.split(/\s+/)
-  const isCancel = tokens[0]?.toLowerCase() === 'cancel'
+  const action = tokens[0]?.toLowerCase()
+  const isCancel = action === 'cancel'
+  const isSteerAction = action === 'steer' || action === 'queue'
+  if (isSteerAction && !hasSteer) {
+    host.addNotice('subagent steer needs the dsh-tui bridge with the subagent steer capability in this profile', 'warn')
+    return
+  }
+  if (!hasCancel && !hasList && !hasSteer) {
+    host.addNotice('subagents need the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
+    return
+  }
   const canOverlay = typeof controller.openOverlay === 'function'
 
   const rowsNow = (): DstSubagentRow[] => orderDstSubagents(dstState(snapshot).subagents)
@@ -820,6 +828,74 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
       ...(capacity === undefined ? {} : { capacity }),
       ...(diagnostics.length === 0 ? {} : { diagnostics }),
     }))
+    return
+  }
+
+  if (isSteerAction) {
+    const delivery: 'steer' | 'queue' = action === 'queue' ? 'queue' : 'steer'
+    const match = /^(?:steer|queue)\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(trimmed)
+    const targetToken = match?.[1] ?? ''
+    const text = match?.[2] ?? ''
+    if (targetToken.length === 0 || text.trim().length === 0) {
+      host.addNotice(`Usage: /subagents ${delivery} <#|id|path> <text>`, 'dim')
+      return
+    }
+    let rows: DstSubagentRow[]
+    if (hasList) {
+      const loaded = await loadSubagentRows(controller, sessionId)
+      if (loaded.kind === 'stale') return
+      if (loaded.kind === 'error') {
+        host.addNotice(`subagents failed: ${loaded.message}`, 'err')
+        return
+      }
+      rows = loaded.rows
+    } else {
+      rows = rowsNow()
+    }
+    const live = controller.getSnapshot()
+    if (live.sessionId !== sessionId) return
+    if (!live.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentSteer)) {
+      host.addNotice('subagent steer needs the dsh-tui bridge with the subagent steer capability in this profile', 'warn')
+      return
+    }
+    const resolved = resolveSubagentReference(rows, targetToken)
+    if (resolved.kind === 'none') {
+      host.addNotice(`no subagent matches "${oneLine(targetToken, 80)}"`, 'warn')
+      return
+    }
+    if (resolved.kind === 'ambiguous') {
+      host.addNotice(`subagent id "${oneLine(targetToken, 80)}" is ambiguous — use a longer prefix`, 'warn')
+      return
+    }
+    const row = resolved.row
+    const mode = row.entry.mode
+    if (row.entry.status === 'external' || (mode !== undefined && mode !== 'continuable')) {
+      host.addNotice(
+        `Subagent ${renderSubagentReference(row)} is not continuable (mode ${oneLine(mode ?? 'external', 32)})`,
+        'warn',
+      )
+      return
+    }
+    let receipt: { messageId?: unknown } | undefined
+    try {
+      receipt = await host.request(BRIDGE_METHODS.dstSubagentSteer, {
+        sessionId,
+        childSessionId: dstSubagentTarget(row.entry),
+        text,
+        delivery,
+      }) as { messageId?: unknown } | undefined
+    } catch (error) {
+      if (controller.getSnapshot().sessionId !== sessionId) return
+      host.addNotice(`subagent ${delivery} failed: ${errorMessage(error)}`, 'err')
+      return
+    }
+    if (controller.getSnapshot().sessionId !== sessionId) return
+    const messageId = typeof receipt?.messageId === 'string' ? oneLine(receipt.messageId, 120) : ''
+    const label = delivery === 'queue' ? 'Queue sent' : 'Steer sent'
+    host.addNotice(
+      `${label} to subagent ${renderSubagentReference(row)}${messageId.length === 0 ? '' : ` · ${messageId}`}`,
+      'dim',
+    )
     return
   }
 

@@ -670,6 +670,7 @@ export const DST_METHODS = [
   BRIDGE_METHODS.dstSubagentCancel,
   BRIDGE_METHODS.dstSubagents,
   BRIDGE_METHODS.dstSubagentTranscript,
+  BRIDGE_METHODS.dstSubagentSteer,
   BRIDGE_METHODS.dstJobs,
   BRIDGE_METHODS.dstJobKill,
 ] as const
@@ -1050,6 +1051,18 @@ export interface DstSubagentTranscriptReply {
   truncated: boolean
   rows: DstSubagentTranscriptRow[]
 }
+
+/** One user-authored steer/queue message receipt for an owned continuable child. */
+export interface DstSubagentSteerReply {
+  sessionId: string
+  childSessionId: string
+  delivery: 'steer' | 'queue'
+  messageId: string
+}
+
+/** Maximum UTF-8 bytes accepted for one steer/queue message. */
+export const MAX_SUBAGENT_STEER_BYTES = 16 * 1024
+const SUBAGENT_STEER_TIMEOUT_MS = 30_000
 
 const MAX_TRANSCRIPT_ROWS = 250
 const MAX_TRANSCRIPT_ROW_BYTES = 2048
@@ -1645,6 +1658,146 @@ export async function readDstSubagentTranscript(
     truncated,
     rows,
   }
+}
+
+/**
+ * Strip terminal escape/control/bidi bytes from outgoing steer text while preserving
+ * newlines and tabs. NUL is rejected before this runs, so it is not silently removed.
+ */
+function cleanSubagentSteerText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(TRANSCRIPT_OSC_SEQUENCE, '')
+    .replace(TRANSCRIPT_CSI_SEQUENCE, '')
+    .replace(TRANSCRIPT_ESC_SEQUENCE, '')
+    .replace(TRANSCRIPT_CONTROL, '')
+    .replace(TRANSCRIPT_BIDI, '')
+}
+
+/**
+ * `dst/subagent-steer`: send one user-authored message to an owned, continuable descendant.
+ *
+ * Prefers `ctx.subagents.prompt` (durable inbox, cold-resumes the child under its live tree
+ * root); falls back to `ctx.subagents.sendMessage` from the live root agent when `prompt`
+ * is absent. Ownership and mode are proven fail-closed through `listDescendants`.
+ */
+export async function steerDstSubagent(
+  host: DstEcosystemHost,
+  params: any,
+): Promise<DstSubagentSteerReply> {
+  const rawSessionId = params?.sessionId
+  const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+  if (sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+  const rawChildId = params?.childSessionId
+  const childSessionId = typeof rawChildId === 'string' ? rawChildId.trim() : ''
+  if (childSessionId.length === 0) throw new TypeError('childSessionId must be a non-empty string')
+  const rawDelivery = params?.delivery
+  let delivery: 'steer' | 'queue'
+  if (rawDelivery === undefined) delivery = 'steer'
+  else if (rawDelivery === 'steer' || rawDelivery === 'queue') delivery = rawDelivery
+  else throw new TypeError('delivery must be "steer" or "queue"')
+  const rawText = params?.text
+  if (typeof rawText !== 'string') throw new TypeError('text must be a string')
+  if (rawText.includes('\u0000')) throw new TypeError('text must not contain NUL characters')
+  const text = cleanSubagentSteerText(rawText)
+  if (text.trim().length === 0) throw new TypeError('text must not be empty')
+  if (Buffer.byteLength(text, 'utf8') > MAX_SUBAGENT_STEER_BYTES) {
+    throw new RangeError(`text exceeds ${MAX_SUBAGENT_STEER_BYTES} UTF-8 bytes`)
+  }
+  const ctx = host.ctx
+  const subagents = serviceOf(ctx, 'subagents')
+  if (!hasFunction(subagents, 'listDescendants')) {
+    throw new Error('dst/subagent-steer needs the subagents service with listDescendants in this profile')
+  }
+  const hasPrompt = hasFunction(subagents, 'prompt')
+  const hasSendMessage = hasFunction(subagents, 'sendMessage')
+  if (!hasPrompt && !hasSendMessage) {
+    throw new Error('dst/subagent-steer needs the subagents service with prompt or sendMessage in this profile')
+  }
+  let listed: unknown
+  try {
+    listed = await Promise.resolve(
+      subagents.listDescendants(sessionId, abortSignalAfter(SUBAGENT_LIST_TIMEOUT_MS)),
+    )
+  } catch (error) {
+    throw new Error(`failed to list subagents: ${transcriptErrorMessage(error)}`)
+  }
+  const entries = transcriptEventArray(listed)
+  let descendant: Record<string, any> | undefined
+  let diagnostic: Record<string, any> | undefined
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.id !== childSessionId) continue
+    if (entry.kind === 'diagnostic' || (entry.kind !== 'child' && typeof entry.reason === 'string')) {
+      diagnostic ??= entry
+      continue
+    }
+    if (entry.kind === 'child') {
+      descendant = entry
+      break
+    }
+  }
+  const displaySession = transcriptLine(sessionId, MAX_SUBAGENT_ID) || sessionId
+  const displayChild = transcriptLine(childSessionId, MAX_SUBAGENT_ID) || childSessionId
+  if (descendant === undefined && diagnostic !== undefined) {
+    const reason = typeof diagnostic.reason === 'string' && diagnostic.reason.length > 0
+      ? sanitizeSubagentText(diagnostic.reason, 32) || 'unavailable'
+      : 'unavailable'
+    throw new Error(`subagent ${displayChild} has a diagnostic catalog entry (${reason}) and cannot receive messages`)
+  }
+  if (descendant === undefined) {
+    throw new Error(`subagent ${displayChild} is not a descendant of session ${displaySession}`)
+  }
+  const mode = typeof descendant.mode === 'string' && descendant.mode.length > 0
+    ? transcriptLine(descendant.mode, MAX_SUBAGENT_MODE) || 'unknown'
+    : 'unknown'
+  if (mode !== 'continuable') {
+    throw new Error(`subagent ${displayChild} is not continuable (mode ${mode})`)
+  }
+  const requestId = randomUUID()
+  let response: unknown
+  try {
+    if (hasPrompt) {
+      response = await Promise.resolve(subagents.prompt({
+        requestId,
+        childSessionId,
+        delivery,
+        content: [{ type: 'text', text }],
+      }, abortSignalAfter(SUBAGENT_STEER_TIMEOUT_MS)))
+    } else {
+      const agents = serviceOf(ctx, 'agents')
+      const rootAgent = safeAgentGet(agents, sessionId)
+      if (rootAgent === undefined || rootAgent === null) {
+        throw new Error(`root session ${displaySession} is not live`)
+      }
+      response = await Promise.resolve(subagents.sendMessage(
+        rootAgent,
+        childSessionId,
+        [{ type: 'text', text }],
+        { signal: abortSignalAfter(SUBAGENT_STEER_TIMEOUT_MS) },
+      ))
+    }
+  } catch (error) {
+    throw new Error(`subagent ${delivery} failed: ${transcriptErrorMessage(error)}`)
+  }
+  const rawMessageId = isRecord(response) && typeof response.messageId === 'string'
+    ? response.messageId
+    : typeof response === 'string' ? response : ''
+  const messageId = transcriptLine(rawMessageId, MAX_SUBAGENT_ID) || requestId
+  return { sessionId: displaySession, childSessionId: displayChild, delivery, messageId }
+}
+
+/** Best-effort close-time descendant drain helper (also called inline by BridgeServer). */
+export async function drainDstSubagentsForClose(ctx: any, sessionId: string): Promise<void> {
+  try {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    const subagents = serviceOf(ctx, 'subagents')
+    if (!hasFunction(subagents, 'drainDescendants')) return
+    const agents = serviceOf(ctx, 'agents')
+    if (!hasFunction(agents, 'get')) return
+    const root = agents.get(sessionId)
+    if (root === undefined || root === null) return
+    await Promise.resolve(subagents.drainDescendants([root]))
+  } catch { /* descendant drain is best effort and never blocks close */ }
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
@@ -2384,6 +2537,7 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
         case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)
         case BRIDGE_METHODS.dstSubagents: return await listDstSubagents(host, params)
         case BRIDGE_METHODS.dstSubagentTranscript: return await readDstSubagentTranscript(host, params)
+        case BRIDGE_METHODS.dstSubagentSteer: return await steerDstSubagent(host, params)
         case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)
         case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)
         default: throw new Error(`unhandled dst method ${method}`)

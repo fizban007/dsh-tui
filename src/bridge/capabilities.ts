@@ -79,6 +79,7 @@ export type BridgeServiceName =
   | 'subagents'
   | 'subagentList'
   | 'subagentTranscript'
+  | 'subagentSteer'
   | 'subagentCancel'
   | 'jobs'
   | 'jobKill'
@@ -144,6 +145,11 @@ export interface BridgeServiceAvailability {
    * `sessionPersistence.open`): the DST transcript viewer verb.
    */
   subagentTranscript?: boolean
+  /**
+   * The mounted subagent runner can enumerate descendants AND accepts user-authored
+   * messages (`prompt` or `sendMessage`): the DST steer/queue verb.
+   */
+  subagentSteer?: boolean
   /**
    * The mounted subagent runner exposes `interrupt(targetSessionId, authority)`
    * (both 0.3.x and 0.4.x `ctx.subagents`): the DST `/subagents cancel` command's verb.
@@ -290,10 +296,11 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'dst/mcp', anyOf: ['mcpManager', 'mcpResources'] },
   // DST subagent control and background-job views: each verb is gated on the exact
   // callable it uses, so a bare profile or an older service advertises only what it can
-  // serve. The Flare template disables `subagent` and `jobs`, keeping all five off Flare.
+  // serve. The Flare template disables `subagent` and `jobs`, keeping all six off Flare.
   { method: BRIDGE_METHODS.dstSubagentCancel, needs: 'subagentCancel' },
   { method: BRIDGE_METHODS.dstSubagents, needs: 'subagentList' },
   { method: BRIDGE_METHODS.dstSubagentTranscript, needs: 'subagentTranscript' },
+  { method: BRIDGE_METHODS.dstSubagentSteer, needs: 'subagentSteer' },
   { method: BRIDGE_METHODS.dstJobs, needs: 'jobs' },
   { method: BRIDGE_METHODS.dstJobKill, needs: 'jobKill' },
   // Read-only `timeline` projection snapshot; gated on the mounted dsh-timeline service
@@ -621,6 +628,8 @@ export function probeServiceAvailability(
     subagentTranscript: hasFunction(subagents, 'listDescendants')
       && (hasFunction(sessions, 'get') || hasFunction(sessionQuery, 'observeSession')
         || hasFunction(sessionPersistence, 'open')),
+    subagentSteer: hasFunction(subagents, 'listDescendants')
+      && (hasFunction(subagents, 'prompt') || hasFunction(subagents, 'sendMessage')),
     subagentCancel: hasFunction(subagents, 'interrupt'),
     jobs: hasFunction(jobs, 'list'),
     jobKill: hasFunction(jobs, 'kill'),

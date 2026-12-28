@@ -1272,13 +1272,15 @@ describe('DST /subagents snapshot UX', () => {
 // ---- commands, exec events and profile isolation ----------------------------------------------------------------- //
 
 describe('DST subagent command gating and NDJSON compatibility', () => {
-  it('shows /subagents when either the cancel or snapshot verb is advertised', () => {
+  it('shows /subagents when a cancel, snapshot or steer verb is advertised', () => {
     const command = dstProfile.commands?.find(entry => entry.name === '/subagents')
-    expect(command?.requires).toEqual(['dst/subagent-cancel', 'dst/subagents'])
+    expect(command?.requires).toEqual(['dst/subagent-cancel', 'dst/subagents', 'dst/subagent-steer'])
+    expect(command?.about).toContain('steer|queue')
     const names = (capabilities?: string[]): string[] =>
       shownCommands(undefined, dstProfile.commands, capabilities).map(entry => entry.name)
     expect(names(['dst/subagent-cancel'])).toContain('/subagents')
     expect(names(['dst/subagents'])).toContain('/subagents')
+    expect(names(['dst/subagent-steer'])).toContain('/subagents')
     expect(names(['dst/subagents', 'dst/subagent-cancel'])).toContain('/subagents')
     expect(names(['session/cancel'])).not.toContain('/subagents')
     expect(names(undefined)).toContain('/subagents')

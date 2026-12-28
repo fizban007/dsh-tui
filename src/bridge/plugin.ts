@@ -21,9 +21,10 @@
  * Session deletion (`session/delete`) uses the host's verified deletion APIs through the
  * same module: `ctx.workspaceRegistry.deleteSession` when mounted, else the JSONL
  * persistence `reserveDeletion` contract, capability-gated so 0.3.x/SQLite profiles hide it.
- * DST subagent control and background-job verbs (`dst/subagent-cancel`, `dst/jobs`,
- * `dst/job-kill`) ride the same `./dst.ts` runner and are advertised only when the mounted
- * `subagents.interrupt` / `jobs.list` / `jobs.kill` functions exist.
+ * DST subagent control and background-job verbs (`dst/subagent-cancel`, `dst/subagents`,
+ * `dst/subagent-transcript`, `dst/subagent-steer`, `dst/jobs`, `dst/job-kill`) ride the
+ * same `./dst.ts` runner and are advertised only when the mounted `subagents` capabilities
+ * and `jobs.list` / `jobs.kill` functions exist.
  * The optional read-only `timeline/state` verb and `dsh-tui/timeline` summary stream live
  * in `./timeline.ts`, gated on the mounted `timeline` service plus `sessionProjections`.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
@@ -44,7 +45,7 @@ import type {
 } from '../core/bridge-contract.js'
 import { bridgeCapabilities, probeServiceAvailability, type BridgeServiceAvailability } from './capabilities.js'
 import { collectSessionContext } from './context.js'
-import { createDstBtwRunner, isDstMethod, type DstBtwRunner } from './dst.js'
+import { createDstBtwRunner, drainDstSubagentsForClose, isDstMethod, type DstBtwRunner } from './dst.js'
 import {
   clearFlareSessionState, flareRequest, isFlareMethod, steerActiveFlareWorkers, type FlareBridgeHost,
 } from './flare.js'
@@ -476,6 +477,11 @@ class BridgeServer extends BaseServer {
     // `flare/set-answer-format`): drop it with the session so a long-lived bridge cannot
     // accumulate it. Best effort and a no-op on a profile without the Flare provider.
     clearFlareSessionState(this.flareHost(), sessionId)
+    // Best-effort descendant drain: closing a root record must not leave background
+    // subagent children running outside the UI (mirrors SDK shutdown and ACP session close).
+    try {
+      await drainDstSubagentsForClose(this.ctxRef, sessionId)
+    } catch { /* descendant drain is best-effort and never blocks close */ }
     if (record === undefined) return { closed: false }
     sessions.delete(sessionId)
     await record.handle.dispose()

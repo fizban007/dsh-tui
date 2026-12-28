@@ -45,6 +45,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   subagents: [],
   subagentList: ['dst/subagents'],
   subagentTranscript: ['dst/subagent-transcript'],
+  subagentSteer: ['dst/subagent-steer'],
   subagentCancel: ['dst/subagent-cancel'],
   jobs: ['dst/jobs'],
   jobKill: ['dst/job-kill'],
@@ -76,6 +77,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   subagents: ['dsh-tui/subagent-progress'],
   subagentList: [],
   subagentTranscript: [],
+  subagentSteer: [],
   subagentCancel: [],
   jobs: [],
   jobKill: [],
@@ -123,6 +125,7 @@ const ALL_METHODS = [
   'dst/subagent-cancel',
   'dst/subagents',
   'dst/subagent-transcript',
+  'dst/subagent-steer',
   'dst/jobs',
   'dst/job-kill',
   'timeline/state',
@@ -156,6 +159,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: false,
       subagentList: false,
       subagentTranscript: false,
+      subagentSteer: false,
       subagentCancel: false,
       jobs: false,
       jobKill: false,
@@ -211,6 +215,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: true,
       subagentList: true,
       subagentTranscript: true,
+      subagentSteer: true,
       subagentCancel: true,
       jobs: true,
       jobKill: true,
@@ -228,7 +233,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       timeline: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(39)
+    expect(advertisedMethods(all)).toHaveLength(40)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -345,7 +350,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(bridgeCapabilities({
       sessionData: false, permissionPresets: false, agentPresets: false, flare: false,
       flareBtw: false, flareBtwCancel: false, flareInterruptTool: false, flareAnswerFormat: false, flareCompactionThreshold: false,
-      subagents: false, subagentList: false, subagentTranscript: false, subagentCancel: false,
+      subagents: false, subagentList: false, subagentTranscript: false, subagentSteer: false,
+      subagentCancel: false,
       jobs: false, jobKill: false,
       agents: false, skills: false, mcpManager: false,
       sessionTitle: false, sessionSearch: false, sessionDelete: false, tools: false,
@@ -531,7 +537,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       agentPresets: { list() {} },
       flare: full,
       compaction: { setCompactionThreshold() {} },
-      subagents: { interrupt() {}, listDescendants() {} },
+      subagents: { interrupt() {}, listDescendants() {}, sendMessage() {} },
       sessions: { get() {} },
       jobs: { list() {}, kill() {} },
       agents: { createFromData() {} },
@@ -556,6 +562,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: true,
       subagentList: true,
       subagentTranscript: true,
+      subagentSteer: true,
       subagentCancel: true,
       jobs: true,
       jobKill: true,
@@ -599,6 +606,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: true,
       subagentList: false,
       subagentTranscript: false,
+      subagentSteer: false,
       subagentCancel: false,
       jobs: false,
       jobKill: false,
@@ -944,11 +952,12 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(source).toContain("workspaceRegistry: this.service('workspaceRegistry')")
   })
 
-  it('gates dst/subagent-cancel, dst/subagents, dst/subagent-transcript, dst/jobs and dst/job-kill on their exact service functions', () => {
+  it('gates dst/subagent-cancel, dst/subagents, dst/subagent-transcript, dst/subagent-steer, dst/jobs and dst/job-kill on their exact service functions', () => {
     const lookup = (services: Record<string, unknown>) =>
       (name: string): unknown => services[name]
     const NEW_VERBS = [
-      'dst/subagent-cancel', 'dst/subagents', 'dst/subagent-transcript', 'dst/jobs', 'dst/job-kill',
+      'dst/subagent-cancel', 'dst/subagents', 'dst/subagent-transcript', 'dst/subagent-steer',
+      'dst/jobs', 'dst/job-kill',
     ]
     expect(advertisedMethods()).not.toEqual(expect.arrayContaining(NEW_VERBS))
     expect(advertisedMethods({})).not.toEqual(expect.arrayContaining(NEW_VERBS))
@@ -956,7 +965,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // `subagents` alone still gates only the progress channel; `interrupt` adds the cancel verb.
     const plainSubagents = probeServiceAvailability(lookup({ subagents: {} }))
     expect(plainSubagents).toMatchObject({
-      subagents: true, subagentList: false, subagentTranscript: false, subagentCancel: false,
+      subagents: true, subagentList: false, subagentTranscript: false, subagentSteer: false,
+      subagentCancel: false,
       jobs: false, jobKill: false,
     })
     expect(advertisedMethods(plainSubagents)).not.toContain('dst/subagent-cancel')
@@ -964,12 +974,14 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     // `listDescendants` adds only the snapshot verb, never interrupt.
     const listed = probeServiceAvailability(lookup({ subagents: { listDescendants() {} } }))
     expect(listed).toMatchObject({
-      subagents: true, subagentList: true, subagentTranscript: false, subagentCancel: false,
+      subagents: true, subagentList: true, subagentTranscript: false, subagentSteer: false,
+      subagentCancel: false,
     })
     expect(advertisedMethods(listed).filter(method => !ALWAYS_AVAILABLE.includes(method)))
       .toEqual(['dst/subagents'])
     expect(advertisedMethods(listed)).not.toContain('dst/subagent-cancel')
     expect(advertisedMethods(listed)).not.toContain('dst/subagent-transcript')
+    expect(advertisedMethods(listed)).not.toContain('dst/subagent-steer')
     expect(probeServiceAvailability(lookup({ subagents: { listDescendants: 'nope' } })).subagentList).toBe(false)
     // The transcript verb needs both listDescendants and one readable session source.
     const readableSessions = probeServiceAvailability(lookup({
@@ -977,7 +989,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       sessions: { get() {} },
     }))
     expect(readableSessions).toMatchObject({
-      subagents: true, subagentList: true, subagentTranscript: true, subagentCancel: false,
+      subagents: true, subagentList: true, subagentTranscript: true, subagentSteer: false,
+      subagentCancel: false,
     })
     expect(advertisedMethods(readableSessions).filter(method => !ALWAYS_AVAILABLE.includes(method)))
       .toEqual(['dst/subagents', 'dst/subagent-transcript'])
@@ -994,9 +1007,35 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       subagents: { listDescendants() {} }, sessions: { get: 'nope' },
       sessionQuery: { observeSession: 'nope' }, sessionPersistence: { open: 'nope' },
     })).subagentTranscript).toBe(false)
+    // The steer verb needs listDescendants plus one message-sending function, never a version.
+    const steerPrompt = probeServiceAvailability(lookup({
+      subagents: { listDescendants() {}, prompt() {} },
+    }))
+    expect(steerPrompt).toMatchObject({
+      subagents: true, subagentList: true, subagentTranscript: false, subagentSteer: true,
+      subagentCancel: false,
+    })
+    expect(advertisedMethods(steerPrompt).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/subagents', 'dst/subagent-steer'])
+    expect(probeServiceAvailability(lookup({
+      subagents: { listDescendants() {}, sendMessage() {} },
+    })).subagentSteer).toBe(true)
+    expect(probeServiceAvailability(lookup({
+      subagents: { prompt() {} }, sessions: { get() {} },
+    }))).toMatchObject({ subagentSteer: false, subagentTranscript: false })
+    expect(probeServiceAvailability(lookup({
+      subagents: { sendMessage() {} },
+    })).subagentSteer).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      subagents: { listDescendants() {} },
+    })).subagentSteer).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      subagents: { listDescendants() {}, prompt: 'nope', sendMessage: 'nope' },
+    })).subagentSteer).toBe(false)
     const interruptible = probeServiceAvailability(lookup({ subagents: { interrupt() {} } }))
     expect(interruptible).toMatchObject({
-      subagents: true, subagentList: false, subagentTranscript: false, subagentCancel: true,
+      subagents: true, subagentList: false, subagentTranscript: false, subagentSteer: false,
+      subagentCancel: true,
       jobs: false, jobKill: false,
     })
     const interruptMethods = advertisedMethods(interruptible)
@@ -1026,6 +1065,8 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       .toEqual(['dst/subagents'])
     expect(advertisedMethods({ subagentTranscript: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
       .toEqual(['dst/subagent-transcript'])
+    expect(advertisedMethods({ subagentSteer: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
+      .toEqual(['dst/subagent-steer'])
     expect(advertisedMethods({ subagentCancel: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
       .toEqual(['dst/subagent-cancel'])
     expect(advertisedMethods({ jobs: true }).filter(method => !ALWAYS_AVAILABLE.includes(method)))
@@ -1038,13 +1079,14 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
 
     // Declaration order: after dst/mcp, before the Flare surface.
     const ordered = advertisedMethods({
-      skills: true, mcpManager: true, subagentList: true, subagentTranscript: true,
+      skills: true, mcpManager: true, subagentList: true, subagentTranscript: true, subagentSteer: true,
       subagentCancel: true, jobs: true, jobKill: true, flare: true,
     })
     expect(ordered.indexOf('dst/subagent-cancel')).toBe(ordered.indexOf('dst/mcp') + 1)
     expect(ordered.indexOf('dst/subagents')).toBe(ordered.indexOf('dst/subagent-cancel') + 1)
     expect(ordered.indexOf('dst/subagent-transcript')).toBe(ordered.indexOf('dst/subagents') + 1)
-    expect(ordered.indexOf('dst/jobs')).toBe(ordered.indexOf('dst/subagent-transcript') + 1)
+    expect(ordered.indexOf('dst/subagent-steer')).toBe(ordered.indexOf('dst/subagent-transcript') + 1)
+    expect(ordered.indexOf('dst/jobs')).toBe(ordered.indexOf('dst/subagent-steer') + 1)
     expect(ordered.indexOf('dst/job-kill')).toBe(ordered.indexOf('dst/jobs') + 1)
     expect(ordered.indexOf('dst/job-kill')).toBeLessThan(ordered.indexOf('flare/allow-session'))
 
@@ -1053,12 +1095,14 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       flare: { allowSession() {}, runBtw() {}, cancelBtw() {}, interruptActiveTool() {}, setAnswerFormat() {} },
     }))
     expect(flareOnly).toMatchObject({
-      subagentList: false, subagentTranscript: false, subagentCancel: false, jobs: false, jobKill: false,
+      subagentList: false, subagentTranscript: false, subagentSteer: false, subagentCancel: false,
+      jobs: false, jobKill: false,
     })
     expect(advertisedMethods(flareOnly)).not.toEqual(expect.arrayContaining(NEW_VERBS))
     const bare = probeServiceAvailability(() => undefined)
     expect(bare).toMatchObject({
-      subagentList: false, subagentTranscript: false, subagentCancel: false, jobs: false, jobKill: false,
+      subagentList: false, subagentTranscript: false, subagentSteer: false, subagentCancel: false,
+      jobs: false, jobKill: false,
     })
     expect(advertisedMethods(bare)).not.toEqual(expect.arrayContaining(NEW_VERBS))
     expect(bridgeCapabilities({
@@ -1071,6 +1115,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
     expect(dstSource).toContain('case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)')
     expect(dstSource).toContain('case BRIDGE_METHODS.dstSubagents: return await listDstSubagents(host, params)')
     expect(dstSource).toContain('case BRIDGE_METHODS.dstSubagentTranscript: return await readDstSubagentTranscript(host, params)')
+    expect(dstSource).toContain('case BRIDGE_METHODS.dstSubagentSteer: return await steerDstSubagent(host, params)')
     expect(dstSource).toContain('case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)')
     expect(dstSource).toContain('case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)')
   })

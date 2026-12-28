@@ -750,3 +750,431 @@ describe('DST /subagents command fallbacks and direct transcript cards', () => {
     expect(fake.requests.map(([method]) => method)).toEqual([BRIDGE_METHODS.dstSubagents])
   })
 })
+
+describe('DST /subagents steer|queue commands (ecosystem.ts)', () => {
+  const allMethods = [
+    BRIDGE_METHODS.dstSubagents,
+    BRIDGE_METHODS.dstSubagentTranscript,
+    BRIDGE_METHODS.dstSubagentCancel,
+    BRIDGE_METHODS.dstSubagentSteer,
+  ]
+
+  it('sends steer and queue for #n, exact id, unique prefix and name/path with crisp receipts', async () => {
+    const rows = [
+      rawChild('aaaaaaaa-1111', 'alpha'),
+      rawChild('bbbbbbbb-2222', 'alpha/beta', { parentId: 'aaaaaaaa-1111', depth: 2 }),
+      rawChild('cccccccc-3333', 'writer', { mode: 'one-shot' }),
+    ]
+    const send = async (args: string) => {
+      const fake = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+        if (method === BRIDGE_METHODS.dstSubagents) return snapshotReply(rows)
+        if (method === BRIDGE_METHODS.dstSubagentSteer) return { messageId: 'msg-42' }
+        throw new Error(`unexpected ${method}`)
+      })
+      await showDstSubagents(fake.controller, args)
+      return fake
+    }
+    const byIndex = await send('steer #1 focus on tests')
+    expect(byIndex.requests).toEqual([
+      [BRIDGE_METHODS.dstSubagents, { sessionId: 'sess-1' }],
+      [BRIDGE_METHODS.dstSubagentSteer, {
+        sessionId: 'sess-1', childSessionId: 'aaaaaaaa-1111', text: 'focus on tests', delivery: 'steer',
+      }],
+    ])
+    expect(byIndex.notices).toEqual([
+      { text: 'Steer sent to subagent #1 (aaaaaaaa) · msg-42', style: 'dim' },
+    ])
+
+    const byPrefix = await send('queue bbbb later\nwith detail')
+    expect(byPrefix.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'bbbbbbbb-2222', text: 'later\nwith detail', delivery: 'queue' },
+    ])
+    expect(byPrefix.notices.at(-1)).toEqual({
+      text: 'Queue sent to subagent #3 (bbbbbbbb) · msg-42', style: 'dim',
+    })
+
+    const byPath = await send('steer alpha/beta follow up')
+    expect(byPath.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'bbbbbbbb-2222', text: 'follow up', delivery: 'steer' },
+    ])
+    const byName = await send('queue alpha queue text')
+    expect(byName.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'aaaaaaaa-1111', text: 'queue text', delivery: 'queue' },
+    ])
+    const byExactId = await send('steer aaaaaaaa-1111 exact id text')
+    expect(byExactId.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'aaaaaaaa-1111', text: 'exact id text', delivery: 'steer' },
+    ])
+    // Non-running continuable children can still receive queued user messages.
+    const idle = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+      if (method === BRIDGE_METHODS.dstSubagents) {
+        return snapshotReply([rawChild('dddddddd-4444', 'idle-bot', { status: 'inactive' })])
+      }
+      if (method === BRIDGE_METHODS.dstSubagentSteer) return { messageId: 'msg-idle' }
+      throw new Error(`unexpected ${method}`)
+    })
+    await showDstSubagents(idle.controller, 'queue idle-bot resume work')
+    expect(idle.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'dddddddd-4444', text: 'resume work', delivery: 'queue' },
+    ])
+    expect(idle.notices.at(-1)?.text).toContain('Queue sent to subagent #1 (dddddddd) · msg-idle')
+  })
+
+  it('shows usage for missing targets or text and gates on the steer capability first', async () => {
+    const rows = [rawChild('aaaaaaaa-1111', 'alpha')]
+    const usage = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+      if (method === BRIDGE_METHODS.dstSubagents) return snapshotReply(rows)
+      return { messageId: 'unused' }
+    })
+    await showDstSubagents(usage.controller, 'steer')
+    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents steer <#|id|path> <text>', style: 'dim' })
+    await showDstSubagents(usage.controller, 'queue #1')
+    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents queue <#|id|path> <text>', style: 'dim' })
+    await showDstSubagents(usage.controller, 'steer #1    ')
+    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents steer <#|id|path> <text>', style: 'dim' })
+    expect(usage.requests.filter(([method]) => method === BRIDGE_METHODS.dstSubagentSteer)).toEqual([])
+
+    const noSteer = fakeOverlayController(stateWithSubagents([BRIDGE_METHODS.dstSubagents]), async () => snapshotReply(rows))
+    await showDstSubagents(noSteer.controller, 'steer #1 hi')
+    expect(noSteer.requests).toEqual([])
+    expect(noSteer.notices).toEqual([{
+      text: 'subagent steer needs the dsh-tui bridge with the subagent steer capability in this profile',
+      style: 'warn',
+    }])
+    const nothing = fakeOverlayController(stateWithSubagents(['session/cancel']), async () => ({}))
+    await showDstSubagents(nothing.controller, 'queue #1 hi')
+    expect(nothing.notices).toEqual([{
+      text: 'subagent steer needs the dsh-tui bridge with the subagent steer capability in this profile',
+      style: 'warn',
+    }])
+    await showDstSubagents(nothing.controller, '')
+    expect(nothing.notices.at(-1)).toEqual({
+      text: 'subagents need the dsh-tui bridge with the subagent interrupt capability in this profile',
+      style: 'warn',
+    })
+  })
+
+  it('resolves against live rows when only the steer verb is advertised', async () => {
+    const live = makeSessionState({
+      sessionId: 'sess-1',
+      profile: 'dst',
+      dshProfile: 'dst',
+      profileExtension: dstProfile,
+      bridgeMethods: [BRIDGE_METHODS.dstSubagentSteer],
+      profileState: {
+        planActive: false,
+        todos: [],
+        subagents: {
+          kid: {
+            childId: 'kid', targetSessionId: 'kid-target', runId: 'r1', provider: 'explorer',
+            name: 'explorer', path: 'explorer', mode: 'continuable', status: 'running',
+            steps: [], round: 0, startedAt: 1,
+          },
+        },
+      },
+    })
+    const fake = fakeOverlayController(live, async (method) => {
+      if (method === BRIDGE_METHODS.dstSubagentSteer) return { messageId: 'live-msg' }
+      throw new Error(`unexpected ${method}`)
+    })
+    await showDstSubagents(fake.controller, 'steer #1 from live rows')
+    expect(fake.requests).toEqual([[
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'kid-target', text: 'from live rows', delivery: 'steer' },
+    ]])
+    expect(fake.notices.at(-1)).toEqual({
+      text: 'Steer sent to subagent #1 (kid-targ) · live-msg', style: 'dim',
+    })
+  })
+
+  it('rejects non-continuable targets, unresolved/ambiguous refs, snapshot errors and redacts RPC failures', async () => {
+    const rows = [
+      rawChild('ext-1', 'external-bot', { mode: 'external', status: 'external' }),
+      rawChild('one-1', 'one-shot-bot', { mode: 'one-shot' }),
+      rawChild('amb-1', 'prefix-one'),
+      rawChild('amb-2', 'prefix-two'),
+    ]
+    const fake = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+      if (method === BRIDGE_METHODS.dstSubagents) return snapshotReply(rows)
+      if (method === BRIDGE_METHODS.dstSubagentSteer) return { messageId: 'msg-1' }
+      throw new Error(`unexpected ${method}`)
+    })
+    await showDstSubagents(fake.controller, 'steer external-bot hello')
+    expect(fake.notices.at(-1)).toMatchObject({ style: 'warn' })
+    expect(fake.notices.at(-1)?.text).toContain('is not continuable (mode external)')
+    await showDstSubagents(fake.controller, 'queue one-shot-bot hello')
+    expect(fake.notices.at(-1)?.text).toContain('is not continuable (mode one-shot)')
+    await showDstSubagents(fake.controller, 'steer #99 hello')
+    expect(fake.notices.at(-1)).toEqual({ text: 'no subagent matches "#99"', style: 'warn' })
+    await showDstSubagents(fake.controller, 'queue prefix- hello')
+    expect(fake.notices.at(-1)?.text).toContain('ambiguous')
+    expect(fake.requests.filter(([method]) => method === BRIDGE_METHODS.dstSubagentSteer)).toEqual([])
+
+    const snapshotFailed = fakeOverlayController(stateWithSubagents(allMethods), async () => {
+      throw new Error('snap boom')
+    })
+    await showDstSubagents(snapshotFailed.controller, 'steer #1 hi')
+    expect(snapshotFailed.notices).toEqual([{ text: 'subagents failed: snap boom', style: 'err' }])
+    expect(snapshotFailed.requests.map(([method]) => method)).toEqual([BRIDGE_METHODS.dstSubagents])
+
+    const secret = 'subagent-steer-secret-123456'
+    const envKey = 'DST_TUI_STEER_COMMAND_SECRET'
+    const previous = process.env[envKey]
+    process.env[envKey] = secret
+    try {
+      const failed = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+        if (method === BRIDGE_METHODS.dstSubagents) return snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')])
+        if (method === BRIDGE_METHODS.dstSubagentSteer) {
+          throw new Error(`bridge failed ${secret} \u001b[31mboom\u001b[0m`)
+        }
+        throw new Error(`unexpected ${method}`)
+      })
+      await showDstSubagents(failed.controller, 'queue #1 redact me')
+      const notice = failed.notices.at(-1)!
+      expect(notice.style).toBe('err')
+      expect(notice.text).toContain('subagent queue failed:')
+      expect(notice.text).toContain('[redacted]')
+      expect(notice.text).not.toContain(secret)
+      expect(notice.text).not.toMatch(/[\u001b\u202e]/)
+    } finally {
+      if (previous === undefined) delete process.env[envKey]
+      else process.env[envKey] = previous
+    }
+
+    // A session switch while the steer RPC is in flight drops the late receipt.
+    let resolveSteer: ((value: unknown) => void) | undefined
+    const fenced = fakeOverlayController(stateWithSubagents(allMethods), async (method) => {
+      if (method === BRIDGE_METHODS.dstSubagents) return snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')])
+      if (method === BRIDGE_METHODS.dstSubagentSteer) {
+        return await new Promise(resolve => { resolveSteer = resolve })
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+    const pending = showDstSubagents(fenced.controller, 'steer #1 fenced')
+    await flush()
+    expect(fenced.requests.filter(([method]) => method === BRIDGE_METHODS.dstSubagentSteer)).toHaveLength(1)
+    fenced.setSnapshot({ sessionId: 'sess-2' })
+    resolveSteer?.({ messageId: 'late' })
+    await pending
+    expect(fenced.notices).toEqual([])
+  })
+})
+
+describe('DST /subagents inline steer/queue input (subagents-view.ts)', () => {
+  const steerMethods = [
+    BRIDGE_METHODS.dstSubagents,
+    BRIDGE_METHODS.dstSubagentTranscript,
+    BRIDGE_METHODS.dstSubagentCancel,
+    BRIDGE_METHODS.dstSubagentSteer,
+  ]
+  const ctx = { tabIndex: 0, scroll: 0, viewportRows: 12 }
+
+  function simpleOverlay(rows: Record<string, any>[], options: {
+    methods?: string[]
+    steer?: (params: any) => unknown
+    snapshot?: () => unknown
+  } = {}) {
+    const fake = fakeOverlayController(stateWithSubagents(options.methods ?? steerMethods), async (method, params: any) => {
+      if (method === BRIDGE_METHODS.dstSubagents) {
+        return options.snapshot === undefined ? snapshotReply(rows) : options.snapshot()
+      }
+      if (method === BRIDGE_METHODS.dstSubagentTranscript) return transcriptReply(params.childSessionId)
+      if (method === BRIDGE_METHODS.dstSubagentSteer) {
+        return options.steer === undefined ? { messageId: 'steer-msg' } : options.steer(params)
+      }
+      if (method === BRIDGE_METHODS.dstSubagentCancel) return { cancelled: true }
+      throw new Error(`unexpected ${method}`)
+    })
+    return fake
+  }
+
+  it('opens with i/s, edits/pastes/toggles delivery, pauses auto-refresh and Esc cancels without closing', async () => {
+    const fake = simpleOverlay([rawChild('aaaaaaaa-1111', 'alpha')])
+    await showDstSubagents(fake.controller, '')
+    let spec = fake.overlays.at(-1)!
+    expect(spec.autoRefreshMs).toBe(1000)
+    expect(await spec.onPaste?.('ignored outside input', ctx)).toEqual({ handled: false })
+
+    let result = await spec.onKey?.(key('i'), ctx) as any
+    expect(result).toMatchObject({ handled: true, tabIndex: 0 })
+    spec = result.spec
+    expect(spec.autoRefreshMs).toBeUndefined()
+    expect(spec.reload).toBeUndefined()
+    expect(spec.footerHints).toEqual(expect.arrayContaining(['Enter send', 'Tab steer/queue', 'Esc cancel']))
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Steer ▸ ▏')
+
+    for (const ch of ['h', 'e', 'l', 'l', 'o']) {
+      result = await spec.onKey?.(key(ch), ctx) as any
+      spec = result.spec
+    }
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Steer ▸ hello▏')
+    result = await spec.onKey?.(key('', { backspace: true }), ctx) as any
+    spec = result.spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Steer ▸ hell▏')
+
+    result = await spec.onKey?.(key('', { tab: true }), ctx) as any
+    spec = result.spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Queue ▸ hell▏')
+    result = await spec.onKey?.(key('', { tab: true, shift: true }), ctx) as any
+    spec = result.spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Steer ▸ hell▏')
+
+    const pasted = await spec.onPaste?.('o\n\u001b[31mworld\u001b[0m\u202e', ctx) as any
+    expect(pasted).toMatchObject({ handled: true, tabIndex: 0 })
+    spec = pasted.spec
+    const wideText = linesText(overlayLines(spec, 0, 40))
+    expect(wideText).toContain('hello')
+    expect(wideText).toContain('world')
+    expect(wideText).not.toMatch(/[\u001b\u202e]/)
+    for (const line of overlayLines(spec, 0, 40)) {
+      expect(plain(line.spans)).not.toMatch(/[\r\n]/)
+      expect(cellWidth(plain(line.spans))).toBeLessThanOrEqual(40)
+    }
+    expect(spec.autoRefreshMs).toBeUndefined()
+
+    result = await spec.onKey?.(key('', { escape: true }), ctx) as any
+    expect(result).toMatchObject({ handled: true, tabIndex: 0 })
+    spec = result.spec
+    expect(spec.autoRefreshMs).toBe(1000)
+    expect(spec.reload).toBeDefined()
+    expect(spec.footerHints).toEqual(expect.arrayContaining(['j/k select', 'Enter transcript', 'c cancel']))
+    expect(linesText(overlayLines(spec, 0))).not.toContain('Steer ▸')
+    expect(linesText(overlayLines(spec, 0))).toContain('▸ #1')
+
+    // `s` opens input from Tab 0 and Tab 1.
+    result = await spec.onKey?.(key('s'), ctx) as any
+    spec = result.spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Steer ▸ ▏')
+    spec = (await spec.onKey?.(key('', { escape: true }), ctx) as any).spec
+    const enter = await spec.onKey?.(key('', { enter: true }), ctx) as any
+    await flush()
+    spec = fake.overlays.at(-1)!
+    expect(spec.initialTabIndex).toBe(1)
+    const tabOne = { tabIndex: 1, scroll: 0, viewportRows: 12 }
+    result = await spec.onKey?.(key('s'), tabOne) as any
+    expect(result).toMatchObject({ handled: true, tabIndex: 1 })
+    expect(linesText(overlayLines(result.spec, 1, 60))).toContain('Steer ▸ ▏')
+    expect(result.spec.autoRefreshMs).toBeUndefined()
+  })
+
+  it('flashes for non-continuable children, missing capability and no selection without entering input', async () => {
+    const external = simpleOverlay([rawChild('ext-1', 'external-bot', { mode: 'external', status: 'external' })])
+    await showDstSubagents(external.controller, '')
+    let result = await external.overlays.at(-1)!.onKey?.(key('i'), ctx) as any
+    expect(result.handled).toBe(true)
+    let text = linesText(overlayLines(result.spec, 0))
+    expect(text).toContain('Subagent #1 (ext-1) is not continuable (mode external)')
+    expect(text).not.toContain('Steer ▸')
+    expect(external.requests.map(([method]) => method)).toEqual([BRIDGE_METHODS.dstSubagents])
+
+    const oneShot = simpleOverlay([rawChild('one-1', 'one-shot-bot', { mode: 'one-shot' })])
+    await showDstSubagents(oneShot.controller, '')
+    result = await oneShot.overlays.at(-1)!.onKey?.(key('s'), ctx) as any
+    text = linesText(overlayLines(result.spec, 0))
+    expect(text).toContain('Subagent #1 (one-1) is not continuable (mode one-shot)')
+    expect(text).not.toContain('Steer ▸')
+
+    const unavailable = simpleOverlay([rawChild('aaaaaaaa-1111', 'alpha')], {
+      methods: [BRIDGE_METHODS.dstSubagents, BRIDGE_METHODS.dstSubagentTranscript, BRIDGE_METHODS.dstSubagentCancel],
+    })
+    await showDstSubagents(unavailable.controller, '')
+    result = await unavailable.overlays.at(-1)!.onKey?.(key('s'), ctx) as any
+    expect(linesText(overlayLines(result.spec, 0))).toContain('Subagent steer is unavailable in this bridge')
+    expect(linesText(overlayLines(result.spec, 0))).not.toContain('Steer ▸')
+
+    const empty = simpleOverlay([])
+    await showDstSubagents(empty.controller, '')
+    result = await empty.overlays.at(-1)!.onKey?.(key('i'), ctx) as any
+    expect(linesText(overlayLines(result.spec, 0))).toContain('No subagent selected')
+    expect(linesText(overlayLines(result.spec, 0))).not.toContain('Steer ▸')
+  })
+
+  it('submits with Enter, shows Sending…, refreshes and shows a receipt; failures keep the buffer and error', async () => {
+    let snapshotCalls = 0
+    let resolveSteer: ((value: unknown) => void) | undefined
+    let shouldFail = false
+    const fake = simpleOverlay([rawChild('aaaaaaaa-1111', 'alpha')], {
+      snapshot: () => {
+        snapshotCalls += 1
+        return snapshotReply([rawChild('aaaaaaaa-1111', 'alpha')])
+      },
+      steer: async () => {
+        if (shouldFail) throw new Error('steer boom secret-free')
+        return await new Promise(resolve => { resolveSteer = resolve })
+      },
+    })
+    await showDstSubagents(fake.controller, '')
+    let spec = fake.overlays.at(-1)!
+
+    // Empty submit stays in input mode with a crisp inline error.
+    let result = await spec.onKey?.(key('i'), ctx) as any
+    spec = result.spec
+    const emptySubmit = await spec.onKey?.(key('', { enter: true }), ctx) as any
+    expect(emptySubmit.handled).toBe(true)
+    spec = emptySubmit.spec
+    expect(linesText(overlayLines(spec, 0))).toContain('Enter a message to send')
+    expect(linesText(overlayLines(spec, 0))).toContain('Steer ▸ ▏')
+    expect(fake.requests.filter(([method]) => method === BRIDGE_METHODS.dstSubagentSteer)).toEqual([])
+
+    spec = (await spec.onKey?.(key('h'), ctx) as any).spec
+    spec = (await spec.onKey?.(key('i'), ctx) as any).spec
+    spec = (await spec.onKey?.(key('', { tab: true }), ctx) as any).spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Queue ▸ hi▏')
+    const beforeSend = snapshotCalls
+    const sending = await spec.onKey?.(key('', { enter: true }), ctx) as any
+    spec = sending.spec
+    expect(linesText(overlayLines(spec, 0, 60))).toContain('Sending…')
+    expect(spec.autoRefreshMs).toBeUndefined()
+    // Keys are consumed while the send is in flight; Esc cannot discard the buffer yet.
+    const ignored = await spec.onKey?.(key('x'), ctx) as any
+    expect(ignored.handled).toBe(true)
+    expect(linesText(overlayLines(ignored.spec, 0, 60))).toContain('Queue ▸ hi▏')
+    expect(linesText(overlayLines(ignored.spec, 0, 60))).not.toContain('Queue ▸ hix')
+    const ignoredEsc = await spec.onKey?.(key('', { escape: true }), ctx) as any
+    expect(linesText(overlayLines(ignoredEsc.spec, 0, 60))).toContain('Sending…')
+
+    resolveSteer?.({ messageId: 'msg-99' })
+    await flush()
+    spec = fake.overlays.at(-1)!
+    expect(fake.requests.filter(([method]) => method === BRIDGE_METHODS.dstSubagentSteer).at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'aaaaaaaa-1111', text: 'hi', delivery: 'queue' },
+    ])
+    expect(snapshotCalls).toBe(beforeSend + 1)
+    expect(spec.autoRefreshMs).toBe(1000)
+    expect(spec.reload).toBeDefined()
+    const receiptText = linesText(overlayLines(spec, 0, 120))
+    expect(receiptText).toContain('Queue sent to subagent #1 (aaaaaaaa) · msg-99')
+    expect(receiptText).not.toContain('Queue ▸')
+    expect(receiptText).toContain('▸ #1')
+
+    // Failure path: buffer and error stay visible, refresh stays paused until Esc.
+    shouldFail = true
+    result = await spec.onKey?.(key('s'), ctx) as any
+    spec = result.spec
+    spec = (await spec.onKey?.(key('o'), ctx) as any).spec
+    spec = (await spec.onKey?.(key('k'), ctx) as any).spec
+    const failedPending = await spec.onKey?.(key('', { enter: true }), ctx) as any
+    expect(failedPending.handled).toBe(true)
+    await flush()
+    spec = fake.overlays.at(-1)!
+    expect(fake.requests.at(-1)).toEqual([
+      BRIDGE_METHODS.dstSubagentSteer,
+      { sessionId: 'sess-1', childSessionId: 'aaaaaaaa-1111', text: 'ok', delivery: 'steer' },
+    ])
+    const failedText = linesText(overlayLines(spec, 0, 60))
+    expect(failedText).toContain('Steer ▸ ok▏')
+    expect(failedText).toContain('subagent steer failed: steer boom secret-free')
+    expect(spec.autoRefreshMs).toBeUndefined()
+    expect(spec.reload).toBeUndefined()
+    spec = (await spec.onKey?.(key('', { escape: true }), ctx) as any).spec
+    expect(spec.autoRefreshMs).toBe(1000)
+    expect(linesText(overlayLines(spec, 0))).not.toContain('Steer ▸')
+
+  })
+})

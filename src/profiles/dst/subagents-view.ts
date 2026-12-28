@@ -80,6 +80,7 @@ interface SubagentsViewState {
   capacity?: DstSubagentCapacity
   selectedId?: string
   tab: 0 | 1
+  input?: DstSubagentInputState
   transcript?: DstTranscriptSnapshot
   transcriptKey?: string
   transcriptChildId?: string
@@ -89,6 +90,14 @@ interface SubagentsViewState {
   flash?: string
   closed: boolean
   transcriptRequestSeq: number
+  inputRequestSeq: number
+}
+
+interface DstSubagentInputState {
+  delivery: 'steer' | 'queue'
+  text: string
+  sending: boolean
+  error?: string
 }
 
 export interface DstSubagentsOverlayInitial {
@@ -409,8 +418,28 @@ function formatStatusCounts(view: SubagentsViewState): string {
   return `Subagents (${counts.join(' · ')})${capacity}`
 }
 
+/** Sanitized, width-clamped inline steer/queue input bar with mode/cursor/status. */
+function pushInputBar(view: SubagentsViewState, width: number, out: RenderedLine[]): void {
+  const input = view.input
+  if (input === undefined) return
+  const label = input.delivery === 'queue' ? 'Queue' : 'Steer'
+  const prefix: Span[] = [{ text: `${label} ▸ `, color: 'accent', bold: true }]
+  const body: Span[] = input.text.length === 0
+    ? [{ text: '▏', color: 'accent', bold: true }]
+    : [{ text: input.text }, { text: '▏', color: 'accent', bold: true }]
+  pushWrappedSpans(out, prefix, body, width)
+  if (input.sending) {
+    out.push(makeRow([{ text: '  Sending…', color: 'accent' }], width))
+  } else if (input.error !== undefined && input.error.length > 0) {
+    out.push(makeRow([{ text: `  ${cleanLine(input.error, 220)}`, color: 'err' }], width))
+  } else {
+    out.push(makeRow([{ text: '  Tab toggle Steer/Queue · Enter send · Esc cancel', dim: true }], width))
+  }
+}
+
 function renderSubagentsTab(view: SubagentsViewState, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
+  if (view.input !== undefined) pushInputBar(view, width, out)
   const headerSpans: Span[] = [{ text: formatStatusCounts(view), color: 'accent', bold: true }]
   if (view.flash !== undefined && view.flash.length > 0) {
     headerSpans.push({ text: ` · ${cleanLine(view.flash, 120)}`, color: 'warn' })
@@ -562,6 +591,7 @@ function transcriptRowContent(row: DstTranscriptRow): Span[] {
 
 function renderTranscriptTab(view: SubagentsViewState, width: number): RenderedLine[] {
   const out: RenderedLine[] = []
+  if (view.input !== undefined) pushInputBar(view, width, out)
   pushTranscriptHeader(view, width, out)
   if (view.transcriptLoading) {
     out.push(makeRow([{ text: '  Loading transcript…', color: 'accent' }], width))
@@ -622,6 +652,7 @@ export function transcriptCardLines(
     external: false,
     closed: false,
     transcriptRequestSeq: 0,
+    inputRequestSeq: 0,
   }
   const lines = renderTranscriptTab(view, width)
   const combined = [
@@ -639,6 +670,7 @@ export function transcriptCardLines(
 // ---- interactive view --------------------------------------------------------------------------------------------- //
 
 function autoRefreshMs(view: SubagentsViewState): number | undefined {
+  if (view.input !== undefined) return undefined
   if (view.tab === 0) {
     return view.rows.some(row => row.entry.status === 'running') ? VIEW_AUTO_REFRESH_MS : undefined
   }
@@ -691,6 +723,7 @@ export function openDstSubagentsOverlay(
     ...(initial.flash === undefined ? {} : { flash: initial.flash }),
     closed: false,
     transcriptRequestSeq: 0,
+    inputRequestSeq: 0,
   }
   if (view.selectedId !== undefined && !view.rows.some(row => row.childId === view.selectedId)) {
     view.selectedId = view.rows[0]?.childId
@@ -791,24 +824,32 @@ export function openDstSubagentsOverlay(
       { id: 'transcript', label: 'Transcript', render: width => renderTranscriptTab(view, width) },
     ]
     const refreshMs = autoRefreshMs(view)
-    const hints = view.tab === 0
-      ? ['j/k select', 'Enter transcript', 'c cancel']
-      : ['b back', 'c cancel']
+    const hints = view.input !== undefined
+      ? ['Enter send', 'Tab steer/queue', 'Esc cancel']
+      : view.tab === 0
+        ? ['j/k select', 'Enter transcript', 'c cancel']
+        : ['b back', 'c cancel']
     return {
       title: 'Subagents',
       tabs,
-      reload: async () => {
-        const result = await refreshView()
-        if (view.closed || result === 'stale') return undefined
-        return buildSpec()
-      },
+      ...(view.input === undefined
+        ? {
+            reload: async () => {
+              const result = await refreshView()
+              if (view.closed || result === 'stale') return undefined
+              return buildSpec()
+            },
+          }
+        : {}),
       onKey: (key, ctx) => handleOverlayKey(key, ctx),
+      onPaste: (text, ctx) => handleOverlayPaste(text, ctx),
       footerHints: hints,
       initialTabIndex: view.tab,
       ...(refreshMs === undefined ? {} : { autoRefreshMs: refreshMs }),
       onClose: () => {
         view.closed = true
         view.transcriptRequestSeq += 1
+        view.inputRequestSeq += 1
       },
     }
   }
@@ -880,6 +921,152 @@ export function openDstSubagentsOverlay(
     return { handled: true, spec: buildSpec() }
   }
 
+  const removeLastCodePoint = (text: string): string => {
+    const chars = Array.from(text)
+    if (chars.length === 0) return text
+    chars.pop()
+    return chars.join('')
+  }
+
+  const beginInput = (): ProfileOverlayKeyResult => {
+    if (!controller.getSnapshot().bridgeMethods.includes(BRIDGE_METHODS.dstSubagentSteer)) {
+      view.flash = 'Subagent steer is unavailable in this bridge'
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    const row = selectedRow(view)
+    if (row === undefined) {
+      view.flash = 'No subagent selected'
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    const mode = row.entry.mode ?? view.transcript?.mode ?? 'unknown'
+    if (rowIsExternal(row) || mode !== 'continuable') {
+      view.flash = `Subagent #${row.index} (${shortId(rowTarget(row))}) is not continuable (mode ${cleanLine(mode, 24)})`
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    view.flash = undefined
+    view.input = { delivery: 'steer', text: '', sending: false }
+    return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+  }
+
+  const submitInput = (): ProfileOverlayKeyResult => {
+    const input = view.input
+    if (input === undefined) return { handled: false }
+    if (input.sending) return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    if (!controller.getSnapshot().bridgeMethods.includes(BRIDGE_METHODS.dstSubagentSteer)) {
+      input.error = 'subagent steer is unavailable in this bridge'
+      view.flash = input.error
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    if (input.text.trim().length === 0) {
+      input.error = 'Enter a message to send'
+      view.flash = input.error
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    const row = selectedRow(view)
+    if (row === undefined) {
+      view.input = undefined
+      view.flash = 'No subagent selected'
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+    }
+    const targetId = rowTarget(row)
+    const rowIndex = row.index
+    const delivery = input.delivery
+    const text = input.text
+    const sessionId = controller.getSnapshot().sessionId
+    const seq = ++view.inputRequestSeq
+    input.sending = true
+    input.error = undefined
+    void (async () => {
+      try {
+        const result = await controller.profileHost.request(BRIDGE_METHODS.dstSubagentSteer, {
+          sessionId,
+          childSessionId: targetId,
+          text,
+          delivery,
+        }) as { messageId?: unknown } | undefined
+        if (view.closed || seq !== view.inputRequestSeq || controller.getSnapshot().sessionId !== sessionId) return
+        const messageId = typeof result?.messageId === 'string' ? cleanLine(result.messageId, 120) : ''
+        const label = delivery === 'queue' ? 'Queue sent' : 'Steer sent'
+        const receipt = `${label} to subagent #${rowIndex} (${shortId(targetId)})${messageId.length === 0 ? '' : ` · ${messageId}`}`
+        view.input = undefined
+        view.flash = receipt
+        await refreshView()
+        if (view.closed || controller.getSnapshot().sessionId !== sessionId) return
+        if (view.flash?.startsWith('refresh failed:') === true) view.flash = receipt
+        controller.openOverlay?.(buildSpec())
+      } catch (error) {
+        if (view.closed || seq !== view.inputRequestSeq || controller.getSnapshot().sessionId !== sessionId) return
+        const message = `subagent ${delivery} failed: ${errorMessage(error)}`
+        if (view.input !== undefined) {
+          view.input.sending = false
+          view.input.error = message
+        }
+        view.flash = message
+        controller.openOverlay?.(buildSpec())
+      }
+    })()
+    return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: 0 }
+  }
+
+  const handleInputKey = (
+    key: ProfileOverlayKey,
+    ctx: { tabIndex: number; scroll: number; viewportRows: number },
+  ): ProfileOverlayKeyResult => {
+    const input = view.input
+    if (input === undefined) return { handled: false }
+    const current = (): ProfileOverlayKeyResult => ({
+      handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: ctx.scroll,
+    })
+    if (key.escape) {
+      if (input.sending) return current()
+      view.input = undefined
+      view.flash = undefined
+      view.inputRequestSeq += 1
+      const scroll = view.tab === 0 ? selectionScroll(view, 0, ctx.viewportRows) : 0
+      return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll }
+    }
+    if (input.sending) return current()
+    if ((key.tab || key.shiftTab) && !key.ctrl && !key.meta) {
+      input.delivery = input.delivery === 'steer' ? 'queue' : 'steer'
+      input.error = undefined
+      view.flash = undefined
+      return current()
+    }
+    if (key.enter) return submitInput()
+    if (key.backspace || key.delete) {
+      input.text = removeLastCodePoint(input.text)
+      input.error = undefined
+      view.flash = undefined
+      return current()
+    }
+    if (key.ctrl || key.meta) return current()
+    const special = key.up || key.down || key.left || key.right || key.pageUp || key.pageDown
+      || key.home || key.end || key.enter || key.escape || key.backspace || key.delete
+      || key.tab || key.shiftTab
+    if (!special && key.chunk.length > 0) {
+      input.text += key.chunk
+      input.error = undefined
+      view.flash = undefined
+      return current()
+    }
+    return current()
+  }
+
+  const handleOverlayPaste = (
+    text: string,
+    ctx: { tabIndex: number; scroll: number; viewportRows: number },
+  ): ProfileOverlayKeyResult => {
+    if (view.closed) return { handled: false }
+    view.tab = ctx.tabIndex === 1 ? 1 : 0
+    if (view.input === undefined) return { handled: false }
+    if (!view.input.sending && text.length > 0) {
+      view.input.text += text
+      view.input.error = undefined
+      view.flash = undefined
+    }
+    return { handled: true, spec: buildSpec(), tabIndex: view.tab, scroll: ctx.scroll }
+  }
+
   const handleOverlayKey = (
     key: ProfileOverlayKey,
     ctx: { tabIndex: number; scroll: number; viewportRows: number },
@@ -887,6 +1074,10 @@ export function openDstSubagentsOverlay(
     if (view.closed) return { handled: false }
     view.tab = ctx.tabIndex === 1 ? 1 : 0
     const currentTab = view.tab
+    if (view.input !== undefined) return handleInputKey(key, ctx)
+    if ((key.chunk === 'i' || key.chunk === 's') && !key.ctrl && !key.meta && !key.shift) {
+      return beginInput()
+    }
     if (key.chunk === 'r' && !key.ctrl && !key.meta && !key.shift) {
       view.flash = undefined
       return { handled: false }

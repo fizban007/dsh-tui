@@ -597,6 +597,7 @@ describe('core isolation: the core never knows Flare', () => {
     expect(types).toContain('ProfileOverlayKeyResult')
     expect(types).toContain('autoRefreshMs?')
     expect(types).toContain('footerHints?')
+    expect(types).toContain('onPaste?')
     expect(srcOf('ui/profile-overlay.ts')).toContain('normalizeProfileOverlayKey')
     expect(srcOf('ui/profile-overlay.ts')).toContain('applyProfileOverlayKeyResult')
     expect(srcOf('ui/profile-overlay.ts')).toContain('clampProfileOverlayAutoRefreshMs')
