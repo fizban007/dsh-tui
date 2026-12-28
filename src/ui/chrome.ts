@@ -2,7 +2,7 @@
 import { commandAvailable, commandGroups, menuMatches, type CommandSpec } from '../core/commands.js'
 import type { FileCandidate } from '../core/files.js'
 import {
-  cellWidth, clampRow, duration, fitText, kfmt, mergeSpans, padText, plain, reasoningTitle, wrapParagraphs, wrapSpans,
+  cellWidth, clampRow, duration, fitText, kfmt, mergeSpans, padText, plain, reasoningTitle, sanitizeTerminalText, wrapParagraphs, wrapSpans,
   type RenderedLine, type Span,
 } from './text.js'
 import {
@@ -192,7 +192,21 @@ function runningTool(state: SessionState): Extract<Item, { kind: 'tool-call' }> 
   return running
 }
 
-/** "While the model works": the blinking dot, shimmering what-it-is-doing, the clock/tokens/esc tail, running $ line. */
+/** A running bash tool's command flattened and sanitized onto one line. */
+function bashActivityCommand(args: string): string {
+  let command = args
+  try {
+    const parsed = JSON.parse(args) as { command?: unknown }
+    if (typeof parsed.command === 'string') command = parsed.command
+  } catch { /* raw arguments */ }
+  return sanitizeTerminalText(command).replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * "While the model works": the blinking dot, shimmering what-it-is-doing, an optional inline
+ * running-command detail and the clock/tokens/esc tail — always one row, so the viewport
+ * never jumps while a turn alternates between Thinking, Writing and Running.
+ */
 export function activityLines(
   state: SessionState,
   p: Palette,
@@ -242,33 +256,74 @@ export function activityLines(
   } else if (status?.parts !== undefined) {
     parts.push(...status.parts)
   }
-  while (parts.length > 1 && cellWidth(doing) + 2 + cellWidth(parts.join(' · ')) + 5 > width) parts.pop()
-  const tail = parts.length > 0 ? `  ${parts.join(' · ')}` : ''
-  doing = fitText(doing, Math.max(width - cellWidth(tail) - 6, 12))
-  const text = doing.endsWith('…') ? doing : `${doing}…`
-  const pulse = 0.5 + 0.5 * Math.sin(now * 2 * Math.PI / BREATH)
-  const dot: Span = { text: ` ${DOT} `, color: tint(p.dim, p.accent, 0.35 + 0.65 * pulse) }
-  const colors = shimmerColors([...text].length, now, p)
-  const shimmer: Span[] = [...text].map((ch, index) => ({ text: ch, color: colors[index] }))
-  const spans: Span[] = [dot, ...shimmer]
-  if (tail.length > 0) spans.push({ text: tail, dim: true })
-  out.push({ spans })
-  if (tool !== undefined && tool.name === 'bash') {
-    const command = (() => {
-      try {
-        const parsed = JSON.parse(tool.args) as { command?: unknown }
-        return typeof parsed.command === 'string' ? parsed.command : tool.args
-      } catch { return tool.args }
-    })()
-    const clock = ` · ${duration(Math.max(0, (nowMs - tool.startedAt) / 1000))}`
-    const first = command.trim().split('\n')[0] ?? ''
-    out.push({ spans: [
-      ...rail.bar(),
-      { text: '$ ', color: 'shell' },
-      { text: fitText(first, Math.max(width - 8 - cellWidth(clock), 12)) },
-      { text: clock, dim: true },
-    ] })
+  // The block is strictly cap + one activity row (+ the trailing spacer unless compact).
+  // The label, an optional inline detail (a running bash command and its own clock) and the
+  // tail are fitted into `width` and clamped, so the row count is constant across Thinking /
+  // Writing / Running. Callers size their chrome from `activityLines().length` (fullscreen
+  // viewport height, popup budget, mouse offsets, inline live region): a second `$ command`
+  // row here made the whole viewport jump a row every time the activity alternated.
+  const w = Math.max(1, Math.floor(width))
+  const dotText = ` ${DOT} `
+  const dotWidth = cellWidth(dotText)
+  const labelText = sanitizeTerminalText(doing.endsWith('…') ? doing : `${doing}…`).replace(/\s+/g, ' ').trim()
+  const labelWidth = cellWidth(labelText)
+  const bash = tool !== undefined && tool.name === 'bash'
+    ? {
+        command: bashActivityCommand(tool.args),
+        clock: ` · ${duration(Math.max(0, (nowMs - tool.startedAt) / 1000))}`,
+      }
+    : undefined
+  const bashPrefix = '  $ '
+  const bashPrefixWidth = cellWidth(bashPrefix)
+  /** Narrowest truncated command body kept inline (the ellipsis included). */
+  const MIN_COMMAND_BODY = 2
+  const tailOf = (list: string[]): string => list.length > 0 ? `  ${list.join(' · ')}` : ''
+  // Shed the trailing tail segments (esc hint, tokens, duration) before the label or the
+  // inline command stub, keeping the full label whenever the width permits it.
+  const detailFloor = bash === undefined ? 0 : bashPrefixWidth + MIN_COMMAND_BODY
+  while (parts.length > 0 && dotWidth + labelWidth + detailFloor + cellWidth(tailOf(parts)) > w) parts.pop()
+  const tail = tailOf(parts)
+  const contentBudget = Math.max(0, w - dotWidth - cellWidth(tail))
+  let labelRoom = contentBudget
+  const detailSpans: Span[] = []
+  if (bash !== undefined) {
+    if (contentBudget >= labelWidth + bashPrefixWidth + MIN_COMMAND_BODY && bash.command.length > 0) {
+      labelRoom = labelWidth
+      const room = contentBudget - labelWidth
+      const commandWidth = cellWidth(bash.command)
+      const clockWidth = cellWidth(bash.clock)
+      let bodyRoom = 0
+      let withClock = false
+      if (bashPrefixWidth + commandWidth + clockWidth <= room) {
+        bodyRoom = commandWidth
+        withClock = true
+      } else if (bashPrefixWidth + commandWidth <= room) {
+        bodyRoom = commandWidth
+      } else if (room >= bashPrefixWidth + 4 + clockWidth) {
+        bodyRoom = room - bashPrefixWidth - clockWidth
+        withClock = true
+      } else if (room >= bashPrefixWidth + MIN_COMMAND_BODY) {
+        bodyRoom = room - bashPrefixWidth
+      }
+      if (bodyRoom > 0) {
+        detailSpans.push(
+          { text: bashPrefix, color: 'shell' },
+          { text: fitText(bash.command, bodyRoom) },
+          ...(withClock ? [{ text: bash.clock, dim: true }] : []),
+        )
+      }
+    } else {
+      labelRoom = Math.min(labelWidth, contentBudget)
+    }
   }
+  const label = labelRoom > 0 ? fitText(labelText, labelRoom) : ''
+  const pulse = 0.5 + 0.5 * Math.sin(now * 2 * Math.PI / BREATH)
+  const dot: Span = { text: dotText, color: tint(p.dim, p.accent, 0.35 + 0.65 * pulse) }
+  const colors = shimmerColors([...label].length, now, p)
+  const shimmer: Span[] = [...label].map((ch, index) => ({ text: ch, color: colors[index] }))
+  const spans: Span[] = [dot, ...shimmer, ...detailSpans]
+  if (tail.length > 0) spans.push({ text: tail, dim: true })
+  out.push({ spans: clampRow(spans, w) })
   // Compact density drops the trailing blank row that separates the activity block from the
   // prompt; the block still ends where the rail's own spacing puts it.
   if (density !== 'compact') out.push({ spans: [] })
