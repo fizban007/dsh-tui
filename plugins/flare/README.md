@@ -53,6 +53,12 @@ Config fields for `llm-flare`:
 | `followMaxConcurrency` | `true` | Size the host agent loop's parallel tool-call budget from the server's `max_concurrency` |
 | `retireTrunkOnSessionClose` | `false` | Delete the session's residual trunk continuation when the agent is disposed (off by default, matching flare-code): keeping it lets a resumed session reuse the continuation, deleting it keeps O(1) live trunk records per session at the cost of one full re-prefill on the next resumed turn |
 
+`/servers` discovery probes the active endpoint (`currentUrl`) and explicitly saved
+endpoints with `apiKey`/`apiKeyEnv` when one is configured. Candidates advertised
+only through mDNS are probed credential-free (`noAuth`), never receiving
+`apiKey`, `apiKeyEnv`, or a `FLARE_API_KEY` environment fallback, and discovery
+results never include the key.
+
 Config fields for `flare-agent`:
 
 | Field | Default | Meaning |
@@ -555,6 +561,11 @@ Verification of the migration:
   content, tools, model, and reasoning effort in the assistant message's
   `replayState`. A resumed session reuses the continuation when the prefix and
   tools still match; otherwise it rebuilds from the DSH transcript.
+- Opens its gRPC channel with 32 MiB send and receive message limits
+  (`grpc.max_receive_message_length` / `grpc.max_send_message_length`),
+  matching Flare's default `max_body_bytes` and upstream flare-code; the
+  `@grpc/grpc-js` default 4 MiB receive limit would reject large capability or
+  tool-call payloads a Flare server may send.
 - Retires superseded trunk continuations, matching flare-code's trunk policy:
   the persisted per-turn leaves are kept (only the *replaced* ones go), the
   delete is a plain record delete with no prefix-cache eviction (the shared

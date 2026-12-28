@@ -9,6 +9,14 @@ const { LlmError, attributionHeaders } = await importHostDsh('@deepseek-ai/dsh-l
 const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'proto', 'continuations.proto');
 
 /**
+ * gRPC send/receive message ceiling (`32 MiB`), matching Flare's default
+ * `max_body_bytes` and upstream `flare-code`'s client channel limits.
+ * `@grpc/grpc-js` defaults the receive limit to 4 MiB, which rejects large
+ * `GetCapabilities`/tool-call payloads a Flare server may legally send.
+ */
+export const MAX_GRPC_MESSAGE_BYTES = 32 * 1024 * 1024;
+
+/**
  * The generated `ContinuationService` constructor, built on first use.
  *
  * `@grpc/proto-loader` (protobufjs) and its `loadSync` parse of `continuations.proto` are
@@ -70,8 +78,10 @@ export class FlareClient {
    * @param {string} [options.apiKey] literal bearer token.
    * @param {string} [options.apiKeyEnv] environment variable holding the bearer token.
    * @param {number} [options.timeoutMs] unary RPC deadline.
+   * @param {number} [options.maxMessageBytes] gRPC send/receive message ceiling.
+   * @param {boolean} [options.noAuth] when true, ignore `apiKey`/`apiKeyEnv` and never read the env.
    */
-  constructor({ baseURL, apiKey, apiKeyEnv, timeoutMs }) {
+  constructor({ baseURL, apiKey, apiKeyEnv, timeoutMs, maxMessageBytes, noAuth = false }) {
     const raw = /^[a-z][a-z0-9+.-]*:\/\//i.test(baseURL) ? baseURL : `http://${baseURL}`;
     let url;
     try {
@@ -86,9 +96,16 @@ export class FlareClient {
     this.baseURL = `${secure ? 'https' : 'http'}://${target}`;
     this.secure = secure;
     this.timeoutMs = timeoutMs;
-    this.apiKey = (typeof apiKey === 'string' && apiKey.length > 0
-      ? apiKey
-      : (typeof apiKeyEnv === 'string' ? process.env[apiKeyEnv] : undefined)) || undefined;
+    this.maxMessageBytes = Number.isFinite(maxMessageBytes) && maxMessageBytes > 0
+      ? Math.trunc(maxMessageBytes)
+      : MAX_GRPC_MESSAGE_BYTES;
+    // `noAuth` is the credential-free path used by untrusted discovery probes: it must
+    // suppress both a literal key and the `apiKeyEnv` environment fallback.
+    this.apiKey = noAuth === true
+      ? undefined
+      : ((typeof apiKey === 'string' && apiKey.length > 0
+        ? apiKey
+        : (typeof apiKeyEnv === 'string' ? process.env[apiKeyEnv] : undefined)) || undefined);
     /**
      * The grpc service stub, built on the first RPC ({@link ensureClient}): constructing it
      * parses `continuations.proto`, which a client that never makes a call does not need.
@@ -149,6 +166,10 @@ export class FlareClient {
     return new service(
       this.target,
       this.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
+      {
+        'grpc.max_receive_message_length': this.maxMessageBytes,
+        'grpc.max_send_message_length': this.maxMessageBytes,
+      },
     );
   }
 

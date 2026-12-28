@@ -783,20 +783,31 @@ function tcpReachable(url, timeoutMs, signal) {
  * (so an offline or filtered host is ranked unreachable without a gRPC channel),
  * then a short-lived `FlareClient` that is always closed.
  *
- * Discovery probes are credential-free on purpose: the candidate list comes from
- * unauthenticated mDNS responders, so `FLARE_API_KEY` / a literal `apiKey` must never
- * travel as a bearer token to a host the user has not chosen (H1).
+ * Credentials are passed only for trusted candidates (`currentUrl` or explicitly saved
+ * URLs, M3). A probe without credentials constructs its client with `noAuth: true`, so
+ * an untrusted mDNS-only candidate never receives `apiKey`, `apiKeyEnv`, or a
+ * `process.env.FLARE_API_KEY` fallback (H1).
  * @param {string} url candidate endpoint.
  * @param {object} [options] probe options.
  * @param {number} [options.timeoutMs] unary deadline.
  * @param {AbortSignal} [options.signal] cancel the probe.
+ * @param {string} [options.apiKey] configured literal bearer token (trusted URLs only).
+ * @param {string} [options.apiKeyEnv] env var name for the bearer token (trusted URLs only).
  */
-async function defaultProbeCapabilities(url, { timeoutMs, signal } = {}) {
+async function defaultProbeCapabilities(url, { timeoutMs, signal, apiKey, apiKeyEnv } = {}) {
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
   const reachable = await tcpReachable(new URL(url), Math.min(budget, TCP_PRECHECK_MAX_MS), signal);
   if (!reachable) throw new Error(`endpoint did not accept a TCP connection: ${url}`);
-  // No apiKey / apiKeyEnv: a discovery probe carries no credentials.
-  const client = new FlareClient({ baseURL: url, timeoutMs: budget });
+  const hasLiteralKey = typeof apiKey === 'string' && apiKey.length > 0;
+  const hasKeyEnv = typeof apiKeyEnv === 'string' && apiKeyEnv.length > 0;
+  const client = hasLiteralKey || hasKeyEnv
+    ? new FlareClient({
+      baseURL: url,
+      timeoutMs: budget,
+      ...(hasLiteralKey ? { apiKey } : {}),
+      ...(hasKeyEnv ? { apiKeyEnv } : {}),
+    })
+    : new FlareClient({ baseURL: url, timeoutMs: budget, noAuth: true });
   try {
     return await client.getCapabilities(signal);
   } finally {
@@ -848,7 +859,10 @@ async function mapWithConcurrency(items, limit, worker) {
 /**
  * Discover every Flare endpoint this machine can reach: mDNS-advertised
  * gateways, previously saved URLs and the current URL, deduplicated by
- * normalized URL and enriched by bounded, credential-free `GetCapabilities` probes.
+ * normalized URL and enriched by bounded `GetCapabilities` probes. Only the
+ * canonical `currentUrl` and explicitly saved URLs are trusted with the
+ * configured `apiKey`/`apiKeyEnv`; mDNS-only candidates are probed with no
+ * credentials at all (H1).
  *
  * `discoverMdns` and `probeCapabilities` are injectable for tests; the defaults
  * browse real mDNS and open a short-lived `FlareClient` per candidate. Returns
@@ -859,8 +873,10 @@ async function mapWithConcurrency(items, limit, worker) {
  * @param {number} [options.timeoutMs] mDNS browse window.
  * @param {number} [options.probeTimeoutMs] per-candidate capability probe deadline.
  * @param {AbortSignal} [options.signal] cancel discovery.
+ * @param {string} [options.apiKey] configured literal bearer token for trusted URLs.
+ * @param {string} [options.apiKeyEnv] env var name holding the bearer token for trusted URLs.
  * @param {(options: { timeoutMs: number, signal?: AbortSignal }) => any} [options.discoverMdns] injectable mDNS browse.
- * @param {(url: string, options: { timeoutMs: number, signal?: AbortSignal }) => Promise<any>} [options.probeCapabilities] injectable capability probe (never receives credentials).
+ * @param {(url: string, options: { timeoutMs: number, signal?: AbortSignal, apiKey?: string, apiKeyEnv?: string }) => Promise<any>} [options.probeCapabilities] injectable capability probe (credentials only for trusted URLs).
  * @returns {Promise<{ currentUrl: string, servers: any[] }>} ranked candidates.
  */
 export async function discoverServers({
@@ -871,6 +887,8 @@ export async function discoverServers({
   signal,
   discoverMdns,
   probeCapabilities,
+  apiKey,
+  apiKeyEnv,
 } = {}) {
   let mdnsServices = [];
   try {
@@ -888,6 +906,19 @@ export async function discoverServers({
       return undefined;
     }
   };
+
+  // Trusted URLs are the canonical current endpoint and explicitly saved endpoints.
+  // Malformed URLs (including embedded userinfo) fail normalization and are never trusted.
+  const normalizedCurrent = typeof currentUrl === 'string' && currentUrl.trim().length > 0
+    ? (normalizeOrUndefined(currentUrl) ?? '')
+    : '';
+  const trustedUrls = new Set();
+  if (normalizedCurrent.length > 0) trustedUrls.add(normalizedCurrent);
+  for (const entry of Array.isArray(saved) ? saved : []) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const normalized = normalizeOrUndefined(entry.url);
+    if (normalized !== undefined) trustedUrls.add(normalized);
+  }
 
   /** @type {Map<string, { url: string, name: string, current: boolean, saved: boolean, source: string, serverId: string, product: string, supportsContinuationsGrpc: boolean }>} */
   const byUrl = new Map();
@@ -960,20 +991,24 @@ export async function discoverServers({
       saved: true,
     });
   }
-  let normalizedCurrent = '';
-  if (typeof currentUrl === 'string' && currentUrl.trim().length > 0) {
-    normalizedCurrent = normalizeOrUndefined(currentUrl) ?? '';
-    if (normalizedCurrent.length > 0) merge(normalizedCurrent, { source: 'current', current: true });
-  }
+  if (normalizedCurrent.length > 0) merge(normalizedCurrent, { source: 'current', current: true });
 
   const probe = typeof probeCapabilities === 'function' ? probeCapabilities : defaultProbeCapabilities;
+  const probeAuth = {};
+  if (typeof apiKey === 'string' && apiKey.length > 0) probeAuth.apiKey = apiKey;
+  if (typeof apiKeyEnv === 'string' && apiKeyEnv.length > 0) probeAuth.apiKeyEnv = apiKeyEnv;
+  const hasProbeAuth = Object.keys(probeAuth).length > 0;
   const candidates = [...byUrl.values()];
   // Bounded fan-out: at most `MAX_PROBE_CONCURRENCY` probes are in flight at once.
   const ranked = await mapWithConcurrency(candidates, MAX_PROBE_CONCURRENCY, async (candidate) => {
     let capabilities;
     try {
-      // Discovery probes never carry credentials (H1): the responder is unvetted.
-      capabilities = await probe(candidate.url, { timeoutMs: probeTimeoutMs, signal });
+      // Trusted current/saved endpoints may authenticate (M3); mDNS-only candidates
+      // receive no credential configuration at all (H1).
+      const probeOptions = trustedUrls.has(candidate.url) && hasProbeAuth
+        ? { timeoutMs: probeTimeoutMs, signal, ...probeAuth }
+        : { timeoutMs: probeTimeoutMs, signal };
+      capabilities = await probe(candidate.url, probeOptions);
     } catch {
       capabilities = undefined;
     }

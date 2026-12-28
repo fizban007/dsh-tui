@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import grpc from '@grpc/grpc-js';
 import net from 'node:net';
 import {
   AI_GATEWAY_SERVICE_TYPE,
@@ -19,6 +20,7 @@ import { SafetyScreener, createWorkerAuthorizer } from '../src/safety.js';
 import { allowUnsafe, clearSessionState, pinContinuation } from '../src/state.js';
 import { apply as applyAgent } from '../agent.js';
 import { apply as applyFlare } from '../index.js';
+import { startContinuationServer } from './support/grpc-server.mjs';
 
 // ---------------------------------------------------------------------------
 // Synthetic DNS-SD packets
@@ -589,7 +591,7 @@ test('discoverServers merges mDNS, saved and the current URL and dedupes by norm
     ['http://127.0.0.1:8001', 'http://127.0.0.1:9000', 'http://192.168.1.20:8001'],
     'each distinct normalized endpoint is probed once',
   );
-  // Discovery probes carry no credentials at all (v0.4.1 H1): no apiKey/apiKeyEnv key.
+  // No credentials were configured, so no probe carries apiKey/apiKeyEnv (H1).
   assert.deepEqual(probeCalls[0].options, { timeoutMs: 750, signal: undefined });
   const byUrl = new Map(servers.map(server => [server.url, server]));
   assert.equal(byUrl.get('http://127.0.0.1:8001').current, true);
@@ -1059,31 +1061,166 @@ function replacementCleanup(adapter, realClient) {
 // v0.4.1 hardening: discovery trust model (H1, H3) and endpoint-switch races
 // ---------------------------------------------------------------------------
 
-test('discoverServers never forwards credentials to any discovery probe (H1)', async () => {
+test('discoverServers never forwards credentials to mDNS-only probes (H1)', async () => {
   const probeCalls = [];
+  const previous = process.env.FLARE_API_KEY;
+  process.env.FLARE_API_KEY = 'env-secret-token-12345';
+  try {
+    await discoverServers({
+      currentUrl: 'http://127.0.0.1:8001',
+      saved: [{ url: 'http://127.0.0.1:8002' }],
+      discoverMdns: async () => [mdnsService('lan', 'http://10.0.0.7:8001')],
+      probeCapabilities: async (url, options) => {
+        probeCalls.push({ url, options });
+        return CAPS;
+      },
+      apiKey: 'literal-secret-key',
+      apiKeyEnv: 'FLARE_API_KEY',
+    });
+  } finally {
+    if (previous === undefined) delete process.env.FLARE_API_KEY;
+    else process.env.FLARE_API_KEY = previous;
+  }
+  assert.equal(probeCalls.length, 3);
+  const mdns = probeCalls.find(call => call.url === 'http://10.0.0.7:8001');
+  assert.deepEqual(Object.keys(mdns.options).sort(), ['signal', 'timeoutMs']);
+  assert.equal(mdns.options.apiKey, undefined);
+  assert.equal(mdns.options.apiKeyEnv, undefined);
+  assert.ok(!JSON.stringify(mdns).includes('literal-secret-key'));
+  assert.ok(!JSON.stringify(mdns).includes('env-secret-token-12345'));
+  // Trusted current/saved probes do receive the active credentials (M3).
+  for (const url of ['http://127.0.0.1:8001', 'http://127.0.0.1:8002']) {
+    const trusted = probeCalls.find(call => call.url === url);
+    assert.deepEqual(trusted.options, {
+      timeoutMs: 1500,
+      signal: undefined,
+      apiKey: 'literal-secret-key',
+      apiKeyEnv: 'FLARE_API_KEY',
+    });
+  }
+});
+
+test('discoverServers authenticates trusted current and saved URLs only, canonicalizing and rejecting malformed entries (M3/H1)', async () => {
+  const calls = [];
+  const envCalls = new Map();
+  const previous = process.env.FLARE_API_KEY;
+  process.env.FLARE_API_KEY = 'env-secret-token-12345';
+  try {
+    const { servers } = await discoverServers({
+      currentUrl: 'HTTP://127.0.0.1:8001/',
+      saved: [
+        { url: '127.0.0.1:8002/', name: 'saved-lab' },
+        { url: 'http://alice:s3cr3t-token@127.0.0.1:9000' },
+        { url: 'ftp://127.0.0.1:9001' },
+        { url: 'https://127.0.0.1:8002' },
+      ],
+      discoverMdns: async () => [
+        mdnsService('lan', 'http://10.0.0.7:8001'),
+        mdnsService('saved-alias', 'http://127.0.0.1:8002'),
+        mdnsService('malformed-saved-host', 'http://127.0.0.1:9000'),
+      ],
+      probeCapabilities: async (url, options) => {
+        calls.push({ url, options });
+        if (url === 'http://10.0.0.7:8001' || url === 'http://127.0.0.1:9000') {
+          throw new Error(`unreachable with literal-secret-key for ${url}`);
+        }
+        return { ...CAPS, model_id: `model-${url}` };
+      },
+      apiKey: 'literal-secret-key',
+      probeTimeoutMs: 500,
+    });
+
+    const trustedUrls = new Set([
+      'http://127.0.0.1:8001',
+      'http://127.0.0.1:8002',
+      'https://127.0.0.1:8002',
+    ]);
+    const byUrl = new Map(servers.map(server => [server.url, server]));
+    assert.deepEqual(new Set(calls.map(call => call.url)), new Set([
+      ...trustedUrls,
+      'http://10.0.0.7:8001',
+      'http://127.0.0.1:9000',
+    ]));
+    for (const call of calls) {
+      if (trustedUrls.has(call.url)) {
+        assert.deepEqual(call.options, {
+          timeoutMs: 500,
+          signal: undefined,
+          apiKey: 'literal-secret-key',
+        }, `${call.url} is trusted and probes with configured credentials`);
+        const row = byUrl.get(call.url);
+        assert.equal(row.reachable, true);
+        assert.equal(row.modelId, `model-${call.url}`, 'trusted probe returns model metadata');
+        assert.equal(row.maxModelLen, 1048576);
+        assert.equal(row.maxConcurrency, 4);
+        assert.equal(row.supportsVision, true);
+        assert.equal(row.strictTools, true);
+      } else {
+        assert.deepEqual(call.options, { timeoutMs: 500, signal: undefined }, `${call.url} is untrusted and stays credential-free`);
+        const row = byUrl.get(call.url);
+        assert.equal(row.reachable, false);
+        assert.equal(row.modelId, '');
+      }
+    }
+    assert.equal(byUrl.get('http://127.0.0.1:8002').name, 'saved-lab', 'mDNS alias merges into the trusted saved candidate');
+    assert.ok(!JSON.stringify(servers).includes('literal-secret-key'));
+    assert.ok(!JSON.stringify(servers).includes('env-secret-token-12345'));
+    assert.ok(!JSON.stringify(servers).includes('s3cr3t-token'));
+
+    // apiKeyEnv alone is passed only to trusted candidates too.
+    await discoverServers({
+      currentUrl: 'http://127.0.0.1:8010',
+      discoverMdns: async () => [mdnsService('lan', 'http://10.0.0.8:8010')],
+      probeCapabilities: async (url, options) => {
+        envCalls.set(url, options);
+        return CAPS;
+      },
+      apiKeyEnv: 'FLARE_API_KEY',
+    });
+    assert.deepEqual(envCalls.get('http://127.0.0.1:8010'), {
+      timeoutMs: 1500,
+      signal: undefined,
+      apiKeyEnv: 'FLARE_API_KEY',
+    });
+    assert.deepEqual(envCalls.get('http://10.0.0.8:8010'), { timeoutMs: 1500, signal: undefined });
+  } finally {
+    if (previous === undefined) delete process.env.FLARE_API_KEY;
+    else process.env.FLARE_API_KEY = previous;
+  }
+});
+
+test('trusted URL matching canonicalizes protocol, host, default port and trailing slash (M3)', async () => {
+  const seen = new Map();
   await discoverServers({
-    currentUrl: 'http://127.0.0.1:8001',
-    saved: [{ url: 'http://127.0.0.1:8002' }],
-    discoverMdns: async () => [mdnsService('lan', 'http://10.0.0.7:8001')],
+    currentUrl: 'HTTP://Example.COM:80/',
+    saved: [
+      { url: 'HTTPS://GPU.LAN:443/' },
+      { url: 'http://alice:s3cr3t-token@10.0.0.5:8001' },
+    ],
+    discoverMdns: async () => [
+      mdnsService('host-case', 'http://example.com:80'),
+      mdnsService('saved-case', 'https://gpu.lan:443'),
+      mdnsService('malformed-saved', 'http://10.0.0.5:8001'),
+    ],
     probeCapabilities: async (url, options) => {
-      probeCalls.push({ url, options });
+      seen.set(url, options);
       return CAPS;
     },
-    // Even a caller still handing over credentials (the pre-hardening API) must not
-    // get them onto an unvetted LAN responder through a probe.
     apiKey: 'literal-secret-key',
     apiKeyEnv: 'FLARE_API_KEY',
   });
-  assert.equal(probeCalls.length, 3);
-  for (const { options } of probeCalls) {
-    assert.deepEqual(Object.keys(options).sort(), ['signal', 'timeoutMs']);
-    assert.equal(options.apiKey, undefined);
-    assert.equal(options.apiKeyEnv, undefined);
+  for (const url of ['http://example.com', 'https://gpu.lan']) {
+    assert.deepEqual(seen.get(url), {
+      timeoutMs: 1500,
+      signal: undefined,
+      apiKey: 'literal-secret-key',
+      apiKeyEnv: 'FLARE_API_KEY',
+    }, `${url} canonicalizes to the trusted current/saved URL`);
   }
-  assert.ok(!JSON.stringify(probeCalls).includes('literal-secret-key'));
+  assert.deepEqual(seen.get('http://10.0.0.5:8001'), { timeoutMs: 1500, signal: undefined });
 });
 
-test('the flare service probes discovery without the configured API key and exposes configuredBaseURL (H1/H2)', async () => {
+test('the flare service passes active credentials to trusted discovery probes only and exposes configuredBaseURL (M3/H1/H2)', async () => {
   const provided = {};
   const ctx = {
     provide(name, value) { provided[name] = value; },
@@ -1091,6 +1228,8 @@ test('the flare service probes discovery without the configured API key and expo
     llm: { registerAdapter: () => () => {} },
     get(name) { return name === 'flare' ? provided.flare : undefined; },
   };
+  const previous = process.env.FLARE_API_KEY;
+  process.env.FLARE_API_KEY = 'env-secret-token-12345';
   applyFlare(ctx, {
     provider: 'flare',
     baseURL: 'http://127.0.0.1:8001',
@@ -1107,22 +1246,121 @@ test('the flare service probes discovery without the configured API key and expo
   try {
     assert.equal(adapter.configuredBaseURL, 'http://127.0.0.1:8001');
     assert.equal(service.configuredBaseURL, 'http://127.0.0.1:8001');
-    const seen = [];
+    const seen = new Map();
     const discovered = await service.discoverServers({
-      discoverMdns: async () => [],
+      discoverMdns: async () => [mdnsService('lan', 'http://10.0.0.9:8001')],
       probeCapabilities: async (url, options) => {
-        seen.push(options);
+        seen.set(url, options);
         return SWITCH_CAPS;
       },
       probeTimeoutMs: 25,
     });
     assert.equal(discovered.currentUrl, 'http://127.0.0.1:8001');
-    assert.equal(discovered.servers.length, 1);
-    assert.equal(seen.length, 1);
-    assert.deepEqual(seen[0], { timeoutMs: 25, signal: undefined });
-    assert.ok(!JSON.stringify(seen).includes('literal-secret-key'));
+    assert.equal(discovered.servers.length, 2);
+    assert.deepEqual(seen.get('http://127.0.0.1:8001'), {
+      timeoutMs: 25,
+      signal: undefined,
+      apiKey: 'literal-secret-key',
+      apiKeyEnv: 'FLARE_API_KEY',
+    });
+    assert.deepEqual(seen.get('http://10.0.0.9:8001'), { timeoutMs: 25, signal: undefined });
+    assert.ok(!JSON.stringify(discovered).includes('literal-secret-key'));
+    assert.ok(!JSON.stringify(discovered).includes('env-secret-token-12345'));
+    assert.ok(!JSON.stringify(seen.get('http://10.0.0.9:8001')).includes('literal-secret-key'));
+    assert.ok(!JSON.stringify(seen.get('http://10.0.0.9:8001')).includes('env-secret-token-12345'));
+    assert.ok(!JSON.stringify(seen.get('http://10.0.0.9:8001')).includes('FLARE_API_KEY'));
   } finally {
+    if (previous === undefined) delete process.env.FLARE_API_KEY;
+    else process.env.FLARE_API_KEY = previous;
     replacementCleanup(adapter, realClient);
+  }
+});
+
+/** One auth-requiring `GetCapabilities` handler that records the metadata it receives. */
+function authCapabilitiesHandler({ expectedKey, modelId, seen }) {
+  return (call, callback) => {
+    const authorization = call.metadata.get('authorization').map(value => String(value));
+    const xApiKey = call.metadata.get('x-api-key').map(value => String(value));
+    seen.push({ authorization, xApiKey });
+    if (!authorization.includes(`Bearer ${expectedKey}`)) {
+      callback({ code: grpc.status.UNAUTHENTICATED, details: 'missing or invalid API key' });
+      return;
+    }
+    callback(null, {
+      model_id: modelId,
+      served_names: [modelId],
+      max_model_len: 1_048_576,
+      max_concurrency: 4,
+      supports_vision: true,
+      strict_tools: true,
+      speculative_grammar_delivery: true,
+    });
+  };
+}
+
+test('trusted current and saved discovery probes authenticate against an auth-requiring gRPC server while mDNS-only stays credential-free (M3/H1)', async () => {
+  const previous = process.env.FLARE_API_KEY;
+  process.env.FLARE_API_KEY = 'env-secret-token-12345';
+  const currentSeen = [];
+  const savedSeen = [];
+  const mdnsSeen = [];
+  const current = await startContinuationServer({
+    getCapabilities: authCapabilitiesHandler({
+      expectedKey: 'env-secret-token-12345',
+      modelId: 'flare/trusted-current',
+      seen: currentSeen,
+    }),
+  });
+  const saved = await startContinuationServer({
+    getCapabilities: authCapabilitiesHandler({
+      expectedKey: 'env-secret-token-12345',
+      modelId: 'flare/trusted-saved',
+      seen: savedSeen,
+    }),
+  });
+  const untrusted = await startContinuationServer({
+    getCapabilities: authCapabilitiesHandler({
+      expectedKey: 'env-secret-token-12345',
+      modelId: 'flare/untrusted-mdns',
+      seen: mdnsSeen,
+    }),
+  });
+  try {
+    const { servers } = await discoverServers({
+      currentUrl: `${current.url}/`,
+      saved: [{ url: `${saved.url.replace('http://', '')}/`, name: 'saved-lab' }],
+      discoverMdns: async () => [mdnsService('lan-only', untrusted.url)],
+      apiKeyEnv: 'FLARE_API_KEY',
+      probeTimeoutMs: 2000,
+    });
+    const byUrl = new Map(servers.map(server => [server.url, server]));
+    for (const entry of [
+      { server: current, modelId: 'flare/trusted-current', seen: currentSeen },
+      { server: saved, modelId: 'flare/trusted-saved', seen: savedSeen },
+    ]) {
+      const row = byUrl.get(entry.server.url);
+      assert.equal(row.reachable, true);
+      assert.equal(row.modelId, entry.modelId);
+      assert.deepEqual(row.servedNames, [entry.modelId]);
+      assert.equal(row.maxModelLen, 1_048_576);
+      assert.equal(row.maxConcurrency, 4);
+      assert.equal(row.supportsVision, true);
+      assert.equal(row.strictTools, true);
+      assert.equal(entry.seen.length, 1);
+      assert.deepEqual(entry.seen[0].authorization, ['Bearer env-secret-token-12345']);
+      assert.deepEqual(entry.seen[0].xApiKey, []);
+    }
+    const mdnsRow = byUrl.get(untrusted.url);
+    assert.equal(mdnsRow.reachable, false, 'an auth-requiring mDNS-only server is unreachable without credentials');
+    assert.equal(mdnsRow.modelId, '');
+    assert.equal(mdnsSeen.length, 1);
+    assert.deepEqual(mdnsSeen[0].authorization, [], 'mDNS-only probe never receives Authorization');
+    assert.deepEqual(mdnsSeen[0].xApiKey, [], 'mDNS-only probe never receives x-api-key');
+    assert.ok(!JSON.stringify(servers).includes('env-secret-token-12345'));
+  } finally {
+    if (previous === undefined) delete process.env.FLARE_API_KEY;
+    else process.env.FLARE_API_KEY = previous;
+    await Promise.all([current.close(), saved.close(), untrusted.close()]);
   }
 });
 

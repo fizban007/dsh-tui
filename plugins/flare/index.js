@@ -150,10 +150,12 @@ export function apply(ctx, config) {
      * `{ currentUrl, configuredBaseUrl, servers }`; never throws on an unreachable network.
      */
     async discoverServers(options = {}) {
-      // Discovery probes are credential-free on purpose (H1): the candidate list comes
-      // from unauthenticated mDNS responders, so `apiKey`/`apiKeyEnv` are never passed.
+      // Trusted discovery candidates (`currentUrl` and explicitly saved URLs) probe with
+      // the active config's credentials (M3); mDNS-only candidates stay credential-free (H1).
       const discovered = await discoverFlareServers({
         currentUrl: adapter.client.baseURL,
+        ...(typeof config.apiKey === 'string' && config.apiKey.length > 0 ? { apiKey: config.apiKey } : {}),
+        ...(typeof config.apiKeyEnv === 'string' && config.apiKeyEnv.length > 0 ? { apiKeyEnv: config.apiKeyEnv } : {}),
         ...(options?.saved === undefined ? {} : { saved: options.saved }),
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
         ...(options?.probeTimeoutMs === undefined ? {} : { probeTimeoutMs: options.probeTimeoutMs }),

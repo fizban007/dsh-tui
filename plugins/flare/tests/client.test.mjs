@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { FlareClient } from '../src/client.js';
+import { FlareClient, MAX_GRPC_MESSAGE_BYTES } from '../src/client.js';
+import { startContinuationServer } from './support/grpc-server.mjs';
 
 /**
  * A fake bidirectional Append stream: an EventEmitter with the write/end/cancel surface
@@ -262,4 +263,99 @@ test('the proto loader is imported lazily, not at module load', () => {
   assert.doesNotMatch(source, /^\s*import\s+protoLoader\s+from\s+['"]@grpc\/proto-loader['"]/m);
   assert.doesNotMatch(source, /^\s*import\s+.*\sfrom\s+['"]@grpc\/proto-loader['"]/m);
   assert.match(source, /await import\(['"]@grpc\/proto-loader['"]\)/);
+});
+
+test('FlareClient builds channels with 32 MiB gRPC send/receive message limits (M2)', () => {
+  assert.equal(MAX_GRPC_MESSAGE_BYTES, 32 * 1024 * 1024);
+  const created = [];
+  class FakeService {
+    constructor(target, credentials, options) {
+      created.push({ target, credentials, options });
+    }
+  }
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.buildChannel(FakeService);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].target, '127.0.0.1:8001');
+  assert.deepEqual(created[0].options, {
+    'grpc.max_receive_message_length': MAX_GRPC_MESSAGE_BYTES,
+    'grpc.max_send_message_length': MAX_GRPC_MESSAGE_BYTES,
+  });
+
+  // An explicit ceiling stays supported and reaches the channel constructor unchanged.
+  const custom = new FlareClient({ baseURL: 'http://127.0.0.1:8001', maxMessageBytes: 5 * 1024 * 1024 });
+  custom.buildChannel(FakeService);
+  assert.deepEqual(created[1].options, {
+    'grpc.max_receive_message_length': 5 * 1024 * 1024,
+    'grpc.max_send_message_length': 5 * 1024 * 1024,
+  });
+});
+
+test('a loopback gRPC response larger than the 4 MiB grpc-js default succeeds end-to-end (M2)', async () => {
+  // Five served names of just over 1 MiB each: well past grpc-js's 4 MiB default receive
+  // ceiling, and under the 32 MiB ceiling the client now configures.
+  const servedNames = Array.from(
+    { length: 5 },
+    (_, index) => `model-${index}:${'x'.repeat((1024 * 1024) + 17)}`,
+  );
+  const payloadBytes = servedNames.reduce((sum, value) => sum + Buffer.byteLength(value, 'utf8'), 0);
+  assert.ok(payloadBytes > 4 * 1024 * 1024, `payload must exceed the grpc-js 4 MiB default (got ${payloadBytes})`);
+
+  const server = await startContinuationServer({
+    getCapabilities(_call, callback) {
+      callback(null, { model_id: 'flare/big', served_names: servedNames, max_model_len: 1_048_576 });
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+  const limited = new FlareClient({ baseURL: server.url, timeoutMs: 5000, maxMessageBytes: 4 * 1024 * 1024 });
+  try {
+    const capabilities = await client.getCapabilities();
+    assert.equal(capabilities.model_id, 'flare/big');
+    assert.equal(capabilities.served_names.length, 5);
+    assert.equal(
+      capabilities.served_names.reduce((sum, value) => sum + Buffer.byteLength(value, 'utf8'), 0),
+      payloadBytes,
+    );
+
+    // The same server response really does trip grpc-js's 4 MiB default: proving the
+    // channel option above is what lets the 5 MiB payload through.
+    await assert.rejects(
+      () => limited.getCapabilities(),
+      (error) => error?.code === 'TRANSPORT' && error?.cause?.code === 8,
+    );
+  } finally {
+    client.close();
+    limited.close();
+    await server.close();
+  }
+});
+
+test('noAuth suppresses both a literal key and the apiKeyEnv environment fallback (H1)', () => {
+  const previous = process.env.FLARE_API_KEY;
+  process.env.FLARE_API_KEY = 'env-secret-token-12345';
+  try {
+    const normal = new FlareClient({ baseURL: 'http://127.0.0.1:8001', apiKeyEnv: 'FLARE_API_KEY' });
+    assert.equal(normal.apiKey, 'env-secret-token-12345');
+    assert.deepEqual(normal.metadata().get('authorization'), ['Bearer env-secret-token-12345']);
+
+    const envShielded = new FlareClient({
+      baseURL: 'http://127.0.0.1:8001',
+      apiKeyEnv: 'FLARE_API_KEY',
+      noAuth: true,
+    });
+    assert.equal(envShielded.apiKey, undefined);
+    assert.deepEqual(envShielded.metadata().get('authorization'), []);
+
+    const literalShielded = new FlareClient({
+      baseURL: 'http://127.0.0.1:8001',
+      apiKey: 'literal-secret-key',
+      apiKeyEnv: 'FLARE_API_KEY',
+      noAuth: true,
+    });
+    assert.equal(literalShielded.apiKey, undefined);
+    assert.deepEqual(literalShielded.metadata().get('authorization'), []);
+  } finally {
+    if (previous === undefined) delete process.env.FLARE_API_KEY;
+    else process.env.FLARE_API_KEY = previous;
+  }
 });
