@@ -44,6 +44,7 @@ import {
   BRIDGE_METHODS,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_STREAM_NOTIFICATION,
+  BRIDGE_TIMELINE_NOTIFICATION,
 } from '../core/bridge-contract.js'
 
 /**
@@ -60,6 +61,7 @@ export const NOTIFICATIONS = [
   'dsh-tui/worker-progress',
   'dsh-tui/trunk-progress',
   'dsh-tui/subagent-progress',
+  BRIDGE_TIMELINE_NOTIFICATION,
   BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION,
 ] as const
 
@@ -89,6 +91,7 @@ export type BridgeServiceName =
   | 'loader'
   | 'pluginManager'
   | 'pluginManagerBundles'
+  | 'timeline'
 
 /** Which optional profile services the attached profile has mounted. */
 export interface BridgeServiceAvailability {
@@ -185,6 +188,12 @@ export interface BridgeServiceAvailability {
    * can be listed and toggled alongside plugins.
    */
   pluginManagerBundles?: boolean
+  /**
+   * The profile mounts `@deepseek-ai/dsh-timeline`: its `timeline` service exposes
+   * `stateOf` and `sessionProjections` exposes `getProjections`, so the bridge can read
+   * the validated `timeline` projection and relay its compact live summary.
+   */
+  timeline?: boolean
 }
 
 /** One advertised entry and the services it needs (if any). */
@@ -272,6 +281,10 @@ const METHODS: readonly MethodEntry[] = [
   { method: BRIDGE_METHODS.dstSubagentCancel, needs: 'subagentCancel' },
   { method: BRIDGE_METHODS.dstJobs, needs: 'jobs' },
   { method: BRIDGE_METHODS.dstJobKill, needs: 'jobKill' },
+  // Read-only `timeline` projection snapshot; gated on the mounted dsh-timeline service
+  // plus the session projection registry. The explicit `['timeline']` key is required
+  // because Timeline declares `summary: false`.
+  { method: BRIDGE_METHODS.timelineState, needs: 'timeline' },
   { method: 'flare/allow-session', needs: 'flare' },
   // The Flare side-question verbs are served by the Flare agent plugin mounted on the
   // provider service (`flare.runBtw` / `flare.cancelBtw`): a provider-only profile (no
@@ -313,6 +326,9 @@ const NOTIFICATION_ENTRIES: readonly NotificationEntry[] = [
   { channel: 'dsh-tui/worker-progress', needs: 'flare' },
   { channel: 'dsh-tui/trunk-progress', needs: 'flare' },
   { channel: 'dsh-tui/subagent-progress', needs: 'subagents' },
+  // Compact timeline summary updates from the `timeline` session projection, emitted
+  // only while the optional dsh-timeline plugin is mounted.
+  { channel: BRIDGE_TIMELINE_NOTIFICATION, needs: 'timeline' },
   // The live capability refresh rides plugin-manager mutations / config reloads; a
   // profile without the manager has nothing to mutate but may still announce reloads.
   { channel: BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION, needs: 'pluginManager' },
@@ -428,6 +444,7 @@ export function bridgeCapabilities(
 /** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
 export type BridgeServiceLookup = (
   name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry' | 'compaction'
+    | 'sessionProjections' | 'timeline'
     | 'loader' | 'pluginManager' | 'hmr'
 ) => unknown
 
@@ -566,6 +583,8 @@ export function probeServiceAvailability(
   const tools = serviceOf('tools')
   const loader = serviceOf('loader')
   const pluginManager = serviceOf('pluginManager')
+  const timeline = serviceOf('timeline')
+  const sessionProjections = serviceOf('sessionProjections')
   return {
     sessionData: sessionData !== undefined && hasFunction(sessionData, 'open'),
     permissionPresets: permissionPresets !== undefined && hasFunction(permissionPresets, 'catalog'),
@@ -595,5 +614,6 @@ export function probeServiceAvailability(
     loader: typeof (loader as { entries?: unknown } | undefined | null)?.entries === 'function',
     pluginManager: hasFunction(pluginManager, 'listPlugins') && hasFunction(pluginManager, 'setPluginEnabled'),
     pluginManagerBundles: hasFunction(pluginManager, 'listBundles') && hasFunction(pluginManager, 'setBundleEnabled'),
+    timeline: hasFunction(timeline, 'stateOf') && hasFunction(sessionProjections, 'getProjections'),
   }
 }

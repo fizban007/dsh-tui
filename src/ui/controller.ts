@@ -998,7 +998,6 @@ export class SessionController {
       : undefined
 
     const oldMethods = this.state.bridgeMethods
-    const oldSkills = oldMethods.includes('dst/skills')
     const patch: Partial<SessionState> = {}
     let methodsChanged = false
     if (methods !== undefined) {
@@ -1021,8 +1020,10 @@ export class SessionController {
     if (nativeCommands !== undefined) this.nativeCommands = nativeCommands
     if (Object.keys(patch).length > 0) this.set(patch)
 
-    const newSkills = effectiveMethods.includes('dst/skills')
-    if (methodsChanged && (newSkills || oldSkills)) this.notifyProfileSessionReady()
+    // A capability change can alter what the active profile owns (its dynamic commands
+    // or optional session-scoped features appearing/disappearing live via /plugins HMR):
+    // let the profile refresh or clear its session state.
+    if (methodsChanged) this.notifyProfileSessionReady()
   }
 
   /**
@@ -4573,6 +4574,7 @@ export class SessionController {
           ...(diffs === undefined ? {} : { diffs }),
           ...(startedAt === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
           ...(errorText === undefined ? {} : { errorText }),
+          ...(data.meta === undefined ? {} : { meta: data.meta }),
         })
         break
       }

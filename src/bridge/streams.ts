@@ -16,6 +16,8 @@
  */
 import { hasSubagentsService, subscribeSubagentProgress } from './dst.js'
 import { subscribeTrunkProgress, subscribeWorkerProgress } from './flare.js'
+import { BRIDGE_TIMELINE_NOTIFICATION } from '../core/bridge-contract.js'
+import { summarizeTimelineView } from './timeline.js'
 
 /** What the optional-stream wiring needs from the bridge. */
 export interface OptionalStreamsHost {
@@ -38,7 +40,7 @@ export interface OptionalStreams {
   /** Detach every subscription and forget them, so a later `wire()` starts clean. */
   dispose(): void
   /** Which optional streams are attached right now (diagnostics/tests). */
-  wired(): { flare: boolean; subagents: boolean }
+  wired(): { flare: boolean; subagents: boolean; timeline: boolean }
   /** How many subscriptions are live (diagnostics/tests). */
   subscriptions(): number
 }
@@ -53,6 +55,9 @@ export function createOptionalStreams(host: OptionalStreamsHost): OptionalStream
   const { ctx, serviceOf, notify } = host
   let wiredFlare = false
   let wiredSubagents = false
+  let wiredTimeline = false
+  let timelineStop: (() => void) | undefined
+  let timelineProjections: any
   const disposers: Array<() => void> = []
 
   const wire = (): void => {
@@ -84,10 +89,49 @@ export function createOptionalStreams(host: OptionalStreamsHost): OptionalStream
         wiredSubagents = true
       }
     }
+    // The optional dsh-timeline plugin's `timeline` projection summary stream. Subscribe
+    // only while the `timeline` service is mounted, and detach when it unloads (HMR):
+    // `wire()` runs on every `internal/service` event, including service removal.
+    const timeline = serviceOf(ctx, 'timeline')
+    const projections = serviceOf(ctx, 'sessionProjections')
+    if (timeline === undefined || projections === undefined || typeof projections.onChanged !== 'function') {
+      if (wiredTimeline) stopTimeline()
+    } else if (wiredTimeline && timelineProjections === projections) {
+      // Already attached to this projection registry.
+    } else {
+      if (wiredTimeline) stopTimeline()
+      try {
+        const stop = projections.onChanged((session: any, key: string, value: unknown, seq: number) => {
+          if (key !== 'timeline') return
+          const sessionId = typeof session?.id === 'string' ? session.id : ''
+          if (sessionId.length === 0) return
+          try {
+            notify(BRIDGE_TIMELINE_NOTIFICATION, {
+              sessionId,
+              ...summarizeTimelineView(value, seq),
+            })
+          } catch { /* a listener failure never breaks the projection drive */ }
+        })
+        timelineStop = typeof stop === 'function' ? stop : undefined
+        timelineProjections = projections
+        wiredTimeline = true
+      } catch { /* a projection registry without an active effect leaves the channel unwired */ }
+    }
+  }
+
+  const stopTimeline = (): void => {
+    const stop = timelineStop
+    timelineStop = undefined
+    timelineProjections = undefined
+    wiredTimeline = false
+    if (stop !== undefined) {
+      try { stop() } catch { /* already detached */ }
+    }
   }
 
   const dispose = (): void => {
     // Detach every subscription this wiring made and allow a later wire() to rebuild.
+    stopTimeline()
     for (const stop of disposers.splice(0)) {
       try { stop() } catch { /* already detached */ }
     }
@@ -98,7 +142,7 @@ export function createOptionalStreams(host: OptionalStreamsHost): OptionalStream
   return {
     wire,
     dispose,
-    wired: () => ({ flare: wiredFlare, subagents: wiredSubagents }),
-    subscriptions: () => disposers.length,
+    wired: () => ({ flare: wiredFlare, subagents: wiredSubagents, timeline: wiredTimeline }),
+    subscriptions: () => disposers.length + (wiredTimeline ? 1 : 0),
   }
 }

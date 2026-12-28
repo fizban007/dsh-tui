@@ -11,7 +11,7 @@ import { parseUiControlRequest } from '../core/ui-control.js'
 import type { PluginMutationResult, PluginsListResult } from '../bridge/plugins.js'
 import {
   PLUGIN_PICKER_VALUES, PLUGIN_RESTART_REMINDER, nextPluginSortMode, parsePluginPickerValue,
-  pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginFailureHint, pluginLockedHint,
+  isBundleAvailable, pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginFailureHint, pluginLockedHint,
   pluginMutationHint, pluginNotInstalledHint, pluginPickerRows, pluginPickerValueForPlugin,
   pluginReconnectNotice, pluginReadOnlyHint, pluginSortLabel, pluginsPickerSubtitle, sanitizePluginText,
   type PluginHint, type PluginSortMode,
@@ -2781,7 +2781,7 @@ export function App({
           setPluginsPickerHint({ text: 'Bundle is no longer listed', tone: 'warn' })
           return
         }
-        if (bundle.installed !== true) {
+        if (!isBundleAvailable(bundle)) {
           setPluginsPickerHint({ text: pluginNotInstalledHint(bundle.name), tone: 'dim' })
           return
         }

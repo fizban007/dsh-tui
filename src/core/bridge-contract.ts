@@ -33,6 +33,14 @@ export const BRIDGE_STREAM_NOTIFICATION = 'dsh-tui/stream'
 export const BRIDGE_CAPABILITIES_CHANGED_NOTIFICATION = 'dsh-tui/capabilities-changed'
 
 /**
+ * Live read-only timeline summary stream: emitted by the bridge from the `timeline`
+ * session projection when the optional `@deepseek-ai/dsh-timeline` plugin is mounted.
+ * Each payload carries `{ sessionId, seq, ...TimelineSummary }`; the TUI updates its
+ * compact progress strip and timeline tool cards without replaying raw tree records.
+ */
+export const BRIDGE_TIMELINE_NOTIFICATION = 'dsh-tui/timeline'
+
+/**
  * The generic reverse-RPC method a bridge uses to ask the attached interactive TUI for
  * status or to insert text into its composer. The bridge only offers its `tuiControl`
  * Cordis service to clients that opt in with `capabilities.uiControl: true` during
@@ -155,6 +163,8 @@ export const BRIDGE_METHODS = {
   dstJobs: 'dst/jobs',
   /** Request cancellation of one background job through the host's job registry. */
   dstJobKill: 'dst/job-kill',
+  /** Read the validated session `timeline` projection (summary or full snapshot). */
+  timelineState: 'timeline/state',
 } as const
 
 /** One core bridge verb name. */

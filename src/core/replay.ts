@@ -443,6 +443,7 @@ export function replayEvents(
           ...(diffs === undefined ? {} : { diffs }),
           ...(startedAt === undefined || time === undefined ? {} : { durationMs: Math.max(0, time - startedAt) }),
           ...(errorText === undefined ? {} : { errorText }),
+          ...(data.meta === undefined ? {} : { meta: data.meta }),
         })
         break
       }

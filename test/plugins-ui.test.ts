@@ -16,7 +16,7 @@ import { PALETTES } from '../src/ui/theme.js'
 import {
   PLUGIN_PICKER_VALUES, PLUGIN_RECONNECT_NEW_NOTICE, PLUGIN_RECONNECT_RESUMED_NOTICE,
   PLUGIN_RESTART_REMINDER, PLUGIN_SORT_MODES, PLUGIN_SYMBOL_LEGEND,
-  filterPluginPickerRows, isOfficialBundle, isOfficialPlugin, nextPluginSortMode,
+  filterPluginPickerRows, isBundleAvailable, isOfficialBundle, isOfficialPlugin, nextPluginSortMode,
   parsePluginPickerValue, pluginBundleStatusBadge, pluginSortLabel,
   pluginBusyHint, pluginDisableConfirm, pluginDisplayId, pluginEnabledHint, pluginFailureHint,
   pluginLockedHint, pluginMutationHint, pluginNotInstalledHint, pluginOverriddenHint,
@@ -432,11 +432,67 @@ describe('plugins-ui row formatting and grouping', () => {
     expect(pluginBundleStatusBadge({ enabled: true, installed: true, error: undefined })).toBe('[●]')
     expect(pluginBundleStatusBadge({ enabled: false, installed: true, error: undefined })).toBe('[○]')
     expect(pluginBundleStatusBadge({ enabled: false, installed: false, error: undefined })).toBe('[↗]')
+    expect(pluginBundleStatusBadge({
+      enabled: false, installed: false, availability: 'installation', error: undefined,
+    })).toBe('[○]')
+    expect(pluginBundleStatusBadge({
+      enabled: true, installed: false, availability: 'installation', error: undefined,
+    })).toBe('[●]')
+    expect(pluginBundleStatusBadge({
+      enabled: false, installed: false, availability: 'on-demand', error: undefined,
+    })).toBe('[↗]')
+    expect(isBundleAvailable({ installed: true, availability: 'profile' })).toBe(true)
+    expect(isBundleAvailable({ installed: false, availability: 'installation' })).toBe(true)
+    expect(isBundleAvailable({ installed: false, availability: 'on-demand' })).toBe(false)
+    expect(isBundleAvailable({ installed: false, availability: 'missing' })).toBe(false)
     expect(pluginBundleStatusBadge({ enabled: true, installed: true, error: 'x' })).toBe('[!]')
     expect(pluginSourceBadge('profile')).toBe('[profile]')
     expect(pluginSourceBadge('overlay')).toBe('[profile]')
     expect(pluginSourceBadge('@deepseek-ai/dsh-base')).toBe('[bundle]')
     expect(pluginSourceBadge(undefined)).toBeUndefined()
+  })
+
+  it('treats installation-shipped optional bundles as available rows without "not installed" noise', () => {
+    const list = sampleList({
+      bundles: [
+        bundle({
+          name: '@deepseek-ai/dsh-shipped',
+          installed: false,
+          availability: 'installation',
+          enabled: false,
+          tier: 'optional',
+          readOnlyReason: undefined,
+          rowIds: [],
+        }),
+        bundle({
+          name: '@deepseek-ai/dsh-on-demand',
+          installed: false,
+          availability: 'on-demand',
+          enabled: false,
+          tier: 'optional',
+          readOnlyReason: undefined,
+          rowIds: [],
+        }),
+      ],
+    })
+    const rows = pluginPickerRows(list)
+    const shipped = rows.find(row => row.value === pluginPickerValueForBundle('@deepseek-ai/dsh-shipped'))
+    expect(shipped?.label.startsWith('[○]')).toBe(true)
+    expect(shipped?.detail ?? '').not.toContain('not installed')
+    expect(shipped?.keywords ?? '').toContain('installed')
+    expect(shipped?.keywords ?? '').toContain('shipped')
+    const onDemand = rows.find(row => row.value === pluginPickerValueForBundle('@deepseek-ai/dsh-on-demand'))
+    expect(onDemand?.label.startsWith('[↗]')).toBe(true)
+    expect(onDemand?.detail ?? '').toContain('not installed')
+    // The shipped disabled bundle sorts with installed-disabled bundles, ahead of
+    // uninstalled/on-demand bundles whose badge is [↗].
+    const statusOrder = rows.map(row => row.value)
+    expect(statusOrder.indexOf(pluginPickerValueForBundle('@deepseek-ai/dsh-shipped')))
+      .toBeLessThan(statusOrder.indexOf(pluginPickerValueForBundle('@deepseek-ai/dsh-on-demand')))
+    expect(filterPluginPickerRows(rows, 'installed').map(row => row.value))
+      .toContain(pluginPickerValueForBundle('@deepseek-ai/dsh-shipped'))
+    expect(filterPluginPickerRows(rows, 'installed').map(row => row.value))
+      .not.toContain(pluginPickerValueForBundle('@deepseek-ai/dsh-on-demand'))
   })
 
   it('filters cleanly across id, patchId, title, module, bundle, description, source, phase and error', () => {
@@ -1289,6 +1345,71 @@ describe('mounted App /plugins interaction', () => {
       const frame = frameWith(stdout, 'Plugins')
       expect(frame).toContain('Enabled @deepseek-ai/dsh-exp-bundle (live)')
       expect(frame).toContain('[●] [bundle] @deepseek-ai/dsh-exp-bundle')
+    } finally {
+      app.unmount()
+      await tick()
+    }
+  })
+
+  it('toggles an installation-shipped optional bundle not declared as a profile dependency', async () => {
+    const list = sampleList({
+      bundles: [
+        bundle({
+          name: '@deepseek-ai/dsh-timeline',
+          title: 'Timeline',
+          description: 'Replace Todo in long-running sessions',
+          enabled: false,
+          installed: false,
+          official: true,
+          availability: 'installation',
+          tier: 'optional',
+          readOnlyReason: undefined,
+          rowIds: [],
+        }),
+        bundle({
+          name: '@deepseek-ai/dsh-on-demand',
+          title: 'On-demand bundle',
+          description: 'Installed separately',
+          enabled: false,
+          installed: false,
+          official: true,
+          availability: 'on-demand',
+          tier: 'optional',
+          readOnlyReason: undefined,
+          rowIds: [],
+        }),
+      ],
+    })
+    const backend = makeBackend({ initial: list })
+    const controller = new SessionController(backend.fake.connection)
+    const { app, stdin, stdout } = mount(controller)
+    try {
+      await tick()
+      await runCommand(stdin, '/plugins')
+      let frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('[○] [bundle] @deepseek-ai/dsh-timeline')
+      expect(frame).not.toContain('[↗] [bundle] @deepseek-ai/dsh-timeline')
+      expect(frame).toContain('[↗] [bundle] @deepseek-ai/dsh-on-demand')
+
+      await typeFilter(stdin, 'dsh-timeline')
+      stdin.write('\r')
+      await tick()
+      await tick()
+      expect(backend.calls.bundle).toEqual([{ name: '@deepseek-ai/dsh-timeline', enabled: true }])
+      frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('Enabled @deepseek-ai/dsh-timeline (live)')
+      expect(frame).toContain('[●] [bundle] @deepseek-ai/dsh-timeline')
+
+      // A genuinely on-demand/missing bundle still shows the install hint and sends no RPC.
+      for (let i = 0; i < 16; i += 1) stdin.write('\x7f')
+      await tick()
+      await typeFilter(stdin, 'dsh-on-demand')
+      stdin.write('\r')
+      await tick()
+      frame = frameWith(stdout, 'Plugins')
+      expect(frame).toContain('Not installed — run: dsh plugin add @deepseek-ai/dsh-on-demand')
+      expect(frame).toContain('[↗] [bundle] @deepseek-ai/dsh-on-demand')
+      expect(backend.calls.bundle).toEqual([{ name: '@deepseek-ai/dsh-timeline', enabled: true }])
     } finally {
       app.unmount()
       await tick()

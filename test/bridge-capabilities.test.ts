@@ -57,6 +57,7 @@ const SERVICE_METHODS: Record<keyof BridgeServiceAvailability, string[]> = {
   loader: ['plugins/list'],
   pluginManager: ['plugins/list', 'plugins/set-enabled'],
   pluginManagerBundles: ['plugins/set-bundle-enabled'],
+  timeline: ['timeline/state'],
 }
 
 /** Notification channels each optional service adds (the always-on stream is implicit). */
@@ -85,6 +86,7 @@ const SERVICE_NOTIFICATIONS: Record<keyof BridgeServiceAvailability, string[]> =
   loader: [],
   pluginManager: ['dsh-tui/capabilities-changed'],
   pluginManagerBundles: [],
+  timeline: ['dsh-tui/timeline'],
 }
 
 /** Every verb the bridge implements, in the order its capabilities list them. */
@@ -117,6 +119,7 @@ const ALL_METHODS = [
   'dst/subagent-cancel',
   'dst/jobs',
   'dst/job-kill',
+  'timeline/state',
   'flare/allow-session',
   'flare/btw',
   'flare/btw-cancel',
@@ -159,6 +162,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       loader: false,
       pluginManager: false,
       pluginManagerBundles: false,
+      timeline: false,
     }
     expect(advertisedMethods(off)).toEqual(ALWAYS_AVAILABLE)
     // An unknown flag cannot add a verb.
@@ -211,9 +215,10 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       loader: true,
       pluginManager: true,
       pluginManagerBundles: true,
+      timeline: true,
     }
     expect(advertisedMethods(all)).toEqual(ALL_METHODS)
-    expect(advertisedMethods(all)).toHaveLength(36)
+    expect(advertisedMethods(all)).toHaveLength(37)
   })
 
   it('gates the DST /btw verbs on sessionData plus agents, never on the subagent runner', () => {
@@ -309,8 +314,10 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       'dsh-tui/stream',
       'dsh-tui/subagent-progress',
     ])
-    // Both mounted: every channel, in declaration order.
-    expect(advertisedNotifications({ flare: true, subagents: true, pluginManager: true })).toEqual([...NOTIFICATIONS])
+    // Timeline's compact summary stream is gated on its own optional service.
+    expect(advertisedNotifications({ timeline: true })).toEqual(['dsh-tui/stream', 'dsh-tui/timeline'])
+    // All optional stream sources mounted: every channel, in declaration order.
+    expect(advertisedNotifications({ flare: true, subagents: true, timeline: true, pluginManager: true })).toEqual([...NOTIFICATIONS])
   })
 
   it('bridgeCapabilities carries the version and the profile-gated methods and notifications', () => {
@@ -549,6 +556,7 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       loader: false,
       pluginManager: false,
       pluginManagerBundles: false,
+      timeline: false,
     })
     expect(probeServiceAvailability(lookup({
       sessionData: {},
@@ -589,7 +597,32 @@ describe('bridge capability advertisement (audit B16 + profile isolation)', () =
       loader: false,
       pluginManager: false,
       pluginManagerBundles: false,
+      timeline: false,
     })
+  })
+
+  it('probes timeline/state and dsh-tui/timeline on the timeline service plus sessionProjections', () => {
+    const lookup = (services: Record<string, unknown>) =>
+      (name: string): unknown => services[name]
+    expect(probeServiceAvailability(lookup({})).timeline).toBe(false)
+    expect(probeServiceAvailability(lookup({ timeline: { stateOf() {} } })).timeline).toBe(false)
+    expect(probeServiceAvailability(lookup({ sessionProjections: { getProjections() {} } })).timeline).toBe(false)
+    const mounted = probeServiceAvailability(lookup({
+      timeline: { stateOf() {} },
+      sessionProjections: { getProjections() {} },
+    }))
+    expect(mounted.timeline).toBe(true)
+    expect(advertisedMethods(mounted)).toContain('timeline/state')
+    expect(advertisedNotifications(mounted)).toContain('dsh-tui/timeline')
+    // Both probes require callable functions, not mere service presence.
+    expect(probeServiceAvailability(lookup({
+      timeline: { stateOf: true },
+      sessionProjections: { getProjections() {} },
+    })).timeline).toBe(false)
+    expect(probeServiceAvailability(lookup({
+      timeline: { stateOf() {} },
+      sessionProjections: { getProjections: true },
+    })).timeline).toBe(false)
   })
 
   it('gates flare/set-answer-format on the provider function beside the flare service (Wave 4B)', () => {

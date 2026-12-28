@@ -416,6 +416,26 @@ describe('collectPlugins (plugins/list)', () => {
     expect(result.truncated).toEqual({ plugins: true, bundles: true })
   })
 
+  it('normalizes installation-shipped optional bundles as installed while keeping on-demand bundles missing', async () => {
+    const pm = fakePluginManager([], [
+      {
+        name: '@deepseek-ai/dsh-timeline', enabled: false, installed: false, official: true,
+        availability: 'installation', rows: [], overrides: [],
+      },
+      {
+        name: '@deepseek-ai/dsh-on-demand', enabled: false, installed: false, official: true,
+        availability: 'on-demand', rows: [], overrides: [],
+      },
+    ])
+    const result = await collectPlugins(contextWith({ pluginManager: pm }))
+    expect(result.bundles.find(bundle => bundle.name === '@deepseek-ai/dsh-timeline')).toMatchObject({
+      enabled: false, installed: true, availability: 'installation',
+    })
+    expect(result.bundles.find(bundle => bundle.name === '@deepseek-ai/dsh-on-demand')).toMatchObject({
+      enabled: false, installed: false, availability: 'on-demand',
+    })
+  })
+
   it('falls back to read-only loader.entries() when pluginManager is absent', async () => {
     const entries = [
       {
@@ -717,14 +737,15 @@ describe('SessionController plugins + live capabilities refresh', () => {
       expect(controller.nativeCommandNames()?.size).toBe(0)
       expect(ready).toHaveBeenCalledTimes(2)
 
-      // A methods change that leaves dst/skills unchanged does not re-run the hook.
+      // Any methods change re-runs the profile's session-ready hook: dynamic features such
+      // as dsh-timeline appear/disappear live through the same capability refresh.
       const callsBefore = ready.mock.calls.length
       notify('dsh-tui/capabilities-changed', {
         dshTui: { version: 1, methods: ['session/cancel', 'plugins/list', 'plugins/set-enabled'] },
       })
       state = controller.getSnapshot()
       expect(state.bridgeMethods).toContain('plugins/set-enabled')
-      expect(ready).toHaveBeenCalledTimes(callsBefore)
+      expect(ready).toHaveBeenCalledTimes(callsBefore + 1)
     } finally {
       controller.profile.onSessionReady = originalReady
     }

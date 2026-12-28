@@ -12,9 +12,14 @@
  * did.
  */
 import type { ContextSkill } from '../../core/context.js'
+import { BRIDGE_METHODS, BRIDGE_TIMELINE_NOTIFICATION } from '../../core/bridge-contract.js'
 import type { Item } from '../../core/session.js'
 import { askBtwWith, cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
+import {
+  normalizeDstTimelineState, normalizeTimelineSummary, sameTimelineState,
+  type DstTimelineState,
+} from './timeline.js'
 
 /** The status values `dsh-tool-todo` writes for one checklist entry. */
 export type DstTodoStatus = 'pending' | 'in_progress' | 'completed'
@@ -135,6 +140,12 @@ export interface DstState {
   userSkills?: ContextSkill[]
   /** The session whose skill list was requested (also marks a completed/attempted read). */
   skillsSessionId?: string
+  /**
+   * Read-only `dsh-timeline` summary for this session, refreshed through the bridge's
+   * `timeline/state` RPC and kept live by `dsh-tui/timeline` notifications. Absent when
+   * the capability is not advertised or the session has no timeline yet.
+   */
+  timeline?: DstTimelineState
 }
 
 /** Child tool calls kept per running subagent (newest last). */
@@ -164,6 +175,12 @@ export function dstState(state: { profileState?: unknown } | undefined): DstStat
     subagents: isRecord(raw.subagents) ? raw.subagents as Record<string, DstSubagentProgress> : {},
     ...(Array.isArray(raw.userSkills) ? { userSkills: raw.userSkills as ContextSkill[] } : {}),
     ...(typeof raw.skillsSessionId === 'string' ? { skillsSessionId: raw.skillsSessionId } : {}),
+    ...(raw.timeline !== undefined
+      ? (() => {
+          const timeline = normalizeDstTimelineState(raw.timeline)
+          return timeline === undefined ? {} : { timeline }
+        })()
+      : {}),
   }
 }
 
@@ -405,6 +422,23 @@ export function applyDstNotification(
   params: Record<string, any>,
   host: ProfileNotificationHost,
 ): boolean {
+  if (method === BRIDGE_TIMELINE_NOTIFICATION) {
+    const snapshot = host.state
+    const rawSessionId = typeof params?.sessionId === 'string' ? params.sessionId : snapshot.sessionId
+    if (rawSessionId !== snapshot.sessionId) return true
+    if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) return true
+    const summary = normalizeTimelineSummary(params)
+    if (summary === undefined) return true
+    const current = dstState(snapshot)
+    const next: DstTimelineState = {
+      ...summary,
+      sessionId: snapshot.sessionId,
+      available: true,
+    }
+    if (sameTimelineState(current.timeline, next)) return true
+    host.set({ profileState: { ...current, timeline: next } })
+    return true
+  }
   if (method !== 'dsh-tui/subagent-progress') return false
   const childId = typeof params?.childId === 'string' ? params.childId : ''
   if (childId.length === 0) return true
@@ -505,6 +539,57 @@ export function applyDstNotification(
   if (sameSubagent(previous, next)) return true
   host.set({ profileState: { ...current, subagents: { ...current.subagents, [childId]: next } } })
   return true
+}
+
+function clearDstTimeline(host: ProfileNotificationHost): void {
+  const current = dstState(host.state)
+  if (current.timeline === undefined) return
+  const { timeline: _timeline, ...rest } = current
+  host.set({ profileState: rest })
+}
+
+/**
+ * Load or clear the DST timeline summary for the active session.
+ *
+ * Called from `onSessionReady` (initial attach, resume/fork/rewind) and again whenever the
+ * bridge's capability set changes, so enabling or disabling `@deepseek-ai/dsh-timeline`
+ * live through `/plugins` HMR refreshes or clears the progress strip immediately. A
+ * late reply for a replaced session is discarded.
+ */
+export async function refreshDstTimeline(host: ProfileNotificationHost): Promise<void> {
+  const snapshot = host.state
+  if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) {
+    clearDstTimeline(host)
+    return
+  }
+  const sessionId = snapshot.sessionId
+  if (sessionId.length === 0) return
+  let raw: unknown
+  try {
+    raw = await host.request(BRIDGE_METHODS.timelineState, { sessionId, detail: 'summary' })
+  } catch {
+    return
+  }
+  const live = host.state
+  if (live.sessionId !== sessionId) return
+  if (!live.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) {
+    clearDstTimeline(host)
+    return
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || (raw as Record<string, unknown>).available === false) {
+    clearDstTimeline(host)
+    return
+  }
+  const summary = normalizeTimelineSummary(raw)
+  if (summary === undefined) return
+  const current = dstState(live)
+  const next: DstTimelineState = {
+    ...summary,
+    sessionId,
+    available: true,
+  }
+  if (sameTimelineState(current.timeline, next)) return
+  host.set({ profileState: { ...current, timeline: next } })
 }
 
 /** Ask a read-only side question off the live session without touching the main transcript. */

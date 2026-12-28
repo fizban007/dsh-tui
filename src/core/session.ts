@@ -64,7 +64,7 @@ export type Item =
   | { id: number; kind: 'assistant'; text: string }
   | { id: number; kind: 'reasoning'; title: string; body: string; text: string }
   | { id: number; kind: 'tool-call'; callId: string; name: string; args: string; startedAt: number }
-  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string }
+  | { id: number; kind: 'tool-result'; callId: string; name: string; status: 'ok' | 'error'; output: string; diffs?: FileDiff[]; durationMs?: number; errorText?: string; meta?: unknown }
   | { id: number; kind: 'turn-end'; outcome: string; reason?: string; durationMs?: number }
   | { id: number; kind: 'notice'; text: string; style: 'dim' | 'warn' | 'err' }
   | { id: number; kind: 'btw'; btwId: string; question: string; status: 'running' | 'cancelling' | 'done' | 'error' | 'cancelled'; steps: string[]; startedAt: number; output?: string; shellOutput?: string[]; durationMs?: number }

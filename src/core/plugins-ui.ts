@@ -153,12 +153,29 @@ export function pluginStatusBadge(plugin: Pick<PluginRow, 'enabled' | 'phase' | 
   return '[○]'
 }
 
+/**
+ * Whether a bundle's files are present for the profile to toggle: either the profile
+ * declares it as a dependency (`installed: true`) or the DSH installation ships it as an
+ * optional bundle (`availability: 'installation'`). Only on-demand/missing bundles that
+ * are neither installed nor shipped need `dsh plugin add`.
+ */
+export function isBundleAvailable(
+  bundle: { installed?: boolean; availability?: PluginBundleRow['availability'] },
+): boolean {
+  return bundle.installed === true || bundle.availability === 'installation'
+}
+
 /** Status badge for a bundle row. */
 export function pluginBundleStatusBadge(
-  bundle: Pick<PluginBundleRow, 'enabled' | 'installed' | 'error'>,
+  bundle: {
+    enabled: boolean
+    installed?: boolean
+    error?: string
+    availability?: PluginBundleRow['availability']
+  },
 ): string {
   if (bundle.error !== undefined) return '[!]'
-  if (bundle.installed !== true) return '[↗]'
+  if (!isBundleAvailable(bundle)) return '[↗]'
   if (bundle.enabled) return '[●]'
   return '[○]'
 }
@@ -309,7 +326,7 @@ function bundleRow(bundle: PluginBundleRow): PluginPickerRow {
     const version = sanitizePluginText(bundle.version, 40)
     details.push(version.startsWith('v') ? version : `v${version}`)
   }
-  if (!bundle.installed) details.push('not installed')
+  if (!isBundleAvailable(bundle)) details.push('not installed')
   if (bundle.description !== undefined && bundle.description.length > 0) {
     details.push(sanitizePluginText(bundle.description, 160))
   }
@@ -320,7 +337,7 @@ function bundleRow(bundle: PluginBundleRow): PluginPickerRow {
   const keywords = [
     bundle.name, bundle.title ?? '', bundle.description ?? '', bundle.version ?? '',
     bundle.availability ?? '', bundle.tier, bundle.readOnlyReason ?? '', bundle.error ?? '',
-    bundle.installed ? 'installed' : 'not installed available',
+    isBundleAvailable(bundle) ? 'installed shipped' : 'not installed available',
     badge, locked ? 'locked core' : 'optional', 'bundle',
     official ? 'official dsh deepseek' : 'custom third-party',
   ].map(part => sanitizePluginText(part, 200)).filter(part => part.length > 0).join(' ')

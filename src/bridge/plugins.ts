@@ -732,6 +732,10 @@ function mapBundleRow(raw: unknown): PluginBundleRow | undefined {
     ?? optionalText(record.description, 500)
   const version = optionalText(record.version, 80)
   const availability = optionalText(record.availability, 40)
+  // A bundle shipped inside the DSH installation is already on disk for the profile to
+  // enable: `installed` only means "declared as a profile dependency", so normalize the
+  // installation-shipped case to installed/available for the picker and its callers.
+  const installed = record.installed === true || availability === 'installation'
   const protection = classifyBundleProtection({ name: record.name, readOnlyReason: record.readOnlyReason })
   const rowIds = safeArray(record.rows ?? record.rowIds, MAX_ROW_IDS)
   const overrides = safeArray(record.overrides, MAX_ROW_IDS)
@@ -742,7 +746,7 @@ function mapBundleRow(raw: unknown): PluginBundleRow | undefined {
     ...(description === undefined ? {} : { description }),
     ...(version === undefined ? {} : { version }),
     enabled: record.enabled === true,
-    installed: record.installed === true,
+    installed,
     official: record.official === true,
     ...(availability === undefined ? {} : { availability }),
     tier: protection.tier,

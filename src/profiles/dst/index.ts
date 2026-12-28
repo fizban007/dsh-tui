@@ -17,10 +17,13 @@ import type { SessionState } from '../../core/session.js'
 import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
 import type { ProfileExtension } from '../types.js'
 import {
-  dstActivityStatus, dstArgSummary, dstFooterBadges, dstTodoDockLines, planMarkdown, renderPlanExitResult,
-  renderSubagentLane, renderTodoResult, todoListLines,
+  dstActivityStatus, dstArgSummary, dstFooterBadges, dstTimelineDockLines, dstTodoDockLines, planMarkdown,
+  renderPlanExitResult, renderSubagentLane, renderTimelineToolResult, renderTodoResult, todoListLines,
 } from './render.js'
-import { applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos } from './state.js'
+import {
+  applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos,
+  refreshDstTimeline,
+} from './state.js'
 import { createDstExecEvents } from './exec-events.js'
 import {
   ensureDstSkillsLoaded, showDstJobs, showDstMcp, showDstSkills, showDstSubagents,
@@ -79,7 +82,10 @@ export const dstProfile: ProfileExtension = {
     { name: '/subagents', about: 'list active and recent subagents (/subagents cancel <#|id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstSubagentCancel },
   ],
   dynamicCommands: skillCommands,
-  onSessionReady: (_state, host) => ensureDstSkillsLoaded(host),
+  onSessionReady: async (_state, host) => {
+    await ensureDstSkillsLoaded(host)
+    await refreshDstTimeline(host)
+  },
   shortcutOverrides: {
     esc: 'stop the model or /btw',
   },
@@ -87,7 +93,10 @@ export const dstProfile: ProfileExtension = {
     busyPlaceholder: state => (busyState(state) ? 'Steer (Enter) · queue next (Tab) · /btw' : undefined),
     activityStatus: (state, runningTool, nowMs) => dstActivityStatus(state, runningTool, nowMs) ?? btwActivityStatus(state, nowMs),
     footerBadges: (state, width) => dstFooterBadges(state, width),
-    dockLines: (state, width) => dstTodoDockLines(state, width),
+    dockLines: (state, width) => [
+      ...dstTimelineDockLines(state, width),
+      ...dstTodoDockLines(state, width),
+    ],
   },
   tools: {
     isLaneTool: name => name === 'subagent',
@@ -97,6 +106,8 @@ export const dstProfile: ProfileExtension = {
       if (entry.result === undefined) return undefined
       if (entry.call.name === 'todo_write') return renderTodoResult(entry, ctx, open, target)
       if (entry.call.name === 'exit_plan_mode') return renderPlanExitResult(entry, ctx, open, target)
+      const timeline = renderTimelineToolResult(entry, ctx, open, target)
+      if (timeline !== undefined) return timeline
       return undefined
     },
   },

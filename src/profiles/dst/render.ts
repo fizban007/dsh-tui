@@ -22,6 +22,9 @@ import {
   dstState, goalIsFinished, normalizeTodos, orderDstSubagents, type DstGoal, type DstState,
   type DstSubagentProgress, type DstSubagentStep, type DstTodo,
 } from './state.js'
+import { timelineArgSummary } from './timeline-render.js'
+
+export { dstTimelineDockLines, renderTimelineToolResult, timelineArgSummary } from './timeline-render.js'
 
 /**
  * Every row of a subagent lane takes its gutter from the active turn rail (`railOf(ctx)`):
@@ -711,6 +714,6 @@ export function dstArgSummary(name: string, args: Record<string, unknown>): stri
     case 'skill':
       return firstString(args, 'skill', 'name')
     default:
-      return undefined
+      return timelineArgSummary(name, args)
   }
 }

@@ -58,6 +58,7 @@ import {
 import { resolveSessionConfigChange } from './session-config.js'
 import { createOptionalStreams } from './streams.js'
 import { collectPlugins, setBundleEnabled, setPluginEnabled, type PluginMutationResult } from './plugins.js'
+import { isTimelineMethod, timelineRequest, type TimelineHost } from './timeline.js'
 import { TuiControlMount } from './ui-control.js'
 import { availableNativeCommands } from '../dsh/profile.js'
 import type { DshRow } from '../types.js'
@@ -320,11 +321,20 @@ class BridgeServer extends BaseServer {
     }
   }
 
+  /** The read-only timeline projection handler needs the context and the live session lookup. */
+  private timelineHost(): TimelineHost {
+    return {
+      ctx: this.ctxRef,
+      sessionFor: (sessionId: string) => this.sessionsMap().get(sessionId),
+    }
+  }
+
   async handleRequest(method: string, params: any): Promise<any> {
     // The Flare provider's verbs live in ./flare.ts; an unadvertised `flare/*` call still
     // reaches them and fails with its own explanation instead of a silent no-op.
     if (isFlareMethod(method)) return await flareRequest(this.flareHost(), method, params)
     if (isDstMethod(method)) return await this.dstBtw.request(method, params)
+    if (isTimelineMethod(method)) return await timelineRequest(this.timelineHost(), method, params)
     switch (method) {
       case BRIDGE_METHODS.sessionCancel: return this.cancelSession(params)
       case BRIDGE_METHODS.sessionClose: return this.closeSession(params)
