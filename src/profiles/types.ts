@@ -84,6 +84,17 @@ export interface ProfileController {
   addInfo(lines: Span[][] | string[]): void
   /** Open the core's picker with a profile's own rows (e.g. a profile's server list). */
   openPicker?(spec: ProfilePickerSpec): void
+  /**
+   * Open the core's generic read-only panelled overlay (e.g. a profile's task/report
+   * viewer). The core owns the chrome, keyboard navigation, reload and modal guards; the
+   * profile only renders the tab bodies.
+   */
+  openOverlay?(spec: ProfileOverlaySpec): void
+  /**
+   * Submit a native DSH slash command from a profile command (e.g. `/timeline @plan.json`),
+   * keeping the user's raw input as the transcript display text. Refuses while busy.
+   */
+  submitNative?(command: string, raw: string): Promise<void> | void
   /** Flash a transient footer hint (`seconds` falls back to the core's own duration). */
   flash?(text: string, seconds?: number): void
 }
@@ -169,6 +180,25 @@ export interface ProfilePickerSpec {
   filterable?: boolean
   /** Called with the chosen row's `value`; the picker is closed first. */
   onSelect: (value: string) => void | Promise<void>
+}
+
+/** One tab of a profile-owned read-only overlay (rendered by the core's overlay chrome). */
+export interface ProfileOverlayTab {
+  id: string
+  label: string
+  /** Render the tab body at the current terminal width; each row must be single-line. */
+  render(width: number): RenderedLine[]
+}
+
+/**
+ * A read-only, tabbed overlay a profile asks the core to display (for `/timeline` and
+ * similar viewers). `reload` is invoked by `r`; the core guards stale/closed replies and
+ * clamps the scroll offset to the refreshed content.
+ */
+export interface ProfileOverlaySpec {
+  title: string
+  tabs: readonly ProfileOverlayTab[]
+  reload?: () => Promise<ProfileOverlaySpec | undefined> | ProfileOverlaySpec | undefined
 }
 
 /**

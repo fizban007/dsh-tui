@@ -15,7 +15,7 @@ import { BRIDGE_METHODS } from '../../core/bridge-contract.js'
 import type { CommandSpec } from '../../core/commands.js'
 import type { SessionState } from '../../core/session.js'
 import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runningBtw } from '../btw.js'
-import type { ProfileExtension } from '../types.js'
+import type { ProfileController, ProfileExtension, ProfileOverlaySpec } from '../types.js'
 import {
   dstActivityStatus, dstArgSummary, dstFooterBadges, dstTimelineDockLines, dstTodoDockLines, planMarkdown,
   renderPlanExitResult, renderSubagentLane, renderTimelineToolResult, renderTodoResult, todoListLines,
@@ -28,6 +28,8 @@ import { createDstExecEvents } from './exec-events.js'
 import {
   ensureDstSkillsLoaded, showDstJobs, showDstMcp, showDstSkills, showDstSubagents,
 } from './ecosystem.js'
+import { normalizeTimelineSnapshot, type TimelineSnapshot } from './timeline.js'
+import { renderTimelineReportsTab, renderTimelineTasksTab, timelineOverlaySpec } from './timeline-view.js'
 
 function busyState(state: SessionState): boolean {
   return state.inFlight || state.status === 'running'
@@ -49,6 +51,89 @@ function hasRunningSubagentLane(state: SessionState): boolean {
 }
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+const TIMELINE_MISSING_NOTICE = 'timeline needs @deepseek-ai/dsh-timeline: enable it in /plugins'
+
+function conciseError(error: unknown): string {
+  const text = (error instanceof Error ? error.message : String(error ?? ''))
+    .replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 200 ? `${text.slice(0, 199)}…` : text || 'unknown error'
+}
+
+/**
+ * Open the read-only `/timeline` Tasks / Reports overlay for the current session.
+ * Re-fetches the full snapshot, discards replies for a replaced session, and falls back
+ * to a transcript info card when a stub controller has no `openOverlay` seam.
+ */
+async function openDstTimelineViewer(controller: ProfileController): Promise<true> {
+  const initial = controller.getSnapshot()
+  if (!initial.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) {
+    controller.profileHost.addNotice(TIMELINE_MISSING_NOTICE, 'dim')
+    return true
+  }
+  const sessionId = initial.sessionId
+  let raw: unknown
+  try {
+    raw = await controller.profileHost.request(BRIDGE_METHODS.timelineState, { sessionId, detail: 'full' })
+  } catch (error) {
+    if (controller.getSnapshot().sessionId !== sessionId) return true
+    controller.profileHost.addNotice(`timeline failed: ${conciseError(error)}`, 'err')
+    return true
+  }
+  const live = controller.getSnapshot()
+  if (live.sessionId !== sessionId) return true
+  if (!live.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) {
+    controller.profileHost.addNotice(TIMELINE_MISSING_NOTICE, 'dim')
+    return true
+  }
+  const snapshot = normalizeTimelineSnapshot(raw)
+  if (snapshot === undefined || snapshot.available === false) {
+    const detail = snapshot?.error
+      ?? (raw !== null && typeof raw === 'object' && typeof (raw as { error?: unknown }).error === 'string'
+        ? conciseError((raw as { error: string }).error)
+        : '')
+    controller.profileHost.addNotice(
+      detail.length > 0 ? `timeline unavailable: ${detail}` : 'timeline is unavailable in this profile',
+      'warn',
+    )
+    return true
+  }
+  const buildSpec = (nextSnapshot: TimelineSnapshot): ProfileOverlaySpec =>
+    timelineOverlaySpec(nextSnapshot, async () => {
+      const before = controller.getSnapshot()
+      if (before.sessionId !== sessionId
+        || !before.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) return undefined
+      let nextRaw: unknown
+      try {
+        nextRaw = await controller.profileHost.request(BRIDGE_METHODS.timelineState, { sessionId, detail: 'full' })
+      } catch {
+        return undefined
+      }
+      const after = controller.getSnapshot()
+      if (after.sessionId !== sessionId
+        || !after.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) return undefined
+      const next = normalizeTimelineSnapshot(nextRaw)
+      if (next === undefined || next.available === false) return undefined
+      return buildSpec(next)
+    })
+  const spec = buildSpec(snapshot)
+  if (typeof controller.openOverlay === 'function') {
+    controller.openOverlay(spec)
+  } else {
+    const columns = process.stdout.columns ?? 100
+    const width = Math.max(20, Math.min(160, Number.isFinite(columns) ? columns : 100))
+    controller.addInfo([
+      [{ text: 'Timeline · Tasks', color: 'accent', bold: true }],
+      ...renderTimelineTasksTab(snapshot, width).slice(0, 120).map(line => line.spans),
+      [{ text: 'Timeline · Reports', color: 'accent', bold: true }],
+      ...renderTimelineReportsTab(snapshot, width).slice(0, 120).map(line => line.spans),
+    ])
+  }
+  return true
+}
 
 function skillCommands(state: SessionState): CommandSpec[] {
   const commands: CommandSpec[] = []
@@ -80,6 +165,7 @@ export const dstProfile: ProfileExtension = {
     { name: '/mcp', about: 'show configured MCP servers and their status', group: 'Session', kind: 'local', requires: 'dst/mcp' },
     { name: '/jobs', about: 'list background jobs (/jobs kill <id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstJobs },
     { name: '/subagents', about: 'list active and recent subagents (/subagents cancel <#|id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstSubagentCancel },
+    { name: '/timeline', about: 'view the session timeline (Tasks / Reports); /timeline @file imports a checkpoint', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.timelineState },
   ],
   dynamicCommands: skillCommands,
   onSessionReady: async (_state, host) => {
@@ -164,7 +250,7 @@ export const dstProfile: ProfileExtension = {
     return cancelled ? { flash: 'btw cancelled' } : {}
   },
   isActivityAnimating: state => runningBtw(state) !== undefined || hasRunningSubagentLane(state),
-  handleCommand(name, _raw, args, controller) {
+  handleCommand(name, raw, args, controller) {
     if (name === '/btw') {
       void askDstBtw(controller.profileHost, args)
       return true
@@ -184,6 +270,26 @@ export const dstProfile: ProfileExtension = {
     if (name === '/subagents') {
       void showDstSubagents(controller, args)
       return true
+    }
+    if (name === '/timeline') {
+      const snapshot = controller.getSnapshot()
+      if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.timelineState)) {
+        controller.profileHost.addNotice(TIMELINE_MISSING_NOTICE, 'dim')
+        return true
+      }
+      const trimmed = args.trim()
+      if (trimmed.length > 0) {
+        if (typeof controller.submitNative === 'function') {
+          const pending = controller.submitNative(`/timeline ${trimmed}`, raw)
+          if (pending !== undefined && typeof (pending as PromiseLike<void>).then === 'function') {
+            return Promise.resolve(pending).then(() => true, () => true)
+          }
+          return true
+        }
+        controller.profileHost.addNotice('timeline import needs the interactive TUI', 'dim')
+        return true
+      }
+      return openDstTimelineViewer(controller)
     }
     if (name !== '/todos') return false
     const dst = dstState(controller.getSnapshot())

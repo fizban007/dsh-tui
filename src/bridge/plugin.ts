@@ -24,6 +24,8 @@
  * DST subagent control and background-job verbs (`dst/subagent-cancel`, `dst/jobs`,
  * `dst/job-kill`) ride the same `./dst.ts` runner and are advertised only when the mounted
  * `subagents.interrupt` / `jobs.list` / `jobs.kill` functions exist.
+ * The optional read-only `timeline/state` verb and `dsh-tui/timeline` summary stream live
+ * in `./timeline.ts`, gated on the mounted `timeline` service plus `sessionProjections`.
  * Loaded by path from a generated launch overlay; resolves the dsh installation from argv[1].
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'

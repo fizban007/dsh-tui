@@ -597,7 +597,7 @@ describe('DST dynamic skill commands', () => {
       new Set(['/compact', '/permission']),
     )
     expect(merged.map(command => command.name))
-      .toEqual(['/btw', '/todos', '/skills', '/mcp', '/jobs', '/subagents', '/deploy'])
+      .toEqual(['/btw', '/todos', '/skills', '/mcp', '/jobs', '/subagents', '/timeline', '/deploy'])
     const all = menuMatches('/', undefined, merged, ['dst/skills'])
     expect(all.filter(command => command.name === '/new')).toHaveLength(1)
     expect(all.find(command => command.name === '/new')?.about).toContain('start a new session')

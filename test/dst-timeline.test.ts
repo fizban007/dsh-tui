@@ -7,18 +7,25 @@ import {
   applyDstNotification, dstState, refreshDstTimeline, type DstState,
 } from '../src/profiles/dst/state.js'
 import {
-  formatProgress, formatProgressChange, normalizeDstTimelineState, normalizeTimelineReceipt,
-  normalizeTimelineSummary, type DstTimelineState,
+  formatProgress, formatProgressChange, formatReportPeriod, normalizeDstTimelineState,
+  normalizeTimelineReceipt, normalizeTimelineSnapshot, normalizeTimelineSummary, savedReportPeriod,
+  type DstTimelineState,
 } from '../src/profiles/dst/timeline.js'
 import {
   dstTimelineDockLines, renderTimelineDockLines, renderTimelineProgressBar,
   renderTimelineToolResult, timelineArgSummary,
 } from '../src/profiles/dst/timeline-render.js'
+import {
+  renderTimelineReportsTab, renderTimelineTasksTab, timelineOverlaySpec, timelineOverlayTabs,
+  timelineReportsLines, timelineTasksLines,
+} from '../src/profiles/dst/timeline-view.js'
 import { dstArgSummary } from '../src/profiles/dst/render.js'
-import type { LogContext, ProfileNotificationHost, ToolEntry } from '../src/profiles/types.js'
+import type {
+  LogContext, ProfileController, ProfileNotificationHost, ProfileOverlaySpec, ToolEntry,
+} from '../src/profiles/types.js'
 import { SessionController } from '../src/ui/controller.js'
 import { PALETTES, SPINELESS_RAIL } from '../src/ui/theme.js'
-import { cellWidth, plain, type RenderedLine } from '../src/ui/text.js'
+import { cellWidth, plain, type RenderedLine, type Span } from '../src/ui/text.js'
 import { makeFakeConnection, makeSessionState } from './support/fixtures.js'
 
 const PALETTE = PALETTES.dark
@@ -826,5 +833,440 @@ describe('DST timeline progress formatting and tool-result meta', () => {
     } finally {
       await controller.close()
     }
+  })
+})
+
+// ---- /timeline read-only Tasks / Reports viewer + command routing ----------------------------------------------- //
+
+describe('DST /timeline overlay viewer and command', () => {
+  function snapTask(overrides: Record<string, any> = {}): Record<string, any> {
+    return {
+      id: 't1', parent: null, title: 'Task', description: '', status: 'active',
+      progress: 0.5, done: [1, 2], timeShare: 1, remaining: null, mode: 'serial',
+      note: '', details: '', priority: null, effectivePriority: null, kind: 'leaf',
+      createdAt: 1, updatedAt: 1, ...overrides,
+    }
+  }
+
+  function snapReport(overrides: Record<string, any> = {}): Record<string, any> {
+    return {
+      id: 'report-1', level: 0, start: 1_000_000, end: 1_900_000,
+      policy: JSON.stringify([900_000, 4, 4]), children: [], source: 'model',
+      toolCount: 5, covered: 5, contextSeq: 1, workMs: 120_000,
+      summary: { progress: ['Did the work'], uncertainties: [], userActions: [] },
+      ...overrides,
+    }
+  }
+
+  function snapTree(overrides: Record<string, any> = {}): Record<string, any> {
+    return {
+      id: 'tree-1', title: 'Auth', description: 'Ship auth', createdAt: 1,
+      progress: { progress: 0.5, status: 'active' },
+      parts: {
+        done: { fraction: 0.5, leaves: 1 }, active: { fraction: 0.5, leaves: 1 },
+        pending: { fraction: 0, leaves: 0 }, blocked: { fraction: 0, leaves: 0 },
+      },
+      counts: { done: 1, active: 1, pending: 0, blocked: 0, paused: 0, retired: 0, total: 2 },
+      tasks: [
+        snapTask({
+          id: 'group', title: 'Root group', status: 'active', kind: 'group', progress: 0.5,
+          effectivePriority: 'P1', done: [0, 1],
+        }),
+        snapTask({
+          id: 'leaf', parent: 'group', title: 'Leaf task', status: 'done', kind: 'leaf',
+          progress: 1, priority: 'P0', effectivePriority: 'P0', done: [1, 1],
+          note: 'Finished leaf', details: 'Leaf details',
+        }),
+        snapTask({ id: 'retired', title: 'Retired task', status: 'retired', done: [0, 1] }),
+      ],
+      ...overrides,
+    }
+  }
+
+  function rawFull(overrides: Record<string, any> = {}): Record<string, any> {
+    return {
+      available: true, seq: 4, activeTreeId: 'tree-1',
+      trees: [snapTree()],
+      reports: [snapReport()],
+      reportCounts: [{ level: 0, periodMs: 900_000, periodLabel: '15m', count: 1 }],
+      annotationCount: 0, error: null, truncatedReports: 0,
+      ...overrides,
+    }
+  }
+
+  function rowsFit(lines: RenderedLine[], width: number, label: string): void {
+    for (const line of lines) {
+      const text = plain(line.spans)
+      expect(text, `${label}: embedded newline`).not.toMatch(/[\r\n]/)
+      expect(cellWidth(text), `${label}: overflow ${JSON.stringify(text)}`).toBeLessThanOrEqual(width)
+      if (line.decor !== undefined) expect(line.decor).toBeLessThanOrEqual(width)
+    }
+  }
+
+  function commandState(overrides: Partial<SessionState> = {}): SessionState {
+    return makeSessionState({
+      sessionId: 's1', profile: 'dst', dshProfile: 'dst',
+      profileExtension: dstProfile,
+      bridgeMethods: [TIMELINE_METHOD],
+      profileState: baseDst(),
+      ...overrides,
+    })
+  }
+
+  function fakeCommandController(options: {
+    state?: SessionState
+    request?: (method: string, params: any) => Promise<unknown>
+    noOpenOverlay?: boolean
+    noSubmitNative?: boolean
+  } = {}) {
+    let state = options.state ?? commandState()
+    const notices: Array<{ text: string; style?: string }> = []
+    const requests: Array<[string, any]> = []
+    const opened: ProfileOverlaySpec[] = []
+    const submitted: Array<[string, string]> = []
+    const info: Span[][] = []
+    const host: ProfileNotificationHost = {
+      get state() { return state },
+      set(patch) { state = { ...state, ...patch } },
+      addNotice(text, style) { notices.push({ text, ...(style === undefined ? {} : { style }) }) },
+      append() {},
+      nextItemId: () => 1,
+      request: (method, params) => {
+        requests.push([method, params])
+        return options.request === undefined
+          ? Promise.resolve(rawFull())
+          : options.request(method, params)
+      },
+    }
+    const controller: ProfileController = {
+      profileHost: host,
+      getSnapshot: () => state,
+      answerApproval() {},
+      addInfo(lines) { info.push(...lines) },
+      ...(options.noOpenOverlay === true ? {} : { openOverlay: (spec: ProfileOverlaySpec) => { opened.push(spec) } }),
+      ...(options.noSubmitNative === true
+        ? {}
+        : {
+            submitNative: (command: string, raw: string) => {
+              submitted.push([command, raw])
+            },
+          }),
+      flash() {},
+    }
+    return {
+      controller, notices, requests, opened, submitted, info,
+      setState(next: SessionState) { state = next },
+      get state() { return state },
+    }
+  }
+
+  it('renders the Tasks tab: empty state, multi-tree active-first, hierarchy, priorities, notes/details and retired hidden', () => {
+    const empty = normalizeTimelineSnapshot(rawFull({ trees: [], activeTreeId: null }))!
+    const emptyText = cardText(renderTimelineTasksTab(empty, 80))
+    expect(emptyText).toContain('No task tree in this session yet')
+    expect(emptyText).toContain('/timeline @plan.timeline.json')
+
+    const noTasks = normalizeTimelineSnapshot(rawFull({
+      trees: [snapTree({ id: 'empty-tree', title: 'Empty', tasks: [] })],
+      activeTreeId: 'empty-tree',
+    }))!
+    expect(cardText(renderTimelineTasksTab(noTasks, 80))).toContain('No tasks in this tree yet')
+
+    const raw = rawFull({
+      activeTreeId: 'tree-2',
+      trees: [
+        snapTree({ id: 'tree-1', title: 'Older plan', description: 'Old', tasks: [] }),
+        snapTree({
+          id: 'tree-2', title: 'Auth', description: 'Ship auth',
+          tasks: [
+            snapTask({
+              id: 'group', title: 'Root group', status: 'active', kind: 'group', progress: 0.5,
+              effectivePriority: 'P1', done: [0, 1],
+            }),
+            snapTask({
+              id: 'leaf', parent: 'group', title: 'Leaf task', status: 'done', kind: 'leaf',
+              progress: 1, priority: 'P0', effectivePriority: 'P0', done: [1, 1],
+              note: 'Finished leaf', details: 'Leaf details with a long wrapped sentence '.repeat(6),
+            }),
+            snapTask({
+              id: 'note', parent: 'group', title: 'Blocked task', status: 'blocked', kind: 'leaf',
+              done: [0, 2], note: 'waiting\r\non\tapi', details: 'blocked details',
+            }),
+            snapTask({ id: 'retired', title: 'Retired task', status: 'retired', done: [0, 1] }),
+            snapTask({ id: 'retired-parent', title: 'Retired group', status: 'retired' }),
+            snapTask({ id: 'orphan', parent: 'retired-parent', title: 'Orphan child', status: 'pending', done: [0, 1] }),
+          ],
+        }),
+      ],
+    })
+    const snapshot = normalizeTimelineSnapshot(raw)!
+    const lines = renderTimelineTasksTab(snapshot, 80)
+    const text = cardText(lines)
+    expect(text).toContain('Auth')
+    expect(text).toContain('[active]')
+    expect(text).toContain('Ship auth')
+    expect(text).toContain('Older plan')
+    // Active tree comes first, and non-active trees follow below.
+    expect(text.indexOf('Auth')).toBeLessThan(text.indexOf('Older plan'))
+    expect(text).toContain('50.00%')
+    expect(text).toContain('✓ 1 done')
+    expect(text).toContain('◐ 1 active')
+    expect(text).toContain('P1 Root group')
+    expect(text).toContain('P0 Leaf task')
+    expect(text).toContain('50.00%')
+    expect(text).toContain('1/1')
+    expect(text).toContain('Finished leaf')
+    expect(text).toContain('Leaf details')
+    expect(text).toContain('waiting on api')
+    expect(text).not.toContain('Retired task')
+    expect(text).not.toContain('Retired group')
+    expect(text).toContain('Orphan child')
+    // Indentation marks the child below its parent.
+    const rootLine = lines.find(line => plain(line.spans).includes('Root group'))!
+    const childLine = lines.find(line => plain(line.spans).includes('Leaf task'))!
+    const indentOf = (line: RenderedLine): number => plain(line.spans).search(/\S/)
+    expect(indentOf(childLine)).toBeGreaterThan(indentOf(rootLine))
+    for (const width of [20, 32, 50, 80, 120]) {
+      rowsFit(renderTimelineTasksTab(snapshot, width), width, `tasks@${width}`)
+    }
+    expect(renderTimelineTasksTab(snapshot, 0)).toEqual([])
+    expect(timelineTasksLines).toBe(renderTimelineTasksTab)
+  })
+
+  it('sanitizes Tasks tab titles, notes and details across ANSI, bidi and newlines', () => {
+    const raw = rawFull({
+      trees: [snapTree({
+        title: '\u001b[31mAuth\u001b[0m\u202e\nPlan',
+        description: 'Goal\u202c\nline',
+        tasks: [snapTask({
+          title: '\u001b[32mTask\u001b[0m\u2066 title',
+          note: 'note\u0007\u001b[31mred\u001b[0m\nsecond',
+          details: 'details\u202e\nline two',
+          status: 'active',
+        })],
+      })],
+    })
+    const snapshot = normalizeTimelineSnapshot(raw)!
+    for (const width of [20, 40, 80]) {
+      const lines = renderTimelineTasksTab(snapshot, width)
+      rowsFit(lines, width, `dirty-tasks@${width}`)
+      const text = cardText(lines)
+      expect(text).not.toMatch(/[\u001b\u202e\u202c\u2066\u0007]/)
+      if (width === 80) {
+        expect(text).toContain('Auth')
+        expect(text).toContain('Task')
+        expect(text).toContain('note')
+        expect(text).toContain('details')
+      }
+    }
+  })
+
+  it('renders the Reports tab: error banner, empty state, period groups newest-first, headers, bullets and truncation', () => {
+    const errorSnap = normalizeTimelineSnapshot(rawFull({
+      reports: [],
+      error: '\u001b[31mreport failed\u001b[0m\u202e\nline',
+    }))!
+    const emptyLines = renderTimelineReportsTab(errorSnap, 80)
+    rowsFit(emptyLines, 80, 'reports-empty')
+    const emptyText = cardText(emptyLines)
+    expect(emptyText).toContain('report failed')
+    expect(emptyText).not.toContain('\u001b')
+    expect(emptyText).not.toContain('\u202e')
+    expect(emptyText).toContain('No timed reports yet (default 15m / 1h / 4h)')
+    expect(renderTimelineReportsTab(normalizeTimelineSnapshot(rawFull())!, 0)).toEqual([])
+
+    const reports = [
+      snapReport({
+        id: 'r15-old', level: 0, start: 1_000_000, end: 1_900_000,
+        toolCount: 3, workMs: 120_000,
+        summary: { progress: ['old progress'], uncertainties: [], userActions: [] },
+      }),
+      snapReport({
+        id: 'r1h', level: 1, start: 2_000_000, end: 5_600_000,
+        policy: JSON.stringify([900_000, 4, 4]), toolCount: 12, workMs: 900_000,
+        children: ['r15-old', 'r15-new'], source: 'no-activity',
+        summary: { progress: ['hour rollup'], uncertainties: ['hour uncertainty'], userActions: ['hour action'] },
+      }),
+      snapReport({
+        id: 'r15-new', level: 0, start: 6_000_000, end: 6_900_000,
+        policy: JSON.stringify([900_000, 4, 4]), toolCount: 4, workMs: 60_000,
+        summary: {
+          progress: ['new progress', 'second progress '.repeat(20)],
+          uncertainties: ['open question'],
+          userActions: ['ask user'],
+        },
+      }),
+    ]
+    const snap = normalizeTimelineSnapshot(rawFull({ reports, truncatedReports: 3 }))!
+    const lines = renderTimelineReportsTab(snap, 100)
+    rowsFit(lines, 100, 'reports')
+    const text = cardText(lines)
+    // Grouped by saved period: both 15m reports before the 1h rollup, newest first inside 15m.
+    expect(text).toContain('[15m]')
+    expect(text).toContain('[1h]')
+    expect(text.indexOf('[15m]')).toBeLessThan(text.indexOf('[1h]'))
+    expect(text.indexOf('new progress')).toBeLessThan(text.indexOf('old progress'))
+    expect(text).toContain('3 tools')
+    expect(text).toContain('12 tools')
+    expect(text).toContain('work 2m')
+    expect(text).toContain('work 15m')
+    expect(text).toContain('children 2')
+    expect(text).toContain('no-activity')
+    expect(text).toContain('progress:')
+    expect(text).toContain('• old progress')
+    expect(text).toContain('uncertainties:')
+    expect(text).toContain('• hour uncertainty')
+    expect(text).toContain('userActions:')
+    expect(text).toContain('• ask user')
+    expect(text).toContain('3 older reports truncated')
+    const truncation = lines.find(line => plain(line.spans).includes('truncated'))!
+    expect(truncation.spans.every(span => span.dim === true)).toBe(true)
+    expect(timelineReportsLines).toBe(renderTimelineReportsTab)
+    for (const width of [24, 40, 80, 120]) {
+      rowsFit(renderTimelineReportsTab(snap, width), width, `reports@${width}`)
+    }
+  })
+
+  it('derives report period labels from saved policy with the default 15m/1h/4h cadence fallback', () => {
+    const policy = JSON.stringify([900_000, 4, 4])
+    expect(savedReportPeriod({ level: 0, policy })).toBe(900_000)
+    expect(savedReportPeriod({ level: 1, policy })).toBe(3_600_000)
+    expect(savedReportPeriod({ level: 2, policy })).toBe(14_400_000)
+    expect(savedReportPeriod({ level: 3, policy })).toBeUndefined()
+    expect(savedReportPeriod({ level: 1, policy: 'bad' })).toBe(3_600_000)
+    expect(savedReportPeriod({ level: 1 })).toBe(3_600_000)
+    expect([900_000, 3_600_000, 14_400_000].map(formatReportPeriod)).toEqual(['15m', '1h', '4h'])
+    const snap = normalizeTimelineSnapshot(rawFull({
+      reports: [
+        snapReport({ id: 'p-no-policy', level: 1, policy: '', periodLabel: undefined, periodMs: undefined }),
+      ],
+    }))!
+    expect(snap.reports[0]).toMatchObject({ periodMs: 3_600_000, periodLabel: '1h' })
+    expect(cardText(renderTimelineReportsTab(snap, 80))).toContain('[1h]')
+  })
+
+  it('registers /timeline with the exact local command spec and gates it on timeline/state', () => {
+    expect(dstProfile.commands?.find(command => command.name === '/timeline')).toEqual({
+      name: '/timeline',
+      about: 'view the session timeline (Tasks / Reports); /timeline @file imports a checkpoint',
+      group: 'Session',
+      kind: 'local',
+      requires: TIMELINE_METHOD,
+    })
+  })
+
+  it('shows a dim notice without leaking to the model when timeline/state is absent', async () => {
+    const fake = fakeCommandController({
+      state: commandState({ bridgeMethods: [] }),
+    })
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline', '', fake.controller)).toBe(true)
+    expect(fake.notices).toHaveLength(1)
+    expect(fake.notices[0]?.style).toBe('dim')
+    expect(fake.notices[0]?.text).toContain('@deepseek-ai/dsh-timeline')
+    expect(fake.notices[0]?.text).toContain('/plugins')
+    expect(fake.requests).toEqual([])
+    expect(fake.opened).toEqual([])
+    expect(fake.submitted).toEqual([])
+    // `/timeline @file` with the capability absent never reaches submitNative either.
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline @plan.timeline.json', '@plan.timeline.json', fake.controller)).toBe(true)
+    expect(fake.submitted).toEqual([])
+    expect(fake.notices).toHaveLength(2)
+  })
+
+  it('forwards /timeline @file arguments to submitNative with the raw display text', async () => {
+    const fake = fakeCommandController()
+    const raw = '/timeline @"my plan.timeline.json" --continue --copy'
+    expect(await dstProfile.handleCommand?.(
+      '/timeline', raw, ' @"my plan.timeline.json" --continue --copy', fake.controller,
+    )).toBe(true)
+    expect(fake.submitted).toEqual([
+      ['/timeline @"my plan.timeline.json" --continue --copy', raw],
+    ])
+    expect(fake.requests).toEqual([])
+    expect(fake.opened).toEqual([])
+    expect(fake.notices).toEqual([])
+    // A stub controller without submitNative gets a calm fallback notice.
+    const noSubmit = fakeCommandController({ noSubmitNative: true })
+    expect(await dstProfile.handleCommand?.(
+      '/timeline', '/timeline @plan.timeline.json', '@plan.timeline.json', noSubmit.controller,
+    )).toBe(true)
+    expect(noSubmit.notices).toHaveLength(1)
+    expect(noSubmit.notices[0]?.text.toLowerCase()).toContain('timeline import')
+  })
+
+  it('fetches the full snapshot and opens the Tasks/Reports overlay with a same-session reload', async () => {
+    const snapshots = [rawFull(), rawFull({
+      trees: [snapTree({ title: 'Reloaded tree', tasks: [] })],
+      reports: [],
+    })]
+    let call = 0
+    const fake = fakeCommandController({
+      request: async () => snapshots[Math.min(call++, snapshots.length - 1)],
+    })
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline', '', fake.controller)).toBe(true)
+    expect(fake.requests).toEqual([[TIMELINE_METHOD, { sessionId: 's1', detail: 'full' }]])
+    expect(fake.opened).toHaveLength(1)
+    const spec = fake.opened[0]!
+    expect(spec.title).toBe('Timeline')
+    expect(spec.tabs.map(tab => [tab.id, tab.label])).toEqual([['tasks', 'Tasks'], ['reports', 'Reports']])
+    const tasks = spec.tabs[0]!.render(80)
+    expect(cardText(tasks)).toContain('Root group')
+    expect(spec.tabs[1]!.render(80).map(line => plain(line.spans)).join('\n')).toContain('Did the work')
+    expect(typeof spec.reload).toBe('function')
+    const reloaded = await spec.reload!()
+    expect(reloaded).toBeDefined()
+    expect(fake.requests).toHaveLength(2)
+    expect(fake.requests[1]).toEqual([TIMELINE_METHOD, { sessionId: 's1', detail: 'full' }])
+    expect(cardText(reloaded!.tabs[0]!.render(80))).toContain('Reloaded tree')
+    expect(cardText(reloaded!.tabs[1]!.render(80))).toContain('No timed reports')
+    // A reload after a session switch returns undefined (does not paint the old session).
+    fake.setState(commandState({ sessionId: 's2' }))
+    expect(await spec.reload!()).toBeUndefined()
+    expect(fake.requests).toHaveLength(2)
+    expect(timelineOverlaySpec).toBeTypeOf('function')
+    expect(timelineOverlayTabs(normalizeTimelineSnapshot(rawFull())!).map(tab => tab.label)).toEqual(['Tasks', 'Reports'])
+  })
+
+  it('discards a late snapshot after a session switch and falls back to an info card', async () => {
+    let resolveRequest: ((value: unknown) => void) | undefined
+    const fake = fakeCommandController({
+      request: () => new Promise(resolve => { resolveRequest = resolve }),
+    })
+    const pending = dstProfile.handleCommand?.('/timeline', '/timeline', '', fake.controller)
+    await Promise.resolve()
+    fake.setState(commandState({ sessionId: 's2' }))
+    resolveRequest?.(rawFull({ seq: 9 }))
+    expect(await pending).toBe(true)
+    expect(fake.opened).toEqual([])
+    expect(fake.notices).toEqual([])
+
+    const noOverlay = fakeCommandController({ noOpenOverlay: true })
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline', '', noOverlay.controller)).toBe(true)
+    expect(noOverlay.opened).toEqual([])
+    expect(noOverlay.info.length).toBeGreaterThan(2)
+    const infoText = noOverlay.info.map(spans => plain(spans)).join('\n')
+    expect(infoText).toContain('Timeline · Tasks')
+    expect(infoText).toContain('Auth')
+    expect(infoText).toContain('Timeline · Reports')
+  })
+
+  it('reports RPC failures and unavailable snapshots with calm notices instead of opening an overlay', async () => {
+    const failed = fakeCommandController({
+      request: async () => { throw new Error('\u001b[31mboom\u001b[0m') },
+    })
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline', '', failed.controller)).toBe(true)
+    expect(failed.opened).toEqual([])
+    expect(failed.notices).toEqual([{ text: 'timeline failed: boom', style: 'err' }])
+
+    const unavailable = fakeCommandController({
+      request: async () => ({
+        available: false, seq: 2, activeTreeId: null, trees: [], reportCounts: [],
+        annotationCount: 0, reports: [], error: 'Timeline projection is not registered',
+      }),
+    })
+    expect(await dstProfile.handleCommand?.('/timeline', '/timeline', '', unavailable.controller)).toBe(true)
+    expect(unavailable.opened).toEqual([])
+    expect(unavailable.notices[0]?.style).toBe('warn')
+    expect(unavailable.notices[0]?.text).toContain('Timeline projection is not registered')
   })
 })

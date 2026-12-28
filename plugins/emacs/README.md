@@ -125,7 +125,7 @@ Returns the live interactive status merged with instance facts:
 when non-empty). `cwd` is the canonical live cwd when the session's working
 directory changed (falling back to the live value if it cannot be resolved, or
 to the sidecar's canonical cwd when absent). `blocker` is `null` or one of `approval`, `question`, `picker`,
-`diff`, `help` or `search`. `state` is one of `idle`, `busy`, `modal-open`,
+`diff`, `overlay`, `help` or `search`. `state` is one of `idle`, `busy`, `modal-open`,
 `switching` or `connecting`.
 
 ### `insert`

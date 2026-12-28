@@ -75,7 +75,7 @@ export interface UiControlInsertRequest {
 
 export type UiControlRequest = UiControlStatusRequest | UiControlInsertRequest
 
-export type UiControlModalKind = 'approval' | 'question' | 'picker' | 'diff' | 'help' | 'search'
+export type UiControlModalKind = 'approval' | 'question' | 'picker' | 'diff' | 'overlay' | 'help' | 'search'
 
 export interface UiControlStatusResponse {
   ok: true

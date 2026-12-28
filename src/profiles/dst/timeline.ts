@@ -20,6 +20,8 @@ export const MAX_TIMELINE_REPORTS = 150
 export const MAX_TIMELINE_RECEIPT_TASKS = 6
 export const TIMELINE_DOCK_MIN_WIDTH = 24
 export const TIMELINE_DOCK_HINT_MIN_WIDTH = 56
+/** Default report cadence (15m / 1h / 4h) used when a saved report carries no policy. */
+export const DEFAULT_TIMELINE_REPORT_PERIODS = [900_000, 3_600_000, 14_400_000] as const
 
 export interface TimelinePart {
   fraction: number
@@ -249,6 +251,50 @@ export function timelineStatusLabel(status: TimelineStatus): string {
   return status
 }
 
+/** Parse a saved report's policy JSON into its level's period, falling back to the default cadence. */
+export function savedReportPeriod(report: { level?: unknown; policy?: unknown }): number | undefined {
+  const level = finite(report?.level)
+  if (level === undefined || !Number.isInteger(level) || level < 0) return undefined
+  if (typeof report.policy === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(report.policy)
+      if (Array.isArray(parsed) && parsed.length >= 1 && parsed.length <= 5) {
+        const values: number[] = []
+        let valid = true
+        for (const entry of parsed) {
+          if (typeof entry !== 'number' || !Number.isFinite(entry) || entry <= 0 || entry > 86400000) {
+            valid = false
+            break
+          }
+          values.push(entry)
+        }
+        if (valid && level < values.length) {
+          let period = values[0] ?? 0
+          for (let index = 1; index <= level; index += 1) {
+            period = Math.round(period * (values[index] ?? 1))
+          }
+          return period
+        }
+      }
+    } catch { /* fall through to the default cadence */ }
+  }
+  return DEFAULT_TIMELINE_REPORT_PERIODS[level]
+}
+
+/** Format a report period in milliseconds the way the timeline viewer labels groups (`15m`, `1h`). */
+export function formatReportPeriod(ms: number): string {
+  const value = finite(ms)
+  if (value === undefined || value <= 0) return '0s'
+  const [unit, size]: [string, number] = value >= 86400000
+    ? ['d', 86400000]
+    : value >= 3600000
+      ? ['h', 3600000]
+      : value >= 60000
+        ? ['m', 60000]
+        : ['s', 1000]
+  return `${Number((value / size).toFixed(2))}${unit}`
+}
+
 function defaultParts(): TimelineParts {
   const empty = (): TimelinePart => ({ fraction: 0, leaves: 0 })
   return { done: empty(), active: empty(), pending: empty(), blocked: empty() }
@@ -443,10 +489,10 @@ function normalizeReport(raw: unknown): TimelineReport | undefined {
     if (kept.length > 0) ranges = kept
   }
   const summaryRaw = isRecord(raw.summary) ? raw.summary : {}
-  const periodMs = finite(raw.periodMs)
+  const periodMs = finite(raw.periodMs) ?? savedReportPeriod({ level, policy: raw.policy })
   const periodLabel = typeof raw.periodLabel === 'string' && raw.periodLabel.length > 0
     ? cleanLine(raw.periodLabel, 40)
-    : undefined
+    : periodMs === undefined ? undefined : formatReportPeriod(periodMs)
   return {
     id,
     level,

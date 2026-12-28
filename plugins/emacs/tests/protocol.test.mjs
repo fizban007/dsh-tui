@@ -120,6 +120,10 @@ describe('tuiControl error mapping', () => {
       { ok: false, code: 'ui-blocked', blocker: 'approval', error: 'TUI input is blocked by approval' },
     )
     assert.deepEqual(
+      mapTuiError({ ok: false, reason: 'ui-blocked', modalKind: 'overlay' }),
+      { ok: false, code: 'ui-blocked', blocker: 'overlay', error: 'TUI input is blocked by overlay' },
+    )
+    assert.deepEqual(
       mapTuiError({ ok: false, reason: 'ui-not-ready', detail: 'no app' }),
       { ok: false, code: 'not-ready', error: 'no app' },
     )
