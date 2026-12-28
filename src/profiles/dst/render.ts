@@ -12,7 +12,7 @@ import { FOOTER_SPINNER } from '../../ui/chrome.js'
 import { diffViewLines, statusText } from '../../ui/lines.js'
 import { markdownLines } from '../../ui/markdown.js'
 import {
-  cellWidth, clampRow, fitText, mergeSpans, plain, wrapParagraphs,
+  cellWidth, clampRow, fitText, mergeSpans, plain, sanitizeRow, sanitizeTerminalText, wrapParagraphs,
   type ClickTarget, type FoldOverrides, type RenderedLine, type Span,
 } from '../../ui/text.js'
 import { railOf, type TurnRail } from '../../ui/theme.js'
@@ -71,9 +71,23 @@ function formatCallDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`
   return `${(ms / 1000).toFixed(1)}s`
 }
+/** Compact duration for the one-row dock (`12s`, `1.2s`, `155ms`). */
+function formatDockDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${Number((ms / 1000).toFixed(1))}s`
+}
 /** Per-call status glyphs: a call that finished cleanly, one that failed. */
 const CALL_OK = '✓'
 const CALL_FAIL = '✗'
+/** Tool names rendered as subagent lanes (both DSH delegation tools). */
+const SUBAGENT_LANE_TOOLS: ReadonlySet<string> = new Set(['subagent', 'subagent_fork'])
+/** Whether a tool call renders as a DST subagent lane (`subagent` or `subagent_fork`). */
+export function isDstSubagentTool(name: string): boolean {
+  return SUBAGENT_LANE_TOOLS.has(name)
+}
+/** Narrowest terminal that still renders the running-only subagent dock row. */
+export const SUBAGENT_DOCK_MIN_WIDTH = 23
 /** Markdown rows a finished lane or a plan card shows before it truncates. */
 const BODY_ROW_LIMIT = 200
 /** Widths below which the footer drops its optional badges (the identity spans keep the room). */
@@ -112,6 +126,19 @@ function pushRow(
     ...(click === undefined ? {} : { click }),
     ...(softWrap ? { softWrap: true } : {}),
   })
+}
+
+/** One sanitized, width-clamped dock row (`decor: 2` for the left gutter). */
+function safeDockRow(spans: Span[], width: number): RenderedLine {
+  const limit = Math.max(1, Math.floor(width))
+  return sanitizeRow({ spans: rowOf(spans, limit), decor: Math.min(2, limit) }, limit)
+}
+
+/** A single-line display string safe for the dock row. */
+function dockText(value: string, max: number): string {
+  const clean = sanitizeTerminalText(value).replace(/\s+/g, ' ').trim()
+  if (clean.length <= max) return clean
+  return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`
 }
 
 /** One line of text: newlines collapsed so a raw tool string can never split a row. */
@@ -252,6 +279,91 @@ export function dstTodoDockLines(state: SessionState, width: number): RenderedLi
   return out
 }
 
+/**
+ * The running-only subagent dock strip: zero rows unless at least one subagent is
+ * `running`, and zero rows below {@link SUBAGENT_DOCK_MIN_WIDTH}. One width-adaptive
+ * sanitized row: wide (`Subagents N running · #1 role activity (r2, 12s) · /subagents`),
+ * medium (`N agents · role activity · /subagents`), or narrow (`N agents · /subagents`).
+ */
+export function dstSubagentDockLines(state: SessionState, width: number): RenderedLine[] {
+  if (!Number.isFinite(width) || width < SUBAGENT_DOCK_MIN_WIDTH) return []
+  const dst = dstState(state)
+  const running = orderDstSubagents(dst.subagents).filter(row => row.entry.status === 'running')
+  if (running.length === 0) return []
+  const first = running[0]!
+  const entry = first.entry
+  const count = running.length
+  const role = dockText(entry.path ?? entry.name ?? entry.provider ?? 'subagent', 48) || 'subagent'
+  const activityRaw = entry.steps.at(-1)?.text ?? entry.latestText ?? ''
+  const activity = dockText(activityRaw, 120)
+  const elapsed = entry.elapsedMs !== undefined
+    ? Math.max(0, Math.trunc(entry.elapsedMs))
+    : entry.startedAt > 1e11 ? Math.max(0, Date.now() - entry.startedAt) : undefined
+  const duration = elapsed !== undefined ? formatDockDuration(elapsed) : ''
+  const round = entry.round > 0 ? `r${entry.round}` : ''
+  const details = [round, duration].filter(part => part.length > 0).join(', ')
+  const margin = width >= 25 ? '  ' : ''
+  const glyph = '▊ '
+
+  // Wide layout: full title/count/selected child/latest activity/round+duration/hint.
+  if (width >= 56) {
+    const prefix: Span[] = [
+      ...(margin.length === 0 ? [] : [{ text: margin }]),
+      { text: glyph, color: 'accent', bold: true },
+      { text: 'Subagents ', color: 'accent', bold: true },
+      { text: `${count} running`, color: 'accent' },
+      { text: ' · ', dim: true },
+      { text: `#${first.index} ${role}` },
+    ]
+    const suffix: Span[] = [
+      ...(details.length === 0 ? [] : [{ text: ` (${details})`, dim: true as const }]),
+      { text: ' · ', dim: true },
+      { text: '/subagents', dim: true },
+    ]
+    const fixedWidth = cellWidth(plain(mergeSpans([...prefix, ...suffix])))
+    if (fixedWidth <= width && (activity.length === 0 || fixedWidth + 7 <= width)) {
+      const body: Span[] = [...prefix]
+      if (activity.length > 0) {
+        const room = Math.max(4, width - fixedWidth - 3)
+        body.push({ text: ' · ', dim: true }, { text: fitText(activity, room) })
+      }
+      return [safeDockRow([...body, ...suffix], width)]
+    }
+  }
+
+  // Medium layout: count, first running child role + truncated activity, hint.
+  {
+    const prefix: Span[] = [
+      ...(margin.length === 0 ? [] : [{ text: margin }]),
+      { text: glyph, color: 'accent', bold: true },
+      { text: `${count} agents`, color: 'accent' },
+      { text: ' · ', dim: true },
+      { text: role },
+    ]
+    const suffix: Span[] = [{ text: ' · ', dim: true }, { text: '/subagents', dim: true }]
+    const baseWidth = cellWidth(plain(mergeSpans([...prefix, ...suffix])))
+    if (baseWidth <= width) {
+      const body: Span[] = [...prefix]
+      const room = width - baseWidth - 3
+      if (activity.length > 0 && room >= 4) {
+        body.push({ text: ' · ', dim: true }, { text: fitText(activity, room) })
+      }
+      return [safeDockRow([...body, ...suffix], width)]
+    }
+  }
+
+  // Narrow layout: count and hint only.
+  const narrow: Span[] = [
+    ...(margin.length === 0 ? [] : [{ text: margin }]),
+    { text: glyph, color: 'accent', bold: true },
+    { text: `${count} agents`, color: 'accent' },
+    { text: ' · ', dim: true },
+    { text: '/subagents', dim: true },
+  ]
+  if (cellWidth(plain(mergeSpans(narrow))) > width) return []
+  return [safeDockRow(narrow, width)]
+}
+
 // ---- plan mode --------------------------------------------------------------------------------------------------- //
 
 /** The plan markdown an `exit_plan_mode` call submitted (its argument, else its result). */
@@ -295,26 +407,84 @@ export function renderPlanExitResult(entry: ToolEntry, ctx: LogContext, open: bo
 
 // ---- subagent lanes ---------------------------------------------------------------------------------------------- //
 
+function asRecord(value: unknown): Record<string, any> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, any>
+    : undefined
+}
+
 /**
- * The child a running `subagent` lane follows. The progress stream carries no parent
- * `callId`, so a lane whose arguments name an agent follows the running child of that
- * provider, and any other lane follows the newest running child. Finished lanes never
- * read live state: they render from their own tool result.
+ * The child activation name a finished `subagent`/`subagent_fork` tool result carries:
+ * the canonical `{ kind: 'activation', name }` presentation meta, or the rendered
+ * `started subagent <name>` output as a fallback.
  */
-function liveChildFor(call: ToolCallItem, dst: DstState): DstSubagentProgress | undefined {
-  const running = Object.values(dst.subagents)
-    .filter(entry => entry.status === 'running')
-    .sort((left, right) => left.startedAt - right.startedAt)
-  if (running.length === 0) return undefined
-  const args = parseArgs(call.args)
-  const wanted = typeof args?.agent === 'string'
-    ? args.agent
-    : typeof args?.provider === 'string' ? args.provider : undefined
-  if (wanted !== undefined) {
-    const matched = running.find(entry => entry.provider !== undefined && entry.provider === wanted)
-    if (matched !== undefined) return matched
+function activationNameFromResult(entry: ToolEntry): string | undefined {
+  const meta = asRecord(entry.result?.meta)
+  if (meta?.kind === 'activation' && typeof meta.name === 'string' && meta.name.trim().length > 0) {
+    return meta.name.trim()
   }
-  return running[running.length - 1]
+  const output = entry.result?.output
+  if (typeof output === 'string') {
+    const match = /^\s*started subagent\s+(\S+)/i.exec(output)
+    if (match?.[1] !== undefined && match[1].length > 0) return match[1]
+  }
+  return undefined
+}
+
+function childMatchesToken(entry: DstSubagentProgress, token: string): boolean {
+  const wanted = token.trim().toLowerCase()
+  if (wanted.length === 0) return false
+  return [entry.path, entry.name, entry.label, entry.childId, entry.targetSessionId]
+    .some(value => typeof value === 'string' && value.length > 0 && value.toLowerCase() === wanted)
+    || (typeof entry.provider === 'string' && entry.provider.length > 0 && entry.provider.toLowerCase() === wanted)
+}
+
+function findChildByToken(
+  children: readonly DstSubagentProgress[],
+  token: string,
+): DstSubagentProgress | undefined {
+  const wanted = token.trim().toLowerCase()
+  if (wanted.length === 0) return undefined
+  const exactName = children.find(entry => childMatchesToken(entry, token))
+  if (exactName !== undefined) return exactName
+  return children.find(entry => typeof entry.provider === 'string' && entry.provider.toLowerCase() === wanted)
+}
+
+function childIsLive(entry: DstSubagentProgress): boolean {
+  return entry.status === 'running' || entry.status === 'idle'
+}
+
+/**
+ * The child a lane belongs to, in strict priority order:
+ * 1. the `activation` name from the tool result (`meta` first, output fallback), matched
+ *    by child path/name/label (ids and legacy provider names also match);
+ * 2. call arguments `name`/`agent`, matched the same way;
+ * 3. only while the tool call is still open (no result), the newest running child as a
+ *    legacy fallback (older DSH/tool compositions and old synthetic tests).
+ */
+function findSubagentChild(entry: ToolEntry, dst: DstState): DstSubagentProgress | undefined {
+  const children = Object.values(dst.subagents ?? {})
+  if (children.length === 0) return undefined
+  const activation = activationNameFromResult(entry)
+  if (activation !== undefined) {
+    const match = findChildByToken(children, activation)
+    if (match !== undefined) return match
+  }
+  const args = parseArgs(entry.call.args)
+  const tokens: string[] = []
+  if (typeof args?.name === 'string' && args.name.trim().length > 0) tokens.push(args.name)
+  if (typeof args?.agent === 'string' && args.agent.trim().length > 0) tokens.push(args.agent)
+  for (const token of tokens) {
+    const match = findChildByToken(children, token)
+    if (match !== undefined) return match
+  }
+  if (entry.result === undefined) {
+    const running = children
+      .filter(child => child.status === 'running')
+      .sort((left, right) => left.startedAt - right.startedAt)
+    return running[running.length - 1]
+  }
+  return undefined
 }
 
 // ---- subagent lane grammar (v0.5.4) -------------------------------------------------------------------------------- //
@@ -489,38 +659,47 @@ function laneElisionSpans(count: number, width: number, rail: TurnRail): Span[] 
  */
 export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: FoldOverrides): RenderedLine[] | undefined {
   const call = entry.call
-  if (call.name !== 'subagent') return undefined
+  if (!SUBAGENT_LANE_TOOLS.has(call.name)) return undefined
   const { width } = ctx
   const result = entry.result
-  const running = result === undefined
   const key = call.callId.length > 0 ? call.callId : `subagent-${call.id}`
   const override = folds.tools?.get(key)
   const open = override ?? ctx.expanded
-  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
   const out: RenderedLine[] = []
   const rail = railOf(ctx)
   const railWidth = rail.subrowWidth
   const branchWidth = rail.branchWidth
-  const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
   const dst = dstState({ profileState: ctx.profileState })
-  const active = running ? liveChildFor(call, dst) : undefined
+  const matched = findSubagentChild(entry, dst)
+  const active = matched !== undefined && childIsLive(matched) ? matched : undefined
+  const terminal = active === undefined && matched !== undefined && result !== undefined ? matched : undefined
+  const running = active !== undefined || result === undefined
+  const target: ClickTarget = { kind: 'tool', key, expanded: running ? override ?? true : open }
+  const push = (spans: Span[], decor = 0): void => { pushRow(out, spans, decor, width, target) }
   const activeIndex = active === undefined
     ? undefined
     : orderDstSubagents(dst.subagents).find(row => (
       row.entry === active
       || (row.childId === active.childId && row.entry.runId === active.runId)
     ))?.index
-  const newest = active?.steps[active.steps.length - 1]
+  const newestStep = active?.steps[active.steps.length - 1]
+  const newest = newestStep ?? (active?.latestText === undefined ? undefined : { text: active.latestText })
   const { agent, mission } = subagentArgs(call)
-  const role = dstRoleTitle(agent)
+  const roleSource = agent
+    || active?.path || active?.name || active?.label
+    || terminal?.path || terminal?.name || terminal?.label
+    || ''
+  const role = dstRoleTitle(roleSource)
   // The braille frame for this render's clock reading: the header spinner and the in-flight
   // child call's spinner turn together on the tick while a child waits on a tool call
   // (v0.5.4), instead of freezing on the first frame.
   const frame = spinnerFrame(ctx.now)
   if (running) {
+    const idle = active?.status === 'idle'
+    const statusWord = idle ? 'idle' : 'running'
     const meta: Span[] = [{
-      text: `running${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
-      color: 'accent',
+      text: `${statusWord}${active === undefined || active.round === 0 ? '' : ` · r${active.round}`}${newest === undefined ? '' : ` · ${fitText(newest.text, 34)}`}`,
+      color: idle ? 'dim' : 'accent',
     }]
     // A subtle stable identifier tying a running lane to its `/subagents` row (the same
     // `#n` shown by `/subagents` and accepted by `/subagents cancel #n`). Only present
@@ -528,8 +707,10 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     if (activeIndex !== undefined) meta.push({ text: ` · #${activeIndex}`, dim: true })
     // Live elapsed time since the child started (its own `startedAt`, falling back to when
     // the lane was dispatched), counting up on every tick while the call is in flight.
-    const runStart = active?.startedAt ?? (call.startedAt > 0 ? call.startedAt : undefined)
-    const elapsed = elapsedMillis(ctx.now, runStart)
+    const runStart = active !== undefined && active.startedAt > 0
+      ? active.startedAt
+      : call.startedAt > 0 ? call.startedAt : undefined
+    const elapsed = elapsedMillis(ctx.now, runStart) ?? active?.elapsedMs
     if (elapsed !== undefined) meta.push({ text: `  ${formatCallDuration(elapsed)}`, dim: true })
     push(dstHeaderSpans(frame, 'accent', role, mission, meta, 'accent', width, rail), branchWidth)
     // Clicking a running lane folds the child rows away entirely (override === false);
@@ -547,7 +728,8 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
       // The child's newest step is the one it is on now (spinner); every earlier one has
       // already been left behind (green tick, or red cross when it reported a failure). A
       // narration step has no tool glyph at all.
-      const inFlight = index === windowed.shown.length - 1 && steps[steps.length - 1] === step
+      const inFlight = index === windowed.shown.length - 1
+        && steps[steps.length - 1] === step
       const stepFailed = dstStepFailed(step)
       const glyph = stepFailed ? CALL_FAIL : inFlight ? frame : CALL_OK
       const glyphColor = stepFailed ? 'err' : inFlight ? 'accent' : 'ok'
@@ -555,6 +737,44 @@ export function renderSubagentLane(entry: ToolEntry, ctx: LogContext, folds: Fol
     }
     return out
   }
+  if (terminal !== undefined) {
+    const failed = terminal.status === 'error' || result?.status === 'error'
+    const duration = terminal.durationMs ?? terminal.elapsedMs ?? result?.durationMs
+    const statusLabel = failed ? 'error' : terminal.status === 'done' ? 'done' : terminal.status
+    const meta: Span[] = [{ text: statusLabel, ...(failed ? { color: 'err' } : { dim: true }) }]
+    if (duration !== undefined && Number.isFinite(duration) && duration >= 0) {
+      meta.push({ text: ` · ${formatCallDuration(duration)}`, dim: true })
+    }
+    push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width, rail), branchWidth)
+    const bodyText = terminal.latestText ?? result?.output ?? ''
+    if (open) {
+      const body = bodyText.replace(/\n+$/, '')
+      if (body.trim().length > 0) {
+        const lines = markdownLines(body, Math.max(10, width - railWidth))
+        const shown: RenderedLine[] = lines.length > BODY_ROW_LIMIT
+          ? [...lines.slice(0, BODY_ROW_LIMIT), { spans: [{ text: `… +${lines.length - BODY_ROW_LIMIT} lines`, dim: true }] }]
+          : lines
+        for (const line of shown) {
+          const spans = failed ? line.spans.map(span => ({ ...span, color: 'err' })) : line.spans
+          pushRow(out, [...rail.subrow(), ...spans], railWidth, width, target, line.softWrap === true)
+        }
+      }
+      if (result?.diffs !== undefined) {
+        for (const line of diffViewLines(result.diffs, width, open, rail)) {
+          push(line.spans, line.decor ?? 0)
+        }
+      }
+    } else if (failed) {
+      const tail = bodyText.replace(/\n+$/, '').split('\n').map(oneLine).filter(line => line.length > 0).slice(-2)
+      for (const line of tail) {
+        push(clampRow([...rail.subrow(), { text: fitText(line, Math.max(12, width - railWidth)), color: 'err', dim: true }], width), railWidth)
+      }
+    }
+    return out
+  }
+  // Legacy fallback: a result with no matching child state (older bridges or synthetic
+  // fixtures), rendered exactly from the tool result.
+  if (result === undefined) return out
   const failed = result.status === 'error'
   const meta: Span[] = [{ text: statusText(result), ...(failed ? { color: 'err' } : { dim: true }) }]
   push(dstHeaderSpans(failed ? CALL_FAIL : CALL_OK, failed ? 'err' : 'ok', role, mission, meta, undefined, width, rail), branchWidth)
@@ -648,12 +868,12 @@ export function dstActivityStatus(
   runningTool: ToolCallItem | undefined,
   _nowMs: number,
 ): ActivityStatus | undefined {
-  if (runningTool === undefined || runningTool.name !== 'subagent') return undefined
-  const active = liveChildFor(runningTool, dstState(state))
-  if (active === undefined) return undefined
-  const newest = active.steps[active.steps.length - 1]
+  if (runningTool === undefined || !SUBAGENT_LANE_TOOLS.has(runningTool.name)) return undefined
+  const active = findSubagentChild({ call: runningTool }, dstState(state))
+  if (active === undefined || active.status !== 'running') return undefined
+  const newest = active.steps[active.steps.length - 1]?.text ?? active.latestText
   if (newest === undefined) return { doing: 'Running subagent' }
-  const summary = oneLine(newest.text)
+  const summary = oneLine(newest)
   return { doing: summary.length === 0 ? 'Running subagent' : `Subagent · ${summary}` }
 }
 
@@ -679,7 +899,8 @@ export function dstArgSummary(name: string, args: Record<string, unknown>): stri
     case 'web_fetch':
     case 'firecrawl_scrape':
       return firstString(args, 'url', 'uri')
-    case 'subagent': {
+    case 'subagent':
+    case 'subagent_fork': {
       const who = firstString(args, 'agent', 'name', 'type')
       const what = firstString(args, 'description', 'task', 'prompt')
       return [who, what].filter((part): part is string => part !== undefined).join(' · ') || undefined

@@ -18,7 +18,8 @@ import { btwActivityStatus, btwCardMarkdown, isLiveBtwItem, renderBtwCard, runni
 import type { ProfileController, ProfileExtension, ProfileOverlaySpec } from '../types.js'
 import {
   dstActivityStatus, dstArgSummary, dstFooterBadges, dstTimelineDockLines, dstTodoDockLines, planMarkdown,
-  renderPlanExitResult, renderSubagentLane, renderTimelineToolResult, renderTodoResult, todoListLines,
+  dstSubagentDockLines, isDstSubagentTool, renderPlanExitResult, renderSubagentLane, renderTimelineToolResult,
+  renderTodoResult, todoListLines,
 } from './render.js'
 import {
   applyDstNotification, applyDstSessionEvent, askDstBtw, cancelDstBtw, dstState, normalizeTodos,
@@ -44,10 +45,11 @@ function busyState(state: SessionState): boolean {
  * screen (v0.5.4).
  */
 function hasRunningSubagentLane(state: SessionState): boolean {
+  if (Object.values(dstState(state).subagents).some(entry => entry.status === 'running')) return true
   const answered = new Set<string>()
   for (const item of state.items) if (item.kind === 'tool-result') answered.add(item.callId)
   return state.items.some(item =>
-    item.kind === 'tool-call' && item.name === 'subagent' && !answered.has(item.callId))
+    item.kind === 'tool-call' && isDstSubagentTool(item.name) && !answered.has(item.callId))
 }
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -164,7 +166,13 @@ export const dstProfile: ProfileExtension = {
     { name: '/skills', about: 'list loaded skills (/skills [filter])', group: 'Session', kind: 'local', requires: 'dst/skills' },
     { name: '/mcp', about: 'show configured MCP servers and their status', group: 'Session', kind: 'local', requires: 'dst/mcp' },
     { name: '/jobs', about: 'list background jobs (/jobs kill <id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstJobs },
-    { name: '/subagents', about: 'list active and recent subagents (/subagents cancel <#|id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstSubagentCancel },
+    {
+      name: '/subagents',
+      about: 'list active and recent subagents (/subagents cancel <#|id|path>)',
+      group: 'Session',
+      kind: 'local',
+      requires: [BRIDGE_METHODS.dstSubagentCancel, BRIDGE_METHODS.dstSubagents],
+    },
     { name: '/timeline', about: 'view the session timeline (Tasks / Reports); /timeline @file imports a checkpoint', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.timelineState },
   ],
   dynamicCommands: skillCommands,
@@ -181,11 +189,12 @@ export const dstProfile: ProfileExtension = {
     footerBadges: (state, width) => dstFooterBadges(state, width),
     dockLines: (state, width) => [
       ...dstTimelineDockLines(state, width),
+      ...dstSubagentDockLines(state, width),
       ...dstTodoDockLines(state, width),
     ],
   },
   tools: {
-    isLaneTool: name => name === 'subagent',
+    isLaneTool: name => isDstSubagentTool(name),
     toolArgSummary: (name, args) => dstArgSummary(name, args),
     renderToolLane: (entry, ctx, folds) => renderSubagentLane(entry, ctx, folds),
     renderToolResult(entry, ctx, open, target) {

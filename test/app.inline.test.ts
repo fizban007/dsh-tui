@@ -10595,6 +10595,51 @@ describe('profile dock (chrome.dockLines)', () => {
     app.unmount()
     await tick()
   })
+
+  it('paints a running-only subagent strip above the composer and hides it when idle', async () => {
+    const runningChild = {
+      childId: 'kid', targetSessionId: 'kid', runId: 'r1', provider: 'spawn',
+      name: 'explorer', path: 'explorer', status: 'running', round: 2, startedAt: 0, elapsedMs: 12_000,
+      steps: [{ tool: 'read', args: 'src/a.ts', text: 'read src/a.ts' }],
+    }
+    const running = dockState({}, { subagents: { kid: runningChild } })
+    const { controller, set } = fakeController(running)
+    const { app, stdout } = mountDebug(controller, 100, 24)
+    await tick()
+    let frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    const subagentRow = frame.findIndex(row => row.includes('Subagents 1 running'))
+    const composerRow = frame.findIndex(row => row.includes('Ask anything'))
+    expect(subagentRow).toBeGreaterThan(-1)
+    expect(composerRow).toBeGreaterThan(subagentRow)
+    expect(frame[subagentRow]).toContain('#1 explorer')
+    expect(frame[subagentRow]).toContain('read src/a.ts')
+    expect(frame[subagentRow]).toContain('/subagents')
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(true)
+
+    // Once the child is no longer running the strip takes zero rows and the frame stays exact.
+    set(dockState({}, { subagents: { kid: { ...runningChild, status: 'done', durationMs: 12_000 } } }))
+    await tick()
+    frame = screenRows(stdout.frames().at(-1) ?? '')
+    expect(frame).toHaveLength(24)
+    expect(frame.some(row => row.includes('Subagents 1 running') || row.includes('1 agents'))).toBe(false)
+    expect(frame.some(row => row.includes('#1 explorer'))).toBe(false)
+    expect(frame.some(row => row.includes('Todos 1/2'))).toBe(true)
+    app.unmount()
+    await tick()
+
+    // Inline mode paints the same live strip once, above the composer, not as a replayed row.
+    const inline = fakeController(running)
+    ;(inline.controller as unknown as { profile?: unknown }).profile = dstProfile
+    const mounted = mountInline(inline.controller)
+    await tick()
+    mounted.app.unmount()
+    await tick()
+    const inlineFrame = stripAnsi(mounted.stdout.lastFrame())
+    expect(inlineFrame).toContain('Subagents 1 running')
+    expect(inlineFrame.indexOf('Subagents 1 running')).toBeLessThan(inlineFrame.indexOf('› '))
+    expect(stripAnsi(mounted.stdout.text()).split('Subagents 1 running').length - 1).toBe(1)
+  }, 20_000)
 })
 
 describe('composer editing polish (Piece #5: word jumps, draft undo, draft stash)', () => {

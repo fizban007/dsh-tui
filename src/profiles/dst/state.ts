@@ -14,6 +14,7 @@
 import type { ContextSkill } from '../../core/context.js'
 import { BRIDGE_METHODS, BRIDGE_TIMELINE_NOTIFICATION } from '../../core/bridge-contract.js'
 import type { Item } from '../../core/session.js'
+import { sanitizeTerminalText } from '../../ui/text.js'
 import { askBtwWith, cancelBtwWith } from '../btw.js'
 import type { ProfileNotificationHost } from '../types.js'
 import {
@@ -64,7 +65,19 @@ export interface DstSubagentProgress {
   runId: string
   /** The subagent provider / agent the runner named, when it named one. */
   provider?: string
-  status: 'running' | 'done' | 'error'
+  /** Canonical model-facing name/path and durable creation label, when known. */
+  name?: string
+  label?: string
+  path?: string
+  /** Durable direct creator session id. */
+  parentSessionId?: string
+  /** Depth below the active tree root (direct children are 1). */
+  depth?: number
+  /** Durable child mode (`continuable`, `one-shot`, `external`, `unknown`). */
+  mode?: string
+  /** Whether the activation owns a local Agent, when the runner reported it. */
+  local?: boolean
+  status: DstSubagentStatus
   stopReason?: string
   /** Recent child tool calls, oldest first (a bounded ring). */
   steps: DstSubagentStep[]
@@ -72,6 +85,16 @@ export interface DstSubagentProgress {
   round: number
   startedAt: number
   durationMs?: number
+  /** Latest bounded assistant-text excerpt reported by the child's stream. */
+  latestText?: string
+  /** Whether the latest closed child turn completed normally (from `subagentTiming`). */
+  lastTurnCompleted?: boolean
+  /** Bounded provider token totals, when a `tokenUsage` projection was readable. */
+  tokens?: DstSubagentTokens
+  /** Elapsed time from durable timing stats (running: settled + active; inactive: settled). */
+  elapsedMs?: number
+  /** Shared tree capacity, when the snapshot reported it on a live root. */
+  capacity?: DstSubagentCapacity
 }
 
 /** One subagent row with the stable 1-based index `/subagents` shows and accepts. */
@@ -83,16 +106,93 @@ export interface DstSubagentRow {
   entry: DstSubagentProgress
 }
 
+/** Durable live status a subagent row can carry. */
+export type DstSubagentStatus = 'running' | 'idle' | 'done' | 'error' | 'inactive' | 'external'
+
+/** Bounded provider token totals carried from a durable `tokenUsage` projection. */
+export interface DstSubagentTokens {
+  uncachedInputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  total: number
+}
+
+export interface DstSubagentCapacity {
+  running: number
+  limit: number
+}
+
+/** Normalized timing stats from the bridge's `subagentTiming` projection. */
+export interface DstSubagentTiming {
+  settledMs: number
+  activeSince?: number
+  elapsedMs: number
+  lastTurnCompleted?: boolean
+}
+
+/** One normalized child row from a `dst/subagents` snapshot. */
+export interface DstSubagentSnapshotRow {
+  kind?: 'child' | 'diagnostic'
+  id: string
+  parentId?: string
+  depth?: number
+  path?: string
+  name?: string
+  label?: string
+  mode?: string
+  provider?: string
+  status?: DstSubagentStatus
+  activity?: 'running' | 'inactive'
+  reason?: 'corrupt' | 'unsupported' | 'unavailable'
+  hasChildren?: boolean
+  local?: boolean
+  timing?: DstSubagentTiming
+  tokens?: DstSubagentTokens
+  capacity?: DstSubagentCapacity
+}
+
+/** One catalog diagnostic row, shown without inventing a child Session. */
+export interface DstSubagentDiagnostic {
+  kind: 'diagnostic'
+  id: string
+  parentId?: string
+  depth?: number
+  path?: string
+  name?: string
+  reason: 'corrupt' | 'unsupported' | 'unavailable'
+}
+
+/** Normalized bounded `dst/subagents` reply. */
+export interface DstSubagentSnapshot {
+  sessionId?: string
+  rows: DstSubagentSnapshotRow[]
+  diagnostics: DstSubagentDiagnostic[]
+  capacity?: DstSubagentCapacity
+  truncated?: number
+}
+
 /** The durable child session id a cancel request must address for one subagent row. */
 export function dstSubagentTarget(entry: DstSubagentProgress): string {
   const target = (entry as { targetSessionId?: unknown }).targetSessionId
   return typeof target === 'string' && target.length > 0 ? target : entry.childId
 }
 
+function subagentStatusRank(status: DstSubagentStatus): number {
+  if (status === 'running') return 0
+  if (status === 'idle') return 1
+  return 2
+}
+
+function subagentOrderKey(entry: DstSubagentProgress): string {
+  return (entry.path ?? entry.name ?? entry.label ?? dstSubagentTarget(entry)).toLowerCase()
+}
+
 /**
  * Order subagents the way the `/subagents` card and subagent lanes read them: running
- * children first (oldest started first, so indices stay stable as new ones arrive), then
- * recent finished children (most recent first). Every row gets its 1-based index.
+ * children first (oldest started first), then idle children (oldest first), then recent
+ * finished/inactive children (most recent first), with a deterministic fallback
+ * (depth, path/name/id) for rows with no start timestamp. Every row gets its 1-based index.
  */
 export function orderDstSubagents(subagents: Record<string, DstSubagentProgress>): DstSubagentRow[] {
   const started = (entry: DstSubagentProgress): number | undefined => (
@@ -102,17 +202,29 @@ export function orderDstSubagents(subagents: Record<string, DstSubagentProgress>
   )
   const rows = Object.entries(subagents ?? {}).map(([childId, entry]) => ({ childId, entry }))
   rows.sort((left, right) => {
-    const leftRunning = left.entry.status === 'running'
-    const rightRunning = right.entry.status === 'running'
-    if (leftRunning !== rightRunning) return leftRunning ? -1 : 1
+    const leftRank = subagentStatusRank(left.entry.status)
+    const rightRank = subagentStatusRank(right.entry.status)
+    if (leftRank !== rightRank) return leftRank - rightRank
     const leftStarted = started(left.entry)
     const rightStarted = started(right.entry)
     if (leftStarted !== rightStarted) {
       if (leftStarted === undefined) return 1
       if (rightStarted === undefined) return -1
-      return leftRunning ? leftStarted - rightStarted : rightStarted - leftStarted
+      return leftRank <= 1 ? leftStarted - rightStarted : rightStarted - leftStarted
     }
-    return dstSubagentTarget(left.entry).localeCompare(dstSubagentTarget(right.entry))
+    const leftDepth = typeof left.entry.depth === 'number' && Number.isFinite(left.entry.depth)
+      ? Math.max(0, Math.trunc(left.entry.depth))
+      : undefined
+    const rightDepth = typeof right.entry.depth === 'number' && Number.isFinite(right.entry.depth)
+      ? Math.max(0, Math.trunc(right.entry.depth))
+      : undefined
+    if (leftDepth !== rightDepth) {
+      if (leftDepth === undefined) return 1
+      if (rightDepth === undefined) return -1
+      return leftDepth - rightDepth
+    }
+    return subagentOrderKey(left.entry).localeCompare(subagentOrderKey(right.entry))
+      || dstSubagentTarget(left.entry).localeCompare(dstSubagentTarget(right.entry))
       || left.childId.localeCompare(right.childId)
   })
   return rows.map((row, index) => ({ index: index + 1, ...row }))
@@ -152,6 +264,255 @@ export interface DstState {
 const SUBAGENT_STEP_LIMIT = 12
 /** Characters kept of one child tool call's argument summary. */
 const SUBAGENT_ARGS_LIMIT = 80
+/** Recent finished/inactive rows retained across `turn/end` and in merged state. */
+export const MAX_RECENT_DST_SUBAGENTS = 50
+/** Rows parsed from one `dst/subagents` snapshot reply. */
+const MAX_SUBAGENT_SNAPSHOT_ROWS = 200
+
+const DST_SUBAGENT_STATUSES: ReadonlySet<string> = new Set<DstSubagentStatus>([
+  'running', 'idle', 'done', 'error', 'inactive', 'external',
+])
+
+function cleanSubagentText(value: unknown, max: number): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return ''
+  const text = sanitizeTerminalText(String(value)).replace(/\s+/g, ' ').trim()
+  if (text.length <= max) return text
+  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`
+}
+
+function finiteNonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined
+}
+
+function normalizeSubagentStatus(value: unknown): DstSubagentStatus | undefined {
+  return typeof value === 'string' && DST_SUBAGENT_STATUSES.has(value)
+    ? value as DstSubagentStatus
+    : undefined
+}
+
+function normalizeSubagentTokens(raw: unknown): DstSubagentTokens | undefined {
+  if (!isRecord(raw)) return undefined
+  const hasField = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'total']
+    .some(key => key in raw)
+  if (!hasField) return undefined
+  const uncachedInputTokens = finiteNonNegativeInteger(raw.uncachedInputTokens) ?? 0
+  const outputTokens = finiteNonNegativeInteger(raw.outputTokens) ?? 0
+  const cacheReadTokens = finiteNonNegativeInteger(raw.cacheReadTokens) ?? 0
+  const cacheWriteTokens = finiteNonNegativeInteger(raw.cacheWriteTokens) ?? 0
+  const reportedTotal = finiteNonNegativeInteger(raw.total)
+  return {
+    uncachedInputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    total: reportedTotal ?? (uncachedInputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+  }
+}
+
+function normalizeSubagentTiming(raw: unknown): DstSubagentTiming | undefined {
+  if (!isRecord(raw)) return undefined
+  if (!('settledMs' in raw) && !('activeSince' in raw) && !('elapsedMs' in raw) && !('lastTurnCompleted' in raw)) {
+    return undefined
+  }
+  const settledMs = finiteNonNegativeInteger(raw.settledMs) ?? 0
+  const activeSince = finiteNonNegativeInteger(raw.activeSince)
+  const elapsedMs = finiteNonNegativeInteger(raw.elapsedMs)
+    ?? (settledMs + (activeSince === undefined ? 0 : Math.max(0, Date.now() - activeSince)))
+  return {
+    settledMs,
+    elapsedMs,
+    ...(activeSince === undefined ? {} : { activeSince }),
+    ...(typeof raw.lastTurnCompleted === 'boolean' ? { lastTurnCompleted: raw.lastTurnCompleted } : {}),
+  }
+}
+
+function normalizeSubagentCapacity(raw: unknown): DstSubagentCapacity | undefined {
+  if (!isRecord(raw)) return undefined
+  const running = finiteNonNegativeInteger(raw.running)
+  const limit = finiteNonNegativeInteger(raw.limit)
+  if (running === undefined || limit === undefined || limit <= 0) return undefined
+  return { running, limit }
+}
+
+/**
+ * Normalize one untrusted `dst/subagents` reply into bounded child rows and catalog
+ * diagnostics. Every display string is control/bidi-stripped and width-bounded; timing,
+ * token and capacity figures are clamped to non-negative integers.
+ */
+export function normalizeDstSubagentSnapshot(raw: unknown): DstSubagentSnapshot {
+  const record = isRecord(raw) ? raw : {}
+  const rawRows: unknown[] = Array.isArray(raw)
+    ? raw
+    : Array.isArray(record.descendants) ? record.descendants : []
+  const rows: DstSubagentSnapshotRow[] = []
+  const diagnostics: DstSubagentDiagnostic[] = []
+  let truncated = finiteNonNegativeInteger(record.truncated)
+  for (const rawRow of rawRows) {
+    if (rows.length + diagnostics.length >= MAX_SUBAGENT_SNAPSHOT_ROWS) {
+      truncated = (truncated ?? 0) + 1
+      continue
+    }
+    if (!isRecord(rawRow)) continue
+    const id = cleanSubagentText(rawRow.id, 160)
+    if (id.length === 0) continue
+    const parentId = cleanSubagentText(rawRow.parentId, 160)
+    const depth = finiteNonNegativeInteger(rawRow.depth)
+    const path = cleanSubagentText(rawRow.path, 240)
+    if (rawRow.kind === 'diagnostic') {
+      const rawReason = typeof rawRow.reason === 'string' ? rawRow.reason : ''
+      const reason = rawReason === 'corrupt' || rawReason === 'unsupported' || rawReason === 'unavailable'
+        ? rawReason
+        : 'unavailable'
+      const name = path || cleanSubagentText(rawRow.name, 160) || id
+      diagnostics.push({
+        kind: 'diagnostic',
+        id,
+        ...(parentId.length === 0 ? {} : { parentId }),
+        ...(depth === undefined ? {} : { depth }),
+        ...(path.length === 0 ? {} : { path }),
+        name,
+        reason,
+      })
+      continue
+    }
+    const name = cleanSubagentText(rawRow.name, 160)
+    const label = cleanSubagentText(rawRow.label, 160)
+    const mode = cleanSubagentText(rawRow.mode, 32)
+    const provider = cleanSubagentText(rawRow.provider, 64)
+    const rawStatus = normalizeSubagentStatus(rawRow.status)
+    const status: DstSubagentStatus = rawStatus ?? (mode === 'external' ? 'external' : 'inactive')
+    const timing = normalizeSubagentTiming(rawRow.timing)
+    const tokens = normalizeSubagentTokens(rawRow.tokens)
+    const capacity = normalizeSubagentCapacity(rawRow.capacity)
+    const activity = rawRow.activity === 'running' || rawRow.activity === 'inactive' ? rawRow.activity : undefined
+    rows.push({
+      kind: 'child',
+      id,
+      ...(parentId.length === 0 ? {} : { parentId }),
+      ...(depth === undefined ? {} : { depth }),
+      ...(path.length === 0 ? {} : { path }),
+      ...(name.length === 0 ? {} : { name }),
+      ...(label.length === 0 ? {} : { label }),
+      ...(mode.length === 0 ? {} : { mode }),
+      ...(provider.length === 0 ? {} : { provider }),
+      status,
+      ...(activity === undefined ? {} : { activity }),
+      ...(rawRow.hasChildren === true ? { hasChildren: true } : {}),
+      ...(typeof rawRow.local === 'boolean' ? { local: rawRow.local } : {}),
+      ...(timing === undefined ? {} : { timing }),
+      ...(tokens === undefined ? {} : { tokens }),
+      ...(capacity === undefined ? {} : { capacity }),
+    })
+  }
+  const capacity = normalizeSubagentCapacity(record.capacity)
+  const sessionId = typeof record.sessionId === 'string' && record.sessionId.length > 0
+    ? cleanSubagentText(record.sessionId, 160)
+    : undefined
+  return {
+    rows,
+    diagnostics,
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(capacity === undefined ? {} : { capacity }),
+    ...(truncated === undefined || truncated === 0 ? {} : { truncated }),
+  }
+}
+
+/**
+ * Merge authoritative `dst/subagents` snapshot rows with live progress entries. Snapshot
+ * metadata/status is authoritative for listed children, while an already-live row keeps
+ * its steps/round/startedAt/latest text/terminal outcome so a refresh never blanks live
+ * activity. Live-only rows absent from a bounded snapshot are preserved.
+ */
+export function mergeDstSubagentSnapshot(
+  rows: readonly DstSubagentSnapshotRow[],
+  live: Record<string, DstSubagentProgress>,
+  capacity?: DstSubagentCapacity,
+): Record<string, DstSubagentProgress> {
+  const next: Record<string, DstSubagentProgress> = { ...live }
+  for (const row of rows) {
+    if (row.kind === 'diagnostic') continue
+    const id = typeof row.id === 'string' ? row.id : ''
+    if (id.length === 0) continue
+    const previous = live[id]
+    const snapshotStatus = row.status ?? previous?.status ?? 'inactive'
+    const status: DstSubagentStatus = snapshotStatus === 'inactive'
+      && previous !== undefined
+      && (previous.status === 'done' || previous.status === 'error')
+      ? previous.status
+      : snapshotStatus
+    const provider = row.provider ?? previous?.provider
+    const path = row.path ?? previous?.path
+    const name = row.name ?? previous?.name
+    const label = row.label ?? previous?.label
+    const parentSessionId = row.parentId ?? previous?.parentSessionId
+    const depth = row.depth ?? previous?.depth
+    const mode = row.mode ?? previous?.mode
+    const local = row.local ?? previous?.local
+    const elapsedMs = row.timing?.elapsedMs ?? previous?.elapsedMs
+    const lastTurnCompleted = row.timing?.lastTurnCompleted ?? previous?.lastTurnCompleted
+    const tokens = row.tokens ?? previous?.tokens
+    const rowCapacity = capacity ?? row.capacity ?? previous?.capacity
+    const startedAt = previous?.startedAt
+      ?? (row.timing?.activeSince !== undefined ? row.timing.activeSince : 0)
+    const terminal = status !== 'running' && status !== 'idle' && status !== 'external'
+    const durationMs = previous?.durationMs ?? (terminal ? elapsedMs : undefined)
+    next[id] = {
+      childId: id,
+      targetSessionId: previous?.targetSessionId ?? id,
+      runId: previous?.runId ?? id,
+      ...(provider === undefined ? {} : { provider }),
+      ...(path === undefined ? {} : { path }),
+      ...(name === undefined ? {} : { name }),
+      ...(label === undefined ? {} : { label }),
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+      ...(depth === undefined ? {} : { depth }),
+      ...(mode === undefined ? {} : { mode }),
+      ...(local === undefined ? {} : { local }),
+      status,
+      ...(previous?.stopReason === undefined ? {} : { stopReason: previous.stopReason }),
+      steps: previous?.steps ?? [],
+      round: previous?.round ?? 0,
+      startedAt,
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(previous?.latestText === undefined ? {} : { latestText: previous.latestText }),
+      ...(lastTurnCompleted === undefined ? {} : { lastTurnCompleted }),
+      ...(tokens === undefined ? {} : { tokens }),
+      ...(elapsedMs === undefined ? {} : { elapsedMs }),
+      ...(rowCapacity === undefined ? {} : { capacity: rowCapacity }),
+    }
+  }
+  return boundRecentSubagents(next) ?? next
+}
+
+/** Prune finished/inactive rows beyond the recent cap while always keeping live rows. */
+function boundRecentSubagents(
+  subagents: Record<string, DstSubagentProgress>,
+): Record<string, DstSubagentProgress> | undefined {
+  const entries = Object.entries(subagents)
+  const finished = entries.filter(([, entry]) => entry.status !== 'running' && entry.status !== 'idle')
+  if (finished.length <= MAX_RECENT_DST_SUBAGENTS) return undefined
+  const ranked = [...finished].sort((left, right) => {
+    const leftStarted = typeof left[1].startedAt === 'number' && Number.isFinite(left[1].startedAt) && left[1].startedAt > 0
+      ? left[1].startedAt : undefined
+    const rightStarted = typeof right[1].startedAt === 'number' && Number.isFinite(right[1].startedAt) && right[1].startedAt > 0
+      ? right[1].startedAt : undefined
+    if (leftStarted !== rightStarted) {
+      if (leftStarted === undefined) return 1
+      if (rightStarted === undefined) return -1
+      return rightStarted - leftStarted
+    }
+    return subagentOrderKey(left[1]).localeCompare(subagentOrderKey(right[1]))
+      || left[0].localeCompare(right[0])
+  })
+  const kept = new Set(ranked.slice(0, MAX_RECENT_DST_SUBAGENTS).map(([id]) => id))
+  const next: Record<string, DstSubagentProgress> = {}
+  for (const [id, entry] of entries) {
+    if (entry.status === 'running' || entry.status === 'idle' || kept.has(id)) next[id] = entry
+  }
+  return next
+}
 
 /** A fresh, empty DST state: no plan, no goal, no todos, no subagents. */
 export function emptyDstState(): DstState {
@@ -203,8 +564,19 @@ function sameTodos(left: readonly DstTodo[], right: readonly DstTodo[]): boolean
 function sameSubagent(left: DstSubagentProgress | undefined, right: DstSubagentProgress): boolean {
   if (left === undefined) return false
   if (dstSubagentTarget(left) !== dstSubagentTarget(right)) return false
+  if (left.provider !== right.provider || left.name !== right.name || left.label !== right.label
+    || left.path !== right.path || left.parentSessionId !== right.parentSessionId || left.depth !== right.depth
+    || left.mode !== right.mode || left.local !== right.local) return false
   if (left.runId !== right.runId || left.status !== right.status || left.round !== right.round) return false
   if (left.stopReason !== right.stopReason || left.durationMs !== right.durationMs) return false
+  if (left.latestText !== right.latestText || left.lastTurnCompleted !== right.lastTurnCompleted
+    || left.elapsedMs !== right.elapsedMs || left.startedAt !== right.startedAt) return false
+  if (left.tokens?.uncachedInputTokens !== right.tokens?.uncachedInputTokens
+    || left.tokens?.outputTokens !== right.tokens?.outputTokens
+    || left.tokens?.cacheReadTokens !== right.tokens?.cacheReadTokens
+    || left.tokens?.cacheWriteTokens !== right.tokens?.cacheWriteTokens
+    || left.tokens?.total !== right.tokens?.total) return false
+  if (left.capacity?.running !== right.capacity?.running || left.capacity?.limit !== right.capacity?.limit) return false
   if (left.steps.length !== right.steps.length) return false
   return left.steps.every((step, index) => {
     const other = right.steps[index]
@@ -261,10 +633,10 @@ export function normalizeTodos(raw: unknown): DstTodo[] {
  * `plan/mode` sets plan mode, `goal/change` creates, edits, pauses, resumes, completes,
  * blocks or clears the goal, `todo/write` replaces the checklist (whole-list last-wins)
  * and clears its stale flag, `turn/start` marks the last checklist stale so a finished
- * list stops lingering in the next turn, and `turn/end` drops the finished subagent
- * entries of the turn that just closed. Live events and the replayed log of a resumed
- * session go through the same code, so a resumed session shows the same plan, goal and
- * todo list the live one did.
+ * list stops lingering in the next turn, and `turn/end` bounds retained finished subagent
+ * rows (keeping all live rows). Live events and the replayed log of a resumed session go
+ * through the same code, so a resumed session shows the same plan, goal and todo list the
+ * live one did.
  */
 export function applyDstSessionEvent(
   event: { type?: string; data?: Record<string, any> } | undefined,
@@ -372,14 +744,10 @@ export function applyDstSessionEvent(
       return
     }
     case 'turn/end': {
-      // Finished children belong to the turn that just closed; a still-running child is
-      // kept so an open lane keeps its steps until its tool result lands.
-      const entries = Object.entries(current.subagents)
-      if (!entries.some(([, entry]) => entry.status !== 'running')) return
-      const subagents: Record<string, DstSubagentProgress> = {}
-      for (const [childId, entry] of entries) {
-        if (entry.status === 'running') subagents[childId] = entry
-      }
+      // Finished children remain visible across the turn boundary (bounded to the most
+      // recent 50); live rows are always kept so a running lane keeps its steps.
+      const subagents = boundRecentSubagents(current.subagents)
+      if (subagents === undefined) return
       host.set({ profileState: { ...current, subagents } })
       return
     }
@@ -397,8 +765,9 @@ function stepFailedFlag(params: Record<string, any>): boolean {
 
 /** One child's tool call as a bounded, one-line step row. */
 function subagentStep(params: Record<string, any>): DstSubagentStep | undefined {
-  const tool = typeof params.tool === 'string' && params.tool.length > 0 ? params.tool : undefined
-  const raw = typeof params.summary === 'string' ? params.summary.replace(/\s+/g, ' ').trim() : ''
+  const toolRaw = cleanSubagentText(params.tool, 40)
+  const tool = toolRaw.length > 0 ? toolRaw : undefined
+  const raw = cleanSubagentText(params.summary, SUBAGENT_ARGS_LIMIT)
   const args = raw.length > SUBAGENT_ARGS_LIMIT ? `${raw.slice(0, SUBAGENT_ARGS_LIMIT - 1)}…` : raw
   const text = tool === undefined ? args : args.length === 0 ? tool : `${tool} ${args}`
   if (text.length === 0) return undefined
@@ -408,6 +777,31 @@ function subagentStep(params: Record<string, any>): DstSubagentStep | undefined 
     ...(stepFailedFlag(params) ? { failed: true } : {}),
     text,
   }
+}
+
+type SubagentMetadata = Pick<
+  DstSubagentProgress,
+  'provider' | 'name' | 'label' | 'path' | 'parentSessionId' | 'depth' | 'mode' | 'local'
+>
+
+function subagentMetadata(params: Record<string, any>): SubagentMetadata {
+  const out: SubagentMetadata = {}
+  const provider = cleanSubagentText(params.provider, 64)
+  if (provider.length > 0) out.provider = provider
+  const path = cleanSubagentText(params.path, 240)
+  if (path.length > 0) out.path = path
+  const name = cleanSubagentText(params.name, 160)
+  if (name.length > 0) out.name = name
+  const label = cleanSubagentText(params.label, 160)
+  if (label.length > 0) out.label = label
+  const parentSessionId = cleanSubagentText(params.parentSessionId, 160)
+  if (parentSessionId.length > 0) out.parentSessionId = parentSessionId
+  const depth = finiteNonNegativeInteger(params.depth)
+  if (depth !== undefined) out.depth = depth
+  const mode = cleanSubagentText(params.mode, 32)
+  if (mode.length > 0) out.mode = mode
+  if (typeof params.local === 'boolean') out.local = params.local
+  return out
 }
 
 /**
@@ -461,6 +855,7 @@ export function applyDstNotification(
   }
   const current = dstState(host.state)
   const previous = current.subagents[childId]
+  const metadata = subagentMetadata(params)
   // Only a `start` opens a lane: a step, tool or end for a child this session never saw
   // start belongs to a run it is not following, and inventing a lane for it would leave
   // an entry nothing ever retires.
@@ -478,29 +873,77 @@ export function applyDstNotification(
   }
   let next: DstSubagentProgress
   switch (phase) {
-    case 'start':
-      next = {
+    case 'start': {
+      const incomingRunId = typeof params.runId === 'string' && params.runId.length > 0
+        ? params.runId
+        : (previous?.runId ?? childId)
+      const sameRun = previous !== undefined && previous.runId === incomingRunId
+      const started: DstSubagentProgress = {
+        ...base,
+        ...metadata,
         childId,
         targetSessionId: typeof params.targetSessionId === 'string' && params.targetSessionId.length > 0
           ? params.targetSessionId
-          : childId,
-        runId: typeof params.runId === 'string' && params.runId.length > 0 ? params.runId : childId,
-        ...(typeof params.provider === 'string' && params.provider.length > 0 ? { provider: params.provider } : {}),
+          : (previous?.targetSessionId ?? childId),
+        runId: incomingRunId,
         status: 'running',
-        steps: previous?.steps ?? [],
-        round: previous?.round ?? 0,
-        startedAt: Date.now(),
+        steps: sameRun && previous !== undefined ? previous.steps : [],
+        round: sameRun && previous !== undefined ? previous.round : 0,
+        startedAt: sameRun && previous !== undefined ? previous.startedAt : Date.now(),
+      }
+      if (!sameRun) {
+        delete started.stopReason
+        delete started.durationMs
+        delete started.latestText
+        delete started.lastTurnCompleted
+        delete started.elapsedMs
+      }
+      next = started
+      break
+    }
+    case 'catalog': {
+      next = {
+        ...base,
+        ...metadata,
+        childId,
+        targetSessionId: typeof params.targetSessionId === 'string' && params.targetSessionId.length > 0
+          ? params.targetSessionId
+          : base.targetSessionId,
+        runId: base.runId,
+        status: base.status,
       }
       break
+    }
+    case 'status': {
+      const status = params.status === 'running' || params.status === 'idle' ? params.status : undefined
+      if (status === undefined) return true
+      next = {
+        ...base,
+        ...metadata,
+        status,
+      }
+      break
+    }
+    case 'message': {
+      const text = cleanSubagentText(params.text ?? params.summary, 160)
+      if (text.length === 0) return true
+      next = {
+        ...base,
+        ...metadata,
+        status: base.status,
+        latestText: text,
+      }
+      break
+    }
     case 'step':
-      next = { ...base, status: 'running', round: base.round + 1 }
+      next = { ...base, ...metadata, status: 'running', round: base.round + 1 }
       break
     case 'tool': {
       const step = subagentStep(params)
       if (step === undefined) return true
       const steps = [...base.steps, step]
       while (steps.length > SUBAGENT_STEP_LIMIT) steps.shift()
-      next = { ...base, status: 'running', steps }
+      next = { ...base, ...metadata, status: 'running', steps }
       break
     }
     case 'tool-end': {
@@ -516,7 +959,7 @@ export function applyDstNotification(
       }
       if (target < 0) return true
       const steps = base.steps.map((step, index) => (index === target ? { ...step, failed: true } : step))
-      next = { ...base, status: 'running', steps }
+      next = { ...base, ...metadata, status: base.status, steps }
       break
     }
     case 'end': {
@@ -527,9 +970,13 @@ export function applyDstNotification(
         : Math.max(0, Date.now() - base.startedAt)
       next = {
         ...base,
+        ...metadata,
         status: failed ? 'error' : 'done',
         ...(stopReason === undefined ? {} : { stopReason }),
         durationMs,
+        ...(typeof params.lastAssistantText === 'string' && params.lastAssistantText.length > 0
+          ? { latestText: cleanSubagentText(params.lastAssistantText, 400) }
+          : {}),
       }
       break
     }

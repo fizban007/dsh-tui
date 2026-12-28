@@ -159,6 +159,8 @@ export const BRIDGE_METHODS = {
   pluginsSetBundleEnabled: 'plugins/set-bundle-enabled',
   /** Cancel one live subagent child session through the host's subagent runner. */
   dstSubagentCancel: 'dst/subagent-cancel',
+  /** List durable descendant subagent sessions with live status and bounded stats. */
+  dstSubagents: 'dst/subagents',
   /** List bounded background jobs owned by a session through the host's job registry. */
   dstJobs: 'dst/jobs',
   /** Request cancellation of one background job through the host's job registry. */

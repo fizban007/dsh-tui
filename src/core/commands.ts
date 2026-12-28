@@ -8,11 +8,12 @@ export interface CommandSpec {
   group: string
   kind: CommandKind
   /**
-   * Optional bridge capability a local command needs (e.g. an advertised extension
-   * verb). Hidden from the menu and `/help` when the profile's `bridgeMethods` are
-   * known and omit it; `undefined` capabilities mean unknown, so nothing is hidden.
+   * Optional bridge capability (or any-of list of capabilities) a local command needs
+   * (e.g. an advertised extension verb). Hidden from the menu and `/help` when the
+   * profile's `bridgeMethods` are known and omit every listed verb; `undefined`
+   * capabilities mean unknown, so nothing is hidden.
    */
-  requires?: string
+  requires?: string | readonly string[]
 }
 
 export const COMMAND_GROUPS: Array<{ group: string; commands: CommandSpec[] }> = [
@@ -183,7 +184,9 @@ export function commandAvailable(
   capabilities?: readonly string[],
 ): boolean {
   if (command.requires !== undefined) {
-    return capabilities === undefined || capabilities.includes(command.requires)
+    if (capabilities === undefined) return true
+    const required = typeof command.requires === 'string' ? [command.requires] : command.requires
+    return required.some(verb => capabilities.includes(verb))
   }
   if (command.kind === 'native') return available === undefined || available.has(command.name)
   if (command.name === '/preset') return capabilities === undefined || capabilities.includes(BRIDGE_METHODS.presetList)

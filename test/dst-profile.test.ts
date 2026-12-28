@@ -104,8 +104,8 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
     ctx.emit('subagent/start', info)
     expect(events).toEqual([
       {
-        sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
-        phase: 'start',
+        sessionId: 'parent', parentSessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1',
+        runId: 'run-1', provider: 'explorer', depth: 1, local: true, phase: 'start',
       },
     ])
 
@@ -114,47 +114,51 @@ describe('bridge subagent progress (src/bridge/dst.ts)', () => {
       type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: JSON.stringify({ path: 'src/a.ts', lines: 20 }) },
     })
     expect(events[1]).toEqual({
-      sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
+      sessionId: 'parent', parentSessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1',
+      runId: 'run-1', provider: 'explorer', depth: 1, local: true,
       phase: 'tool', tool: 'read', summary: 'src/a.ts 20',
     })
 
     ctx.emit('session/event', { id: 'child-1' }, { type: 'step/start', data: {} })
     expect(events[2]).toEqual({
-      sessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1', runId: 'run-1', provider: 'explorer',
-      phase: 'step',
+      sessionId: 'parent', parentSessionId: 'parent', childId: 'child-1', targetSessionId: 'child-1',
+      runId: 'run-1', provider: 'explorer', depth: 1, local: true, phase: 'step',
     })
 
-    // Unrelated session events, and child events that are not lane activity, are not relayed.
+    // Unrelated session events and child events that are not lane activity are not relayed;
+    // assistant/message contributes a bounded text excerpt.
     ctx.emit('session/event', { id: 'someone-else' }, { type: 'tool/call', data: { name: 'bash', arguments: '{}' } })
     ctx.emit('session/event', { id: 'child-1' }, { type: 'assistant/message', data: { text: 'hi' } })
     ctx.emit('session/event', { id: 'child-1' }, { type: 'tool/result', data: {} })
     ctx.emit('session/event', undefined, { type: 'tool/call', data: { name: 'read', arguments: '{}' } })
-    expect(events).toHaveLength(3)
+    expect(events).toHaveLength(4)
+    expect(events[3]).toMatchObject({ phase: 'message', text: 'hi' })
 
     // A failed child tool result is relayed as `tool-end` so the lane can draw its red cross
     // and pin the call in the compact tail (a successful result is not relayed).
     ctx.emit('session/event', { id: 'child-1' }, { type: 'tool/result', data: { error: { message: 'boom' } } })
-    expect(events[3]).toMatchObject({
+    expect(events[4]).toMatchObject({
       sessionId: 'parent', childId: 'child-1', runId: 'run-1', provider: 'explorer', phase: 'tool-end', failed: true,
     })
 
     ctx.emit('subagent/end', { ...info, stopReason: 'completed' })
-    expect(events[4]).toMatchObject({
+    expect(events[5]).toMatchObject({
       sessionId: 'parent', childId: 'child-1', runId: 'run-1', phase: 'end', stopReason: 'completed',
     })
-    expect(events[4]?.durationMs).toBeGreaterThanOrEqual(0)
+    expect(events[5]?.durationMs).toBeGreaterThanOrEqual(0)
 
     // After the end the child is forgotten: its events are no longer relayed.
     ctx.emit('session/event', { id: 'child-1' }, { type: 'tool/call', data: { name: 'read', arguments: '{}' } })
-    expect(events).toHaveLength(5)
+    expect(events).toHaveLength(6)
 
     // The disposer detaches every listener, so a late event reaches nothing.
     dispose()
     expect(ctx.handlers.get('subagent/start')).toEqual([])
     expect(ctx.handlers.get('subagent/end')).toEqual([])
     expect(ctx.handlers.get('session/event')).toEqual([])
+    expect(ctx.handlers.get('agent/status')).toEqual([])
     ctx.emit('subagent/start', info)
-    expect(events).toHaveLength(5)
+    expect(events).toHaveLength(6)
   })
 
   it('closes a tracked child even when the end payload omits its parent', () => {
@@ -418,7 +422,7 @@ describe('dst state folding', () => {
     })
   })
 
-  it('drops finished subagents on turn/end while keeping plan, goal and todos', () => {
+  it('retains finished subagents across turn/end while keeping plan, goal and todos', () => {
     const base = stateWith()
     const dst: DstState = {
       planActive: true,
@@ -433,7 +437,7 @@ describe('dst state folding', () => {
     const { host, snapshot } = fakeHost({ ...base, profileState: dst })
     applyDstSessionEvent({ type: 'turn/end', data: { reason: 'completed' } }, host)
     const next = dstState(snapshot())
-    expect(Object.keys(next.subagents)).toEqual(['live'])
+    expect(Object.keys(next.subagents)).toEqual(['done', 'failed', 'live'])
     expect(next.planActive).toBe(true)
     expect(next.goal?.objective).toBe('g')
     expect(next.todos).toHaveLength(1)
@@ -579,7 +583,7 @@ describe('dstProfile session state (live, replay, reset)', () => {
     expect(Object.keys(state)).not.toContain('todos')
   })
 
-  it('folds the subagent progress stream and drops finished lanes at turn/end', () => {
+  it('folds the subagent progress stream and retains finished lanes at turn/end', () => {
     const { connection, notify } = fakeBridge()
     const controller = new SessionController(connection)
     const sessionId = controller.getSnapshot().sessionId
@@ -603,7 +607,7 @@ describe('dstProfile session state (live, replay, reset)', () => {
     notify('dsh-tui/subagent-progress', { sessionId, childId: 'kid', runId: 'r1', phase: 'end', stopReason: 'completed', durationMs: 900 })
     expect(dstState(controller.getSnapshot()).subagents['kid']).toMatchObject({ status: 'done', durationMs: 900 })
     notify('session.event', { sessionId, event: { type: 'turn/end', data: { reason: 'completed' } } })
-    expect(dstState(controller.getSnapshot()).subagents).toEqual({})
+    expect(dstState(controller.getSnapshot()).subagents['kid']).toMatchObject({ status: 'done', durationMs: 900 })
   })
 
   it('replays a resumed session log into plan mode, goal and todos, and clears them on /new', async () => {

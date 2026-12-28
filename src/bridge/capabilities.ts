@@ -77,6 +77,7 @@ export type BridgeServiceName =
   | 'flareAnswerFormat'
   | 'flareCompactionThreshold'
   | 'subagents'
+  | 'subagentList'
   | 'subagentCancel'
   | 'jobs'
   | 'jobKill'
@@ -131,6 +132,11 @@ export interface BridgeServiceAvailability {
   flareCompactionThreshold?: boolean
   /** The profile mounts the subagent runner (`@deepseek-ai/dsh-subagent` provides `subagents`). */
   subagents?: boolean
+  /**
+   * The mounted subagent runner exposes `listDescendants(rootSessionId)` (both 0.3.x
+   * and 0.4.x `ctx.subagents`): the DST `/subagents` authoritative snapshot verb.
+   */
+  subagentList?: boolean
   /**
    * The mounted subagent runner exposes `interrupt(targetSessionId, authority)`
    * (both 0.3.x and 0.4.x `ctx.subagents`): the DST `/subagents cancel` command's verb.
@@ -277,8 +283,9 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'dst/mcp', anyOf: ['mcpManager', 'mcpResources'] },
   // DST subagent control and background-job views: each verb is gated on the exact
   // callable it uses, so a bare profile or an older service advertises only what it can
-  // serve. The Flare template disables `subagent` and `jobs`, keeping all three off Flare.
+  // serve. The Flare template disables `subagent` and `jobs`, keeping all four off Flare.
   { method: BRIDGE_METHODS.dstSubagentCancel, needs: 'subagentCancel' },
+  { method: BRIDGE_METHODS.dstSubagents, needs: 'subagentList' },
   { method: BRIDGE_METHODS.dstJobs, needs: 'jobs' },
   { method: BRIDGE_METHODS.dstJobKill, needs: 'jobKill' },
   // Read-only `timeline` projection snapshot; gated on the mounted dsh-timeline service
@@ -600,6 +607,7 @@ export function probeServiceAvailability(
     flareCompactionThreshold: hasFunction(flare, 'setCompactionThreshold')
       && hasFunction(compaction, 'setCompactionThreshold'),
     subagents: subagents !== undefined,
+    subagentList: hasFunction(subagents, 'listDescendants'),
     subagentCancel: hasFunction(subagents, 'interrupt'),
     jobs: hasFunction(jobs, 'list'),
     jobKill: hasFunction(jobs, 'kill'),

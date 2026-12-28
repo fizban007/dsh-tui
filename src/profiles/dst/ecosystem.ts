@@ -13,7 +13,9 @@ import type { ContextMcpServer, ContextSkill } from '../../core/context.js'
 import type { Span } from '../../ui/text.js'
 import type { ProfileController, ProfileNotificationHost } from '../types.js'
 import {
-  dstState, dstSubagentTarget, orderDstSubagents, type DstSubagentProgress, type DstSubagentRow,
+  dstState, dstSubagentTarget, mergeDstSubagentSnapshot, normalizeDstSubagentSnapshot, orderDstSubagents,
+  type DstSubagentCapacity, type DstSubagentDiagnostic, type DstSubagentProgress, type DstSubagentRow,
+  type DstSubagentSnapshot,
 } from './state.js'
 
 const OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
@@ -527,9 +529,18 @@ export async function showDstJobs(controller: ProfileController, rawArgs: string
 
 function subagentStatusColor(status: string): string {
   if (status === 'running') return 'accent'
+  if (status === 'idle') return 'accent'
   if (status === 'done') return 'ok'
   if (status === 'error') return 'err'
+  if (status === 'external') return 'warn'
   return 'dim'
+}
+
+function formatSubagentTokens(tokens: { total: number }): string {
+  const total = Number.isFinite(tokens.total) ? Math.max(0, Math.trunc(tokens.total)) : 0
+  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(1)}M tok`
+  if (total >= 1_000) return `${(total / 1_000).toFixed(1)}k tok`
+  return `${total} tok`
 }
 
 /**
@@ -540,46 +551,84 @@ function subagentStatusColor(status: string): string {
  */
 export function subagentsCardLines(
   rows: readonly DstSubagentRow[],
-  options: { canCancel?: boolean } = {},
+  options: {
+    canCancel?: boolean
+    capacity?: DstSubagentCapacity
+    diagnostics?: readonly DstSubagentDiagnostic[]
+  } = {},
 ): Span[][] {
-  if (rows.length === 0) return [[{ text: 'No subagents in this session.', dim: true }]]
+  const diagnostics = options.diagnostics ?? []
+  if (rows.length === 0 && diagnostics.length === 0) return [[{ text: 'No subagents in this session.', dim: true }]]
   const running = rows.filter(row => row.entry.status === 'running').length
-  const finished = rows.length - running
+  const idle = rows.filter(row => row.entry.status === 'idle').length
+  const finished = rows.length - running - idle
   const counts: string[] = []
   if (running > 0) counts.push(`${running} running`)
+  if (idle > 0) counts.push(`${idle} idle`)
   if (finished > 0) counts.push(`${finished} recent`)
+  if (diagnostics.length > 0) counts.push(`${diagnostics.length} diagnostic`)
+  const capacity = options.capacity !== undefined && options.capacity.limit > 0
+    ? ` · capacity ${options.capacity.running}/${options.capacity.limit}`
+    : ''
   const out: Span[][] = [[
-    { text: `Subagents (${counts.join(' · ')})`, color: 'accent', bold: true },
+    { text: `Subagents (${counts.join(' · ')})${capacity}`, color: 'accent', bold: true },
   ]]
   const shown = rows.slice(0, MAX_SUBAGENT_ROWS)
   for (const row of shown) {
     const entry: DstSubagentProgress = row.entry
     const target = dstSubagentTarget(entry)
     const status = oneLine(entry.status, 24) || 'unknown'
+    const role = oneLine(entry.path ?? entry.name ?? entry.provider, 80) || 'subagent'
+    const provider = oneLine(entry.provider, 64)
+    const mode = oneLine(entry.mode, 32)
+    const label = oneLine(entry.label, 80)
     const head: Span[] = [
       { text: '  ' },
       { text: `#${row.index}`, bold: true },
       { text: ' · ' },
       { text: shortDisplayId(oneLine(target, 120), 8), dim: true },
       { text: ` · ${status}`, color: subagentStatusColor(status) },
-      { text: ` · ${oneLine(entry.provider, 40) || 'subagent'}` },
+      { text: ` · ${role}` },
     ]
-    if (status === 'running') {
-      const latest = entry.steps.at(-1)
+    if (label.length > 0 && label.toLowerCase() !== role.toLowerCase()) head.push({ text: ` · ${label}`, dim: true })
+    if (provider.length > 0 && provider.toLowerCase() !== role.toLowerCase()) head.push({ text: ` · ${provider}`, dim: true })
+    if (mode.length > 0) head.push({ text: ` · ${mode}`, dim: true })
+    if (status === 'running' || status === 'idle') {
+      const latest = entry.steps.at(-1)?.text ?? entry.latestText
       if (latest !== undefined) {
-        const activity = oneLine(latest.text, 80)
+        const activity = oneLine(latest, 80)
         if (activity.length > 0) head.push({ text: ` · ${activity}`, dim: true })
       }
-    } else if (typeof entry.durationMs === 'number' && Number.isFinite(entry.durationMs) && entry.durationMs >= 0) {
-      head.push({ text: ` · ${formatCardDuration(entry.durationMs)}`, dim: true })
+      if (typeof entry.elapsedMs === 'number' && Number.isFinite(entry.elapsedMs) && entry.elapsedMs >= 0) {
+        head.push({ text: ` · ${formatCardDuration(entry.elapsedMs)}`, dim: true })
+      }
+    } else {
+      const duration = entry.durationMs ?? entry.elapsedMs
+      if (typeof duration === 'number' && Number.isFinite(duration) && duration >= 0) {
+        head.push({ text: ` · ${formatCardDuration(duration)}`, dim: true })
+      }
+    }
+    if (entry.tokens !== undefined && entry.tokens.total > 0) {
+      head.push({ text: ` · ${formatSubagentTokens(entry.tokens)}`, dim: true })
     }
     out.push(head)
   }
-  if (rows.length > shown.length) {
-    out.push([{ text: `  … +${rows.length - shown.length} more`, dim: true }])
+  const diagnosticsRoom = Math.max(0, MAX_SUBAGENT_ROWS - shown.length)
+  const shownDiagnostics = diagnostics.slice(0, diagnosticsRoom)
+  for (const diagnostic of shownDiagnostics) {
+    const label = oneLine(diagnostic.path ?? diagnostic.name ?? diagnostic.id, 120) || oneLine(diagnostic.id, 120)
+    out.push([
+      { text: '  ⚠ ' },
+      { text: label, bold: true },
+      { text: ` · diagnostic · ${oneLine(diagnostic.reason, 24)}`, color: 'warn' },
+    ])
+  }
+  const overflow = rows.length - shown.length + (diagnostics.length - shownDiagnostics.length)
+  if (overflow > 0) {
+    out.push([{ text: `  … +${overflow} more`, dim: true }])
   }
   if (running > 0 && options.canCancel !== false) {
-    out.push([{ text: '  /subagents cancel <#|id>', dim: true }])
+    out.push([{ text: '  /subagents cancel <#|id|path>', dim: true }])
   }
   return out
 }
@@ -603,20 +652,27 @@ function resolveSubagentReference(rows: readonly DstSubagentRow[], raw: string):
     return row.entry.status === 'running' ? { kind: 'row', row } : { kind: 'not-running', row }
   }
   const targetOf = (row: DstSubagentRow): string => dstSubagentTarget(row.entry)
+  const lower = raw.toLowerCase()
+  const matchesName = (row: DstSubagentRow, value: string): boolean => (
+    [row.entry.path, row.entry.name, row.entry.label]
+      .some(entry => typeof entry === 'string' && entry.length > 0 && entry.toLowerCase() === value.toLowerCase())
+  )
   const matchesId = (row: DstSubagentRow, value: string): boolean => (
     targetOf(row) === value || row.childId === value || row.entry.childId === value
+    || targetOf(row).toLowerCase() === value.toLowerCase() || row.childId.toLowerCase() === value.toLowerCase()
   )
-  const exact = rows.filter(row => matchesId(row, raw))
+  const exact = rows.filter(row => matchesId(row, raw) || matchesName(row, raw))
   if (exact.length > 1) return { kind: 'ambiguous' }
   if (exact.length === 1) {
     const row = exact[0]!
     return row.entry.status === 'running' ? { kind: 'row', row } : { kind: 'not-running', row }
   }
-  const lower = raw.toLowerCase()
   const prefixed = rows.filter(row => {
     const target = targetOf(row).toLowerCase()
     return target.startsWith(lower) || row.childId.toLowerCase().startsWith(lower)
       || row.entry.childId.toLowerCase().startsWith(lower)
+      || [row.entry.path, row.entry.name]
+        .some(entry => typeof entry === 'string' && entry.length > 0 && entry.toLowerCase().startsWith(lower))
   })
   if (prefixed.length > 1) return { kind: 'ambiguous' }
   if (prefixed.length === 0) return { kind: 'none' }
@@ -648,26 +704,120 @@ async function cancelSubagentRow(controller: ProfileController, row: DstSubagent
   }
 }
 
-/** `/subagents` — show active and recent subagents; `/subagents cancel [#|id]` cancels one. */
+type SubagentSnapshotFetch =
+  | { kind: 'unavailable' }
+  | { kind: 'stale' }
+  | { kind: 'error'; message: string }
+  | { kind: 'ok'; snapshot: DstSubagentSnapshot }
+
+async function fetchSubagentSnapshot(
+  controller: ProfileController,
+  sessionId: string,
+): Promise<SubagentSnapshotFetch> {
+  if (!controller.getSnapshot().bridgeMethods.includes(BRIDGE_METHODS.dstSubagents)) {
+    return { kind: 'unavailable' }
+  }
+  let raw: unknown
+  try {
+    raw = await controller.profileHost.request(BRIDGE_METHODS.dstSubagents, { sessionId })
+  } catch (error) {
+    if (controller.getSnapshot().sessionId !== sessionId) return { kind: 'stale' }
+    return { kind: 'error', message: errorMessage(error) }
+  }
+  if (controller.getSnapshot().sessionId !== sessionId) return { kind: 'stale' }
+  const snapshot = normalizeDstSubagentSnapshot(raw)
+  if (snapshot.sessionId !== undefined && snapshot.sessionId !== sessionId) return { kind: 'stale' }
+  return { kind: 'ok', snapshot }
+}
+
+type SubagentRowsResult =
+  | { kind: 'ok'; rows: DstSubagentRow[]; diagnostics: DstSubagentDiagnostic[]; capacity?: DstSubagentCapacity }
+  | { kind: 'stale' }
+  | { kind: 'error'; message: string }
+
+async function loadSubagentRows(controller: ProfileController, sessionId: string): Promise<SubagentRowsResult> {
+  const live = dstState(controller.getSnapshot()).subagents
+  const fetched = await fetchSubagentSnapshot(controller, sessionId)
+  if (fetched.kind === 'stale') return { kind: 'stale' }
+  if (fetched.kind === 'error') return { kind: 'error', message: fetched.message }
+  if (fetched.kind === 'ok') {
+    const current = dstState(controller.getSnapshot())
+    const merged = mergeDstSubagentSnapshot(fetched.snapshot.rows, current.subagents, fetched.snapshot.capacity)
+    if (Object.keys(merged).length > 0 || Object.keys(current.subagents).length > 0) {
+      controller.profileHost.set({ profileState: { ...current, subagents: merged } })
+    }
+    return {
+      kind: 'ok',
+      rows: orderDstSubagents(merged),
+      diagnostics: fetched.snapshot.diagnostics,
+      ...(fetched.snapshot.capacity === undefined ? {} : { capacity: fetched.snapshot.capacity }),
+    }
+  }
+  return { kind: 'ok', rows: orderDstSubagents(live), diagnostics: [] }
+}
+
+/** `/subagents` — show active and recent subagents; `/subagents cancel [#|id|path]` cancels one. */
 export async function showDstSubagents(controller: ProfileController, rawArgs: string): Promise<void> {
   const snapshot = controller.getSnapshot()
   const host = controller.profileHost
-  if (!snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentCancel)) {
+  const hasCancel = snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentCancel)
+  const hasList = snapshot.bridgeMethods.includes(BRIDGE_METHODS.dstSubagents)
+  if (!hasCancel && !hasList) {
     host.addNotice('subagents need the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
     return
   }
   const trimmed = String(rawArgs ?? '').trim()
-  const rows = orderDstSubagents(dstState(snapshot).subagents)
+  const sessionId = snapshot.sessionId
   if (trimmed.length === 0) {
-    controller.addInfo(subagentsCardLines(rows, { canCancel: true }))
+    let rows: DstSubagentRow[]
+    let diagnostics: DstSubagentDiagnostic[] = []
+    let capacity: DstSubagentCapacity | undefined
+    if (hasList) {
+      const loaded = await loadSubagentRows(controller, sessionId)
+      if (loaded.kind === 'stale') return
+      if (loaded.kind === 'error') {
+        host.addNotice(`subagents failed: ${loaded.message}`, 'err')
+        return
+      }
+      rows = loaded.rows
+      diagnostics = loaded.diagnostics
+      capacity = loaded.capacity
+    } else {
+      rows = orderDstSubagents(dstState(snapshot).subagents)
+    }
+    controller.addInfo(subagentsCardLines(rows, {
+      canCancel: hasCancel,
+      ...(capacity === undefined ? {} : { capacity }),
+      ...(diagnostics.length === 0 ? {} : { diagnostics }),
+    }))
     return
   }
   const tokens = trimmed.split(/\s+/)
   if (tokens[0]!.toLowerCase() !== 'cancel') {
-    host.addNotice('Usage: /subagents [cancel [#|id]]', 'dim')
+    host.addNotice('Usage: /subagents [cancel [#|id|path]]', 'dim')
+    return
+  }
+  if (!hasCancel) {
+    host.addNotice('subagent cancel needs the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
     return
   }
   const args = tokens.slice(1)
+  if (args.length > 1) {
+    host.addNotice('Usage: /subagents cancel [#|id|path]', 'dim')
+    return
+  }
+  let rows: DstSubagentRow[]
+  if (hasList) {
+    const loaded = await loadSubagentRows(controller, sessionId)
+    if (loaded.kind === 'stale') return
+    if (loaded.kind === 'error') {
+      host.addNotice(`subagents failed: ${loaded.message}`, 'err')
+      return
+    }
+    rows = loaded.rows
+  } else {
+    rows = orderDstSubagents(dstState(snapshot).subagents)
+  }
   if (args.length === 0) {
     const running = rows.filter(row => row.entry.status === 'running')
     if (running.length === 0) {
@@ -675,14 +825,10 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
       return
     }
     if (running.length > 1) {
-      host.addNotice(`${running.length} subagents are running — choose one with /subagents cancel <#|id>`, 'dim')
+      host.addNotice(`${running.length} subagents are running — choose one with /subagents cancel <#|id|path>`, 'dim')
       return
     }
     await cancelSubagentRow(controller, running[0]!)
-    return
-  }
-  if (args.length > 1) {
-    host.addNotice('Usage: /subagents cancel [#|id]', 'dim')
     return
   }
   const resolved = resolveSubagentReference(rows, args[0]!)

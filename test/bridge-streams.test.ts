@@ -98,7 +98,8 @@ describe('optional bridge streams (Wave C1)', () => {
     expect(notifications).toEqual([{
       method: 'dsh-tui/subagent-progress',
       params: {
-        sessionId: 'parent', childId: 'kid', targetSessionId: 'kid', runId: 'r1', provider: 'explorer', phase: 'start',
+        sessionId: 'parent', parentSessionId: 'parent', childId: 'kid', targetSessionId: 'kid',
+        runId: 'r1', provider: 'explorer', depth: 1, phase: 'start',
       },
     }])
 

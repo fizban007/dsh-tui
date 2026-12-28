@@ -15,8 +15,9 @@
  * assistant's final answer. `dst/skills` and `dst/mcp` expose bounded read-only views of
  * the mounted DSH skill registry and MCP server manager (no file reads, no config secrets).
  * `dst/subagent-cancel` interrupts one live child through `ctx.subagents.interrupt`,
- * while `dst/jobs` and `dst/job-kill` expose bounded, redacted views of `ctx.jobs` and
- * request cancellation of one owned job.
+ * `dst/subagents` lists the active session's durable descendants with live status and
+ * bounded timing/token stats, while `dst/jobs` and `dst/job-kill` expose bounded, redacted
+ * views of `ctx.jobs` and request cancellation of one owned job.
  *
  * Kept apart from `./plugin.ts` (and free of any dsh import) so it can be tested
  * against a fake Cordis context: the plugin hands in its own `ctx` and only wires the
@@ -34,8 +35,10 @@ import {
 
 /** One normalized subagent-progress event, as the TUI's DST profile consumes it. */
 export interface SubagentProgressEvent {
-  /** The session the `subagent` tool call belongs to (the parent). */
+  /** The active root session of the child's subagent tree. */
   sessionId: string
+  /** The durable direct creator session id (`SubagentRunInfo.parentSessionId`). */
+  parentSessionId?: string
   /** The child session's id (`SubagentRunInfo.id`). */
   childId: string
   /** Durable child session id accepted by `dst/subagent-cancel` (equal to `childId`). */
@@ -44,28 +47,239 @@ export interface SubagentProgressEvent {
   runId: string
   /** The subagent provider/agent name, when the runner reported one. */
   provider?: string
-  phase: 'start' | 'step' | 'tool' | 'tool-end' | 'end'
+  /** Depth below the root (direct children are 1), when known. */
+  depth?: number
+  /** Whether this activation owns a local Agent, when the runner reported it. */
+  local?: boolean
+  /** Canonical model-facing name/path, once known (catalog event or live names). */
+  name?: string
+  /** Full slash-separated name path when known. */
+  path?: string
+  /** Durable creation label (`description`), once known. */
+  label?: string
+  /** Durable child mode (`continuable`, `one-shot`, `external`, `unknown`). */
+  mode?: string
+  phase: 'start' | 'step' | 'tool' | 'tool-end' | 'end' | 'catalog' | 'status' | 'message'
   /** `phase: 'tool'` — the tool the child called (`tool-end`: the tool that finished). */
   tool?: string
   /** `phase: 'tool'` — its arguments on one compact line. */
   summary?: string
+  /** `phase: 'status'` — the child Agent's live lifecycle state. */
+  status?: 'running' | 'idle'
+  /** `phase: 'message'` — a bounded excerpt of the latest assistant text. */
+  text?: string
   /** `phase: 'tool-end'` — the call reported a failure (relayed so a lane can pin it). */
   failed?: boolean
   /** `phase: 'end'` — why the run stopped. */
   stopReason?: string
   /** `phase: 'end'` — how long the child ran. */
   durationMs?: number
+  /** `phase: 'end'` — a bounded excerpt of the closing assistant message. */
+  lastAssistantText?: string
 }
 
 /** Characters kept of a subagent tool call's argument summary. */
 const ARG_SUMMARY_LIMIT = 120
+/** Characters kept of a subagent tool-call step summary. */
+const SUBAGENT_EVENT_ARG_LIMIT = 120
+/** Characters kept of a live assistant-message excerpt. */
+const SUBAGENT_MESSAGE_LIMIT = 160
+/** Characters kept of a closing assistant message excerpt. */
+const SUBAGENT_END_TEXT_LIMIT = 400
+/** Bounds for the `dst/subagents` snapshot. */
+export const MAX_DST_SUBAGENTS = 100
+export const MAX_DST_SUBAGENT_DEPTH = 8
+/** Timeout for `ctx.subagents.listDescendants`. */
+const SUBAGENT_LIST_TIMEOUT_MS = 15_000
+/** Timeout for one cold projection-cache/observation enrichment. */
+const SUBAGENT_ENRICH_TIMEOUT_MS = 2_000
+/** Cold-child enrichment attempts per snapshot (bounded so a large history stays cheap). */
+const MAX_COLD_SUBAGENT_ENRICH = 20
+const MAX_SUBAGENT_ID = 160
+const MAX_SUBAGENT_NAME = 160
+const MAX_SUBAGENT_LABEL = 160
+const MAX_SUBAGENT_PATH = 240
+const MAX_SUBAGENT_MODE = 32
+const MAX_SUBAGENT_PROVIDER = 64
+
+const SUBAGENT_OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
+const SUBAGENT_CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
+const SUBAGENT_ESC_SEQUENCE = /\u001B[@-_]/gu
+const SUBAGENT_UNSAFE_DISPLAY = /[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+
+/** Strip terminal escape/control/bidi bytes, redact env secrets, and bound for display. */
+function sanitizeSubagentText(value: unknown, max: number): string {
+  if (typeof value !== 'string' || value.length === 0) return ''
+  const stripped = value
+    .replace(SUBAGENT_OSC_SEQUENCE, ' ')
+    .replace(SUBAGENT_CSI_SEQUENCE, ' ')
+    .replace(SUBAGENT_ESC_SEQUENCE, ' ')
+    .replace(SUBAGENT_UNSAFE_DISPLAY, ' ')
+  if (stripped.trim().length === 0) return ''
+  return boundText(redactSecrets(stripped, environmentSecretValues(process.env)), max)
+}
+
+/** One compact line from text (escape/control-safe), bounded without splitting surrogates. */
+function subagentExcerpt(value: unknown, max: number): string {
+  return sanitizeSubagentText(value, max)
+}
+
+/** The text blocks of an assistant/message or `lastAssistantMessage` content list. */
+function textFromContentBlocks(blocks: unknown): string {
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .map((block: any) => block !== null && typeof block === 'object'
+      && block.type === 'text' && typeof block.text === 'string' ? block.text : '')
+    .join('')
+}
+
+/** Bounded latest assistant text from one `assistant/message` event payload. */
+function assistantMessageText(event: any): string | undefined {
+  const data = event?.data ?? {}
+  const blocks = data?.message?.content ?? data?.content
+  const raw = Array.isArray(blocks)
+    ? textFromContentBlocks(blocks)
+    : typeof data?.text === 'string'
+      ? data.text
+      : typeof data?.message?.text === 'string' ? data.message.text : ''
+  const text = subagentExcerpt(raw, SUBAGENT_MESSAGE_LIMIT)
+  return text.length > 0 ? text : undefined
+}
+
+/** Bounded closing assistant text from `subagent/end.lastAssistantMessage` (or text output). */
+function closingMessageText(info: any): string | undefined {
+  const blocks = info?.lastAssistantMessage
+  const raw = Array.isArray(blocks)
+    ? (blocks.some(block => typeof block === 'string')
+        ? blocks.filter((block): block is string => typeof block === 'string').join('')
+        : textFromContentBlocks(blocks))
+    : typeof info?.lastAssistantText === 'string'
+      ? info.lastAssistantText
+      : typeof info?.output === 'string' ? info.output : ''
+  const text = subagentExcerpt(raw, SUBAGENT_END_TEXT_LIMIT)
+  return text.length > 0 ? text : undefined
+}
+
+/** Lightweight metadata remembered from live lifecycle/catalog events for snapshots. */
+interface CachedSubagentMeta {
+  provider?: string
+  name?: string
+  label?: string
+  mode?: string
+  path?: string
+  local?: boolean
+  depth?: number
+  parentSessionId?: string
+}
+const SUBAGENT_META_CACHE = new WeakMap<object, Map<string, CachedSubagentMeta>>()
+
+function cacheSubagentMeta(ctx: any, childId: string, patch: CachedSubagentMeta): void {
+  if (ctx === null || typeof ctx !== 'object' || childId.length === 0) return
+  let map = SUBAGENT_META_CACHE.get(ctx)
+  if (map === undefined) {
+    map = new Map()
+    SUBAGENT_META_CACHE.set(ctx, map)
+  }
+  const existing = map.get(childId) ?? {}
+  const next: CachedSubagentMeta = { ...existing }
+  if (patch.provider !== undefined) next.provider = patch.provider
+  if (patch.name !== undefined) next.name = patch.name
+  if (patch.label !== undefined) next.label = patch.label
+  if (patch.mode !== undefined) next.mode = patch.mode
+  if (patch.path !== undefined) next.path = patch.path
+  if (patch.local !== undefined) next.local = patch.local
+  if (patch.depth !== undefined) next.depth = patch.depth
+  if (patch.parentSessionId !== undefined) next.parentSessionId = patch.parentSessionId
+  map.set(childId, next)
+  while (map.size > 500) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+function cachedSubagentMeta(ctx: any, childId: string): CachedSubagentMeta | undefined {
+  if (ctx === null || typeof ctx !== 'object') return undefined
+  return SUBAGENT_META_CACHE.get(ctx)?.get(childId)
+}
+
+function safeAgentGet(agents: any, id: string): any {
+  if (!hasFunction(agents, 'get')) return undefined
+  try { return agents.get(id) } catch { return undefined }
+}
+
+function headerOfSession(ctx: any, agents: any, sessionId: string): any {
+  const agent = safeAgentGet(agents, sessionId)
+  const header = agent?.session?.header ?? agent?.header
+  if (header !== undefined && header !== null) return header
+  const sessions = serviceOf(ctx, 'sessions')
+  if (!hasFunction(sessions, 'get')) return undefined
+  try {
+    const session = sessions.get(sessionId)
+    return session?.header
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve a child's active tree root and (when derivable) its depth below it.
+ * Local children use the runner's authoritative `rootOf`; otherwise walk live
+ * `origin: 'subagent'` headers, treating an ordinary/forked root as the tree root.
+ */
+function resolveTreeRoot(
+  ctx: any,
+  subagents: any,
+  agents: any,
+  childId: string,
+  parentSessionId: string | undefined,
+): { rootSessionId: string; depth?: number } {
+  if (parentSessionId === undefined || parentSessionId.length === 0) return { rootSessionId: childId }
+  const childAgent = safeAgentGet(agents, childId)
+  let stopAt: string | undefined
+  if (childAgent !== undefined && hasFunction(subagents, 'rootOf')) {
+    try {
+      const root = subagents.rootOf(childAgent)
+      const rootId = typeof root?.id === 'string'
+        ? root.id
+        : typeof root?.session?.id === 'string' ? root.session.id : ''
+      if (rootId.length > 0) stopAt = rootId
+    } catch { /* fall back to header ancestry */ }
+  }
+  if (parentSessionId === stopAt) return { rootSessionId: parentSessionId, depth: 1 }
+  let cursor: string | undefined = parentSessionId
+  let depth = 1
+  const seen = new Set<string>()
+  while (cursor !== undefined && cursor.length > 0 && !seen.has(cursor) && depth <= 64) {
+    seen.add(cursor)
+    if (stopAt !== undefined && cursor === stopAt) return { rootSessionId: cursor, depth }
+    const header = headerOfSession(ctx, agents, cursor)
+    const next = typeof header?.parentSession === 'string' && header.parentSession.length > 0
+      ? header.parentSession
+      : undefined
+    if (next === undefined || header?.origin !== 'subagent') {
+      return { rootSessionId: stopAt ?? cursor, depth: stopAt === undefined ? depth : undefined }
+    }
+    cursor = next
+    depth += 1
+  }
+  return { rootSessionId: stopAt ?? parentSessionId, ...(stopAt === undefined ? { depth: 1 } : {}) }
+}
 
 /** A child run this column is following: everything the end event needs to report. */
 interface ChildRun {
+  childId: string
   parentSessionId: string
+  rootSessionId: string
   runId: string
   provider?: string
   startedAt: number
+  depth?: number
+  local?: boolean
+  name?: string
+  path?: string
+  label?: string
+  mode?: string
 }
 
 /** Whether this profile mounts the `subagents` service the stream relays. */
@@ -143,36 +357,136 @@ export function subscribeSubagentProgress(
   if (ctx === undefined || ctx === null || typeof ctx.on !== 'function') return () => {}
   if (!hasSubagentsService(ctx)) return () => {}
   const children = new Map<string, ChildRun>()
+  const agents = serviceOf(ctx, 'agents')
+  const subagents = serviceOf(ctx, 'subagents')
   const emit = (event: SubagentProgressEvent): void => {
     try { listener(event) } catch { /* a listener failure never breaks the run */ }
   }
-  const startOf = (info: any): { childId: string; parentSessionId: string; runId?: string; provider?: string } | undefined => {
+  const baseOf = (run: ChildRun): Omit<SubagentProgressEvent, 'phase'> => ({
+    sessionId: run.rootSessionId,
+    parentSessionId: run.parentSessionId,
+    childId: run.childId,
+    targetSessionId: run.childId,
+    runId: run.runId,
+    ...(run.provider === undefined ? {} : { provider: run.provider }),
+    ...(run.depth === undefined ? {} : { depth: run.depth }),
+    ...(run.local === undefined ? {} : { local: run.local }),
+    ...(run.name === undefined ? {} : { name: run.name }),
+    ...(run.path === undefined ? {} : { path: run.path }),
+    ...(run.label === undefined ? {} : { label: run.label }),
+    ...(run.mode === undefined ? {} : { mode: run.mode }),
+  })
+  const readIdentity = (childId: string): { name?: string; path?: string; label?: string; mode?: string } => {
+    const out: { name?: string; path?: string; label?: string; mode?: string } = {}
+    const childAgent = safeAgentGet(agents, childId)
+    if (childAgent !== undefined && hasFunction(subagents, 'namesOf')) {
+      try {
+        const names = subagents.namesOf(childAgent)
+        if (typeof names?.self === 'string' && names.self.length > 0 && names.self !== childId) {
+          const name = sanitizeSubagentText(names.self, MAX_SUBAGENT_NAME)
+          if (name.length > 0) {
+            out.name = name
+            out.path = sanitizeSubagentText(names.self, MAX_SUBAGENT_PATH)
+          }
+        }
+      } catch { /* names are best effort */ }
+    }
+    try {
+      const sessions = serviceOf(ctx, 'sessions')
+      const session = hasFunction(sessions, 'get') ? sessions.get(childId) : undefined
+      const projections = serviceOf(ctx, 'sessionProjections')
+      if (session !== undefined && session !== null && hasFunction(projections, 'getProjections')) {
+        const snapshot = projections.getProjections(session, ['subagent'])
+        const identity = snapshot?.values?.subagent
+        if (identity !== null && typeof identity === 'object') {
+          if (typeof identity.label === 'string') {
+            const label = sanitizeSubagentText(identity.label, MAX_SUBAGENT_LABEL)
+            if (label.length > 0) out.label = label
+          }
+          if (typeof identity.mode === 'string') {
+            const mode = sanitizeSubagentText(identity.mode, MAX_SUBAGENT_MODE)
+            if (mode.length > 0) out.mode = mode
+          }
+        }
+      }
+    } catch { /* descriptor projections are best effort */ }
+    return out
+  }
+  const startOf = (info: any): {
+    childId: string
+    parentSessionId: string
+    runId?: string
+    provider?: string
+    name?: string
+    path?: string
+    label?: string
+    mode?: string
+    depth?: number
+  } | undefined => {
     if (info === null || typeof info !== 'object') return undefined
     const childId = typeof info.id === 'string' ? info.id : ''
     const parentSessionId = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
     if (childId.length === 0 || parentSessionId.length === 0) return undefined
     const runId = typeof info.runId === 'string' && info.runId.length > 0 ? info.runId : undefined
-    const provider = typeof info.provider === 'string' && info.provider.length > 0 ? info.provider : undefined
-    return { childId, parentSessionId, ...(runId === undefined ? {} : { runId }), ...(provider === undefined ? {} : { provider }) }
+    const provider = typeof info.provider === 'string' && info.provider.length > 0
+      ? (sanitizeSubagentText(info.provider, MAX_SUBAGENT_PROVIDER) || info.provider)
+      : undefined
+    const name = sanitizeSubagentText(info.name, MAX_SUBAGENT_NAME)
+    const path = sanitizeSubagentText(info.path, MAX_SUBAGENT_PATH)
+    const label = sanitizeSubagentText(info.label, MAX_SUBAGENT_LABEL)
+    const mode = sanitizeSubagentText(info.mode, MAX_SUBAGENT_MODE)
+    const depth = finiteNonNegativeInt(info.depth)
+    return {
+      childId,
+      parentSessionId,
+      ...(runId === undefined ? {} : { runId }),
+      ...(provider === undefined ? {} : { provider }),
+      ...(name.length === 0 ? {} : { name }),
+      ...(path.length === 0 ? {} : { path }),
+      ...(label.length === 0 ? {} : { label }),
+      ...(mode.length === 0 ? {} : { mode }),
+      ...(depth === undefined ? {} : { depth }),
+    }
   }
   const offStart = listen(ctx, 'subagent/start', (info: any) => {
     const started = startOf(info)
     if (started === undefined) return
     const runId = started.runId ?? started.childId
-    children.set(started.childId, {
+    const parentRun = children.get(started.parentSessionId)
+    const tree = parentRun !== undefined
+      ? { rootSessionId: parentRun.rootSessionId, depth: parentRun.depth !== undefined ? parentRun.depth + 1 : 2 }
+      : resolveTreeRoot(ctx, subagents, agents, started.childId, started.parentSessionId)
+    const identity = readIdentity(started.childId)
+    const name = started.name ?? identity.name
+    const path = started.path ?? identity.path
+    const label = started.label ?? identity.label
+    const mode = started.mode ?? identity.mode
+    const run: ChildRun = {
+      childId: started.childId,
       parentSessionId: started.parentSessionId,
+      rootSessionId: tree.rootSessionId,
       runId,
       ...(started.provider === undefined ? {} : { provider: started.provider }),
       startedAt: Date.now(),
+      ...((started.depth ?? tree.depth) === undefined ? {} : { depth: started.depth ?? tree.depth }),
+      ...(typeof info.local === 'boolean' ? { local: info.local } : {}),
+      ...(name === undefined ? {} : { name }),
+      ...(path === undefined ? {} : { path }),
+      ...(label === undefined ? {} : { label }),
+      ...(mode === undefined ? {} : { mode }),
+    }
+    children.set(started.childId, run)
+    cacheSubagentMeta(ctx, run.childId, {
+      ...(run.provider === undefined ? {} : { provider: run.provider }),
+      ...(run.name === undefined ? {} : { name: run.name }),
+      ...(run.path === undefined ? {} : { path: run.path }),
+      ...(run.label === undefined ? {} : { label: run.label }),
+      ...(run.mode === undefined ? {} : { mode: run.mode }),
+      ...(run.local === undefined ? {} : { local: run.local }),
+      ...(run.depth === undefined ? {} : { depth: run.depth }),
+      parentSessionId: run.parentSessionId,
     })
-    emit({
-      sessionId: started.parentSessionId,
-      childId: started.childId,
-      targetSessionId: started.childId,
-      runId,
-      ...(started.provider === undefined ? {} : { provider: started.provider }),
-      phase: 'start',
-    })
+    emit({ ...baseOf(run), phase: 'start' })
   })
   const offEnd = listen(ctx, 'subagent/end', (info: any) => {
     if (info === null || typeof info !== 'object') return
@@ -185,36 +499,108 @@ export function subscribeSubagentProgress(
     const parentSessionId = typeof info.parentSessionId === 'string' && info.parentSessionId.length > 0
       ? info.parentSessionId
       : run?.parentSessionId
-    if (parentSessionId === undefined) return
+    if (parentSessionId === undefined || parentSessionId.length === 0) return
     const runId = typeof info.runId === 'string' && info.runId.length > 0 ? info.runId : (run?.runId ?? childId)
-    const provider = typeof info.provider === 'string' && info.provider.length > 0 ? info.provider : run?.provider
-    const stopReason = typeof info.stopReason === 'string' ? info.stopReason : undefined
-    emit({
-      sessionId: parentSessionId,
+    const provider = typeof info.provider === 'string' && info.provider.length > 0
+      ? (sanitizeSubagentText(info.provider, MAX_SUBAGENT_PROVIDER) || info.provider)
+      : run?.provider
+    const tree = run !== undefined
+      ? { rootSessionId: run.rootSessionId, ...(run.depth === undefined ? {} : { depth: run.depth }) }
+      : resolveTreeRoot(ctx, subagents, agents, childId, parentSessionId)
+    const cached = cachedSubagentMeta(ctx, childId)
+    const base: Omit<SubagentProgressEvent, 'phase'> = {
+      sessionId: tree.rootSessionId,
+      parentSessionId,
       childId,
       targetSessionId: childId,
       runId,
       ...(provider === undefined ? {} : { provider }),
+      ...(tree.depth === undefined ? {} : { depth: tree.depth }),
+      ...(run?.local !== undefined ? { local: run.local } : typeof info.local === 'boolean' ? { local: info.local } : {}),
+      ...((run?.name ?? cached?.name) === undefined ? {} : { name: run?.name ?? cached?.name }),
+      ...((run?.path ?? cached?.path) === undefined ? {} : { path: run?.path ?? cached?.path }),
+      ...((run?.label ?? cached?.label) === undefined ? {} : { label: run?.label ?? cached?.label }),
+      ...((run?.mode ?? cached?.mode) === undefined ? {} : { mode: run?.mode ?? cached?.mode }),
+    }
+    const stopReason = typeof info.stopReason === 'string' && info.stopReason.length > 0 ? info.stopReason : undefined
+    const lastAssistantText = closingMessageText(info)
+    emit({
+      ...base,
       phase: 'end',
       ...(stopReason === undefined ? {} : { stopReason }),
+      ...(lastAssistantText === undefined ? {} : { lastAssistantText }),
       durationMs: run === undefined ? 0 : Math.max(0, Date.now() - run.startedAt),
     })
   })
   const offEvent = listen(ctx, 'session/event', (session: any, event: any) => {
+    const type = typeof event?.type === 'string' ? event.type : ''
+    if (type === 'subagent/catalog') {
+      const data = event?.data ?? {}
+      const catalogChildId = typeof data.childId === 'string' ? data.childId : ''
+      if (catalogChildId.length === 0) return
+      const run = children.get(catalogChildId)
+      if (run === undefined) return
+      const segment = sanitizeSubagentText(data.name, MAX_SUBAGENT_NAME)
+      const label = sanitizeSubagentText(data.label, MAX_SUBAGENT_LABEL)
+      const mode = sanitizeSubagentText(data.mode, MAX_SUBAGENT_MODE)
+      let name = segment
+      let path: string | undefined
+      if (segment.length > 0) {
+        const parentRun = children.get(run.parentSessionId)
+        const parentMeta = parentRun ?? cachedSubagentMeta(ctx, run.parentSessionId)
+        const parentHeader = headerOfSession(ctx, agents, run.parentSessionId)
+        const parentIsSubagent = parentRun !== undefined
+          || (parentMeta !== undefined && (parentMeta.path !== undefined || parentMeta.name !== undefined))
+          || parentHeader?.origin === 'subagent'
+        if (parentIsSubagent) {
+          const parentPath = parentRun !== undefined
+            ? (parentRun.path ?? parentRun.name)
+            : (parentMeta?.path ?? parentMeta?.name)
+          if (parentPath !== undefined && parentPath.length > 0) {
+            path = sanitizeSubagentText(`${parentPath}/${segment}`, MAX_SUBAGENT_PATH)
+          } else if (run.path !== undefined && run.path.includes('/')) {
+            path = sanitizeSubagentText(
+              `${run.path.slice(0, run.path.lastIndexOf('/'))}/${segment}`,
+              MAX_SUBAGENT_PATH,
+            )
+          }
+        } else {
+          path = sanitizeSubagentText(segment, MAX_SUBAGENT_PATH)
+        }
+        name = path ?? segment
+        run.name = name
+        if (path !== undefined && path.length > 0) run.path = path
+      }
+      if (label.length > 0) run.label = label
+      if (mode.length > 0) run.mode = mode
+      cacheSubagentMeta(ctx, run.childId, {
+        ...(name.length > 0 ? { name } : {}),
+        ...(path !== undefined && path.length > 0 ? { path } : {}),
+        ...(label.length > 0 ? { label } : {}),
+        ...(mode.length > 0 ? { mode } : {}),
+      })
+      emit({
+        ...baseOf(run),
+        phase: 'catalog',
+        parentSessionId: run.parentSessionId,
+        ...(name.length > 0 ? { name } : {}),
+        ...(path !== undefined && path.length > 0 ? { path } : {}),
+        ...(label.length > 0 ? { label } : {}),
+        ...(mode.length > 0 ? { mode } : {}),
+      })
+      return
+    }
     const childId = typeof session?.id === 'string' ? session.id : ''
     const run = children.get(childId)
     if (run === undefined) return
-    const type = typeof event?.type === 'string' ? event.type : ''
     if (type === 'tool/call') {
       const data = event?.data ?? {}
-      const tool = typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool'
-      const summary = compactOneLineArgs(data.arguments)
+      const tool = (typeof data.name === 'string' && data.name.length > 0
+        ? sanitizeSubagentText(data.name, MAX_SUBAGENT_LABEL)
+        : '') || 'tool'
+      const summary = sanitizeSubagentText(compactOneLineArgs(data.arguments), SUBAGENT_EVENT_ARG_LIMIT)
       emit({
-        sessionId: run.parentSessionId,
-        childId,
-        targetSessionId: childId,
-        runId: run.runId,
-        ...(run.provider === undefined ? {} : { provider: run.provider }),
+        ...baseOf(run),
         phase: 'tool',
         tool,
         summary,
@@ -226,32 +612,49 @@ export function subscribeSubagentProgress(
       const message = (data.message ?? {}) as Record<string, any>
       const failed = data.error !== undefined || message.isError === true
       if (failed) {
+        const tool = typeof data.name === 'string' && data.name.length > 0
+          ? sanitizeSubagentText(data.name, MAX_SUBAGENT_LABEL)
+          : ''
         emit({
-          sessionId: run.parentSessionId,
-          childId,
-          targetSessionId: childId,
-          runId: run.runId,
-          ...(run.provider === undefined ? {} : { provider: run.provider }),
+          ...baseOf(run),
           phase: 'tool-end',
-          ...(typeof data.name === 'string' && data.name.length > 0 ? { tool: data.name } : {}),
+          ...(tool.length > 0 ? { tool } : {}),
           failed: true,
         })
       }
     } else if (type === 'step/start') {
       emit({
-        sessionId: run.parentSessionId,
-        childId,
-        targetSessionId: childId,
-        runId: run.runId,
-        ...(run.provider === undefined ? {} : { provider: run.provider }),
+        ...baseOf(run),
         phase: 'step',
       })
+    } else if (type === 'assistant/message') {
+      const text = assistantMessageText(event)
+      if (text !== undefined) {
+        emit({
+          ...baseOf(run),
+          phase: 'message',
+          text,
+        })
+      }
     }
+  })
+  const offStatus = listen(ctx, 'agent/status', (payload: any) => {
+    const agent = payload?.agent
+    const childId = typeof agent?.session?.id === 'string'
+      ? agent.session.id
+      : typeof agent?.id === 'string' ? agent.id : ''
+    if (childId.length === 0) return
+    const run = children.get(childId)
+    if (run === undefined) return
+    const status = payload?.status === 'running' || payload?.status === 'idle' ? payload.status : undefined
+    if (status === undefined) return
+    emit({ ...baseOf(run), phase: 'status', status })
   })
   return () => {
     offStart()
     offEnd()
     offEvent()
+    offStatus()
     children.clear()
   }
 }
@@ -265,6 +668,7 @@ export const DST_METHODS = [
   'dst/skills',
   'dst/mcp',
   BRIDGE_METHODS.dstSubagentCancel,
+  BRIDGE_METHODS.dstSubagents,
   BRIDGE_METHODS.dstJobs,
   BRIDGE_METHODS.dstJobKill,
 ] as const
@@ -551,6 +955,299 @@ export async function cancelDstSubagent(
   }
   await Promise.resolve(subagents.interrupt(targetSessionId, { kind: 'user' }))
   return { cancelled: true, targetSessionId }
+}
+
+/** True live status for one `dst/subagents` row. */
+export type DstSubagentSnapshotStatus = 'running' | 'idle' | 'external' | 'inactive'
+
+/** Durable active-turn timing for one child (mirrors the `subagentTiming` projection). */
+export interface DstSubagentTimingSnapshot {
+  settledMs: number
+  activeSince?: number
+  elapsedMs: number
+  lastTurnCompleted?: boolean
+}
+
+/** Durable provider token totals for one child (mirrors the `tokenUsage` projection). */
+export interface DstSubagentTokensSnapshot {
+  uncachedInputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  total: number
+}
+
+export interface DstSubagentCapacity {
+  running: number
+  limit: number
+}
+
+/** One bounded `dst/subagents` descendant row (child or catalog diagnostic). */
+export interface DstSubagentSnapshotRow {
+  kind: 'child' | 'diagnostic'
+  id: string
+  parentId: string
+  depth: number
+  path?: string
+  name: string
+  label?: string
+  mode?: string
+  provider?: string
+  status?: DstSubagentSnapshotStatus
+  reason?: 'corrupt' | 'unsupported' | 'unavailable'
+  activity?: 'running' | 'inactive'
+  hasChildren?: boolean
+  local?: boolean
+  timing?: DstSubagentTimingSnapshot
+  tokens?: DstSubagentTokensSnapshot
+}
+
+export interface DstSubagentsReply {
+  sessionId: string
+  descendants: DstSubagentSnapshotRow[]
+  capacity?: DstSubagentCapacity
+  truncated?: number
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function finiteNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined
+}
+
+/** Extract bounded timing/token totals from projection values without exposing raw usage. */
+function extractSubagentStats(
+  values: unknown,
+  now: number,
+  running: boolean,
+): { timing?: DstSubagentTimingSnapshot; tokens?: DstSubagentTokensSnapshot } {
+  if (!isRecord(values)) return {}
+  const out: { timing?: DstSubagentTimingSnapshot; tokens?: DstSubagentTokensSnapshot } = {}
+  const rawTiming = values.subagentTiming
+  if (isRecord(rawTiming)) {
+    const settledMs = finiteNonNegativeInt(rawTiming.settledMs) ?? 0
+    const active = isRecord(rawTiming.active) ? rawTiming.active : undefined
+    const activeSince = active === undefined ? undefined : finiteNonNegativeInt(active.since)
+    const activeThrough = active === undefined ? undefined : finiteNonNegativeInt(active.through)
+    const activeEnd = running ? now : activeThrough
+    const elapsedMs = settledMs + (activeSince === undefined || activeEnd === undefined
+      ? 0
+      : Math.max(0, activeEnd - activeSince))
+    out.timing = {
+      settledMs,
+      elapsedMs,
+      ...(activeSince === undefined ? {} : { activeSince }),
+      ...(typeof rawTiming.lastTurnCompleted === 'boolean' ? { lastTurnCompleted: rawTiming.lastTurnCompleted } : {}),
+    }
+  }
+  const rawTokens = values.tokenUsage
+  if (isRecord(rawTokens)) {
+    const uncachedInputTokens = finiteNonNegativeInt(rawTokens.uncachedInputTokens) ?? 0
+    const outputTokens = finiteNonNegativeInt(rawTokens.outputTokens) ?? 0
+    const cacheReadTokens = finiteNonNegativeInt(rawTokens.cacheReadTokens) ?? 0
+    const cacheWriteTokens = finiteNonNegativeInt(rawTokens.cacheWriteTokens) ?? 0
+    const reportedTotal = finiteNonNegativeInt(rawTokens.total)
+    out.tokens = {
+      uncachedInputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      total: reportedTotal ?? (uncachedInputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+    }
+  }
+  return out
+}
+
+function abortSignalAfter(ms: number): AbortSignal | undefined {
+  try {
+    return typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(ms) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function disposeObservation(observation: any): void {
+  try {
+    const symbolDispose = (Symbol as { dispose?: symbol }).dispose
+    if (symbolDispose !== undefined && typeof observation?.[symbolDispose] === 'function') {
+      observation[symbolDispose]()
+    } else if (typeof observation?.dispose === 'function') {
+      observation.dispose()
+    }
+  } catch { /* observation disposal is best effort */ }
+}
+
+/**
+ * `dst/subagents`: bounded authoritative descendant snapshot for one active root session.
+ *
+ * Reads the durable `subagentCatalog` traversal (`ctx.subagents.listDescendants`), bounds
+ * rows/depth while preserving catalog pre-order and diagnostic rows, and derives status
+ * from the live `agents` registry (never from catalog session residency). Best-effort
+ * per-row enrichment reads lightweight `subagentTiming` and `tokenUsage` projections from
+ * the live session, a cheap projection cache, or one bounded cold observation; it never
+ * reads transcript bodies or exposes raw tool output/secret values.
+ */
+export async function listDstSubagents(
+  host: DstEcosystemHost,
+  params: any,
+): Promise<DstSubagentsReply> {
+  const rawSessionId = params?.sessionId
+  const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+  if (sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+  const subagents = serviceOf(host.ctx, 'subagents')
+  if (!hasFunction(subagents, 'listDescendants')) {
+    throw new Error('dst/subagents needs the subagents service with listDescendants in this profile')
+  }
+  const listed: unknown = await Promise.resolve(
+    subagents.listDescendants(sessionId, abortSignalAfter(SUBAGENT_LIST_TIMEOUT_MS)),
+  )
+  const rawRows = Array.isArray(listed) ? listed : []
+  const agents = serviceOf(host.ctx, 'agents')
+  const sessions = serviceOf(host.ctx, 'sessions')
+  const projections = serviceOf(host.ctx, 'sessionProjections')
+  const sessionQuery = serviceOf(host.ctx, 'sessionQuery')
+  const persistence = serviceOf(host.ctx, 'sessionPersistence')
+  const now = Date.now()
+  let coldRemaining = MAX_COLD_SUBAGENT_ENRICH
+
+  const probeStats = async (childId: string, mode: string, running: boolean): Promise<{
+    timing?: DstSubagentTimingSnapshot
+    tokens?: DstSubagentTokensSnapshot
+  }> => {
+    if (mode === 'external') return {}
+    try {
+      const live = hasFunction(sessions, 'get') ? sessions.get(childId) : undefined
+      if (live !== undefined && live !== null && hasFunction(projections, 'getProjections')) {
+        const snapshot = projections.getProjections(live, ['subagentTiming', 'tokenUsage'])
+        return extractSubagentStats(snapshot?.values, now, running)
+      }
+      if (coldRemaining <= 0) return {}
+      coldRemaining -= 1
+      if (hasFunction(persistence, 'stat') && hasFunction(projections, 'getProjectionsFromCache')) {
+        try {
+          const stored = await Promise.resolve(
+            persistence.stat(childId, { signal: abortSignalAfter(SUBAGENT_ENRICH_TIMEOUT_MS) }),
+          )
+          const header = stored?.header
+          if (header !== undefined && header !== null) {
+            const snapshot = projections.getProjectionsFromCache(header, ['subagentTiming', 'tokenUsage'])
+            const stats = extractSubagentStats(snapshot?.values, now, running)
+            if (stats.timing !== undefined || stats.tokens !== undefined) return stats
+          }
+        } catch { /* fall through to a bounded observation */ }
+      }
+      if (hasFunction(sessionQuery, 'observeSession')) {
+        let observation: any
+        try {
+          observation = await Promise.resolve(
+            sessionQuery.observeSession(childId, { signal: abortSignalAfter(SUBAGENT_ENRICH_TIMEOUT_MS) }),
+          )
+          return extractSubagentStats(observation?.projections?.values, now, running)
+        } catch {
+          return {}
+        } finally {
+          disposeObservation(observation)
+        }
+      }
+    } catch { /* per-row enrichment is best effort */ }
+    return {}
+  }
+
+  let capacity: DstSubagentCapacity | undefined
+  const rootAgent = safeAgentGet(agents, sessionId)
+  if (rootAgent !== undefined && hasFunction(subagents, 'capacityOf')) {
+    try {
+      const raw = subagents.capacityOf(rootAgent)
+      const running = finiteNonNegativeInt(raw?.running)
+      const limit = finiteNonNegativeInt(raw?.limit)
+      if (running !== undefined && limit !== undefined && limit > 0) capacity = { running, limit }
+    } catch { /* capacity is optional */ }
+  }
+
+  const descendants: DstSubagentSnapshotRow[] = []
+  let truncated = 0
+  for (const raw of rawRows) {
+    if (!isRecord(raw)) continue
+    const id = sanitizeSubagentText(raw.id, MAX_SUBAGENT_ID)
+    if (id.length === 0) continue
+    const depth = finiteNonNegativeInt(raw.depth) ?? 0
+    if (depth > MAX_DST_SUBAGENT_DEPTH || descendants.length >= MAX_DST_SUBAGENTS) {
+      truncated += 1
+      continue
+    }
+    const parentId = sanitizeSubagentText(raw.parentId, MAX_SUBAGENT_ID)
+    const kind = raw.kind === 'diagnostic' ? 'diagnostic' : 'child'
+    const path = sanitizeSubagentText(raw.path, MAX_SUBAGENT_PATH)
+    if (kind === 'diagnostic') {
+      const rawReason = typeof raw.reason === 'string' ? raw.reason : ''
+      const reason = rawReason === 'corrupt' || rawReason === 'unsupported' || rawReason === 'unavailable'
+        ? rawReason
+        : 'unavailable'
+      const name = path || sanitizeSubagentText(raw.name, MAX_SUBAGENT_NAME) || id
+      descendants.push({
+        kind: 'diagnostic',
+        id,
+        parentId,
+        depth,
+        ...(path.length === 0 ? {} : { path }),
+        name,
+        reason,
+      })
+      continue
+    }
+    const cached = cachedSubagentMeta(host.ctx, id)
+    const labelRaw = raw.label ?? cached?.label
+    const label = sanitizeSubagentText(labelRaw, MAX_SUBAGENT_LABEL)
+    const modeRaw = raw.mode ?? cached?.mode
+    const mode = sanitizeSubagentText(modeRaw, MAX_SUBAGENT_MODE)
+    const providerRaw = raw.provider ?? cached?.provider
+    const provider = sanitizeSubagentText(providerRaw, MAX_SUBAGENT_PROVIDER)
+    const name = path
+      || sanitizeSubagentText(raw.name, MAX_SUBAGENT_NAME)
+      || sanitizeSubagentText(cached?.name, MAX_SUBAGENT_NAME)
+      || id
+    const local = typeof raw.local === 'boolean'
+      ? raw.local
+      : cached?.local !== undefined
+        ? cached.local
+        : mode === 'external' ? false : undefined
+    const agent = safeAgentGet(agents, id)
+    const status: DstSubagentSnapshotStatus = mode === 'external'
+      ? 'external'
+      : agent !== undefined
+        ? agent.status === 'running' ? 'running' : 'idle'
+        : 'inactive'
+    const activity = raw.activity === 'running' || raw.activity === 'inactive' ? raw.activity : undefined
+    const hasChildren = raw.hasChildren === true
+    const stats = await probeStats(id, mode, status === 'running')
+    descendants.push({
+      kind: 'child',
+      id,
+      parentId,
+      depth,
+      ...(path.length === 0 ? {} : { path }),
+      name,
+      ...(label.length === 0 ? {} : { label }),
+      ...(mode.length === 0 ? {} : { mode }),
+      ...(provider.length === 0 ? {} : { provider }),
+      status,
+      ...(activity === undefined ? {} : { activity }),
+      ...(hasChildren ? { hasChildren: true } : {}),
+      ...(local === undefined ? {} : { local }),
+      ...(stats.timing === undefined ? {} : { timing: stats.timing }),
+      ...(stats.tokens === undefined ? {} : { tokens: stats.tokens }),
+    })
+  }
+  return {
+    sessionId,
+    descendants,
+    ...(capacity === undefined ? {} : { capacity }),
+    ...(truncated === 0 ? {} : { truncated }),
+  }
 }
 
 /**
@@ -1047,6 +1744,7 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
         case 'dst/skills': return await listDstSkills(host, params)
         case 'dst/mcp': return await listDstMcp(host, params)
         case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)
+        case BRIDGE_METHODS.dstSubagents: return await listDstSubagents(host, params)
         case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)
         case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)
         default: throw new Error(`unhandled dst method ${method}`)

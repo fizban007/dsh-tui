@@ -677,7 +677,7 @@ describe('DST /subagents UX (src/profiles/dst/state.ts + ecosystem.ts)', () => {
     expect(text).toContain('done')
     expect(text).toContain('reviewer')
     expect(text).toContain('4.2s')
-    expect(text).toContain('/subagents cancel <#|id>')
+    expect(text).toContain('/subagents cancel <#|id|path>')
     expect(textOf(subagentsCardLines(rows, { canCancel: false }))).not.toContain('/subagents cancel')
     // Only finished children: no cancel hint.
     const finished = orderDstSubagents({ b: rows[1]!.entry })
@@ -717,14 +717,14 @@ describe('DST /subagents UX (src/profiles/dst/state.ts + ecosystem.ts)', () => {
     expect(card).toContain('#1')
     expect(card).toContain('aaaaaaaa')
     expect(card).toContain('#2')
-    expect(card).toContain('/subagents cancel <#|id>')
+    expect(card).toContain('/subagents cancel <#|id|path>')
 
     // No argument with multiple running asks which one, without a request.
     const multiple = fakeController(stateWithSubagents(runningRows), async () => ({}))
     await showDstSubagents(multiple.controller, 'cancel')
     expect(multiple.requests).toEqual([])
     expect(multiple.notices[0]).toMatchObject({ style: 'dim' })
-    expect(multiple.notices[0]?.text).toContain('/subagents cancel <#|id>')
+    expect(multiple.notices[0]?.text).toContain('/subagents cancel <#|id|path>')
 
     // Cancel by card index.
     const byIndex = fakeController(stateWithSubagents(runningRows), async () => ({ cancelled: true }))
@@ -816,9 +816,9 @@ describe('DST /subagents UX (src/profiles/dst/state.ts + ecosystem.ts)', () => {
 
     const usage = fakeController(stateWithSubagents({ sole }), async () => ({}))
     await showDstSubagents(usage.controller, 'nope')
-    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents [cancel [#|id]]', style: 'dim' })
+    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents [cancel [#|id|path]]', style: 'dim' })
     await showDstSubagents(usage.controller, 'cancel #1 extra')
-    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents cancel [#|id]', style: 'dim' })
+    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents cancel [#|id|path]', style: 'dim' })
     expect(usage.requests).toEqual([])
   })
 
