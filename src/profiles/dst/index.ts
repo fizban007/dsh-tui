@@ -168,7 +168,7 @@ export const dstProfile: ProfileExtension = {
     { name: '/jobs', about: 'list background jobs (/jobs kill <id>)', group: 'Session', kind: 'local', requires: BRIDGE_METHODS.dstJobs },
     {
       name: '/subagents',
-      about: 'list active and recent subagents (/subagents cancel <#|id|path>)',
+      about: 'view active/recent subagents and transcripts (/subagents [<#|id|path>|cancel [#|id|path]])',
       group: 'Session',
       kind: 'local',
       requires: [BRIDGE_METHODS.dstSubagentCancel, BRIDGE_METHODS.dstSubagents],

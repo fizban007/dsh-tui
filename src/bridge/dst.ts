@@ -669,6 +669,7 @@ export const DST_METHODS = [
   'dst/mcp',
   BRIDGE_METHODS.dstSubagentCancel,
   BRIDGE_METHODS.dstSubagents,
+  BRIDGE_METHODS.dstSubagentTranscript,
   BRIDGE_METHODS.dstJobs,
   BRIDGE_METHODS.dstJobKill,
 ] as const
@@ -1009,6 +1010,643 @@ export interface DstSubagentsReply {
   truncated?: number
 }
 
+/** Row kinds emitted by the bounded subagent transcript viewer. */
+export type DstSubagentTranscriptRowKind =
+  | 'user' | 'assistant' | 'tool-call' | 'tool-result' | 'notice' | 'error'
+
+/** One bounded, sanitized transcript row. */
+export interface DstSubagentTranscriptRow {
+  kind: DstSubagentTranscriptRowKind
+  turn?: number
+  step?: number
+  time?: number
+  text?: string
+  tool?: string
+  callId?: string
+  argsSummary?: string
+  ok?: boolean
+  inherited?: true
+}
+
+/** Bounded transcript + identity/stats reply for one owned descendant child. */
+export interface DstSubagentTranscriptReply {
+  sessionId: string
+  childSessionId: string
+  name: string
+  path?: string
+  label?: string
+  mode?: string
+  provider?: string
+  parentId?: string
+  depth?: number
+  status: DstSubagentSnapshotStatus
+  timing?: DstSubagentTimingSnapshot
+  tokens?: DstSubagentTokensSnapshot
+  lastTurnCompleted: boolean
+  continuable: boolean
+  canSteer: boolean
+  inheritedEventCount: number
+  eventCount: number
+  truncated: boolean
+  rows: DstSubagentTranscriptRow[]
+}
+
+const MAX_TRANSCRIPT_ROWS = 250
+const MAX_TRANSCRIPT_ROW_BYTES = 2048
+const MAX_TRANSCRIPT_TOTAL_TEXT_BYTES = 64 * 1024
+const MAX_TRANSCRIPT_ARGS_BYTES = 512
+const MAX_TRANSCRIPT_TOOL_BYTES = 64
+const MAX_TRANSCRIPT_CALL_ID_BYTES = 160
+const TRANSCRIPT_READ_TIMEOUT_MS = 15_000
+
+const TRANSCRIPT_OSC_SEQUENCE = SUBAGENT_OSC_SEQUENCE
+const TRANSCRIPT_CSI_SEQUENCE = SUBAGENT_CSI_SEQUENCE
+const TRANSCRIPT_ESC_SEQUENCE = SUBAGENT_ESC_SEQUENCE
+const TRANSCRIPT_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
+const TRANSCRIPT_BIDI = /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+
+/** Clean transcript text while preserving newlines/tabs, redacting secrets and stripping controls. */
+function cleanTranscriptText(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) return ''
+  const stripped = value
+    .replace(/\r\n?/g, '\n')
+    .replace(TRANSCRIPT_OSC_SEQUENCE, '')
+    .replace(TRANSCRIPT_CSI_SEQUENCE, '')
+    .replace(TRANSCRIPT_ESC_SEQUENCE, '')
+    .replace(TRANSCRIPT_CONTROL, '')
+    .replace(TRANSCRIPT_BIDI, '')
+  if (stripped.trim().length === 0) return ''
+  return redactSecrets(stripped, environmentSecretValues(process.env))
+}
+
+/** One sanitized transcript line (for tools, ids, args and header labels). */
+function transcriptLine(value: unknown, maxBytes: number): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return ''
+  const clean = cleanTranscriptText(String(value)).replace(/\s+/g, ' ').trim()
+  if (clean.length === 0) return ''
+  return boundTranscriptUtf8(clean, maxBytes).text
+}
+
+/** Bound a string to UTF-8 bytes without splitting a surrogate pair. */
+function boundTranscriptUtf8(text: string, maxBytes: number): { text: string; trimmed: boolean } {
+  if (maxBytes <= 0) return { text: '', trimmed: text.length > 0 }
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, trimmed: false }
+  const budget = Math.max(0, maxBytes - 3)
+  let out = ''
+  let used = 0
+  for (const char of text) {
+    const bytes = Buffer.byteLength(char, 'utf8')
+    if (used + bytes > budget) break
+    out += char
+    used += bytes
+  }
+  return { text: `${out.trimEnd()}…`, trimmed: true }
+}
+
+function transcriptErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '')
+  return transcriptLine(raw, 240) || 'unknown error'
+}
+
+function transcriptEventArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value
+  if (value !== null && typeof value === 'object' && typeof (value as any)[Symbol.iterator] === 'function') {
+    return [...(value as Iterable<unknown>)]
+  }
+  return []
+}
+
+function transcriptContentText(content: unknown, options: { reasoning?: boolean; placeholders?: boolean } = {}): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (typeof block === 'string') { parts.push(block); continue }
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    else if (options.reasoning === true && block.type === 'reasoning' && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (options.placeholders === true && block.type === 'image') parts.push('[image]')
+    else if (options.placeholders === true && block.type === 'file') parts.push('[file]')
+  }
+  return parts.join('\n')
+}
+
+function transcriptErrorText(data: Record<string, any>): string {
+  const direct = data.message ?? data.text ?? data.summary
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct
+  if (isRecord(data.error)) {
+    if (typeof data.error.message === 'string' && data.error.message.trim().length > 0) {
+      return data.error.message
+    }
+    if (typeof data.error.reason === 'string' && data.error.reason.trim().length > 0) {
+      return data.error.reason
+    }
+    if (typeof data.error.name === 'string' && data.error.name.trim().length > 0) {
+      return data.error.name
+    }
+  }
+  if (typeof data.error === 'string' && data.error.trim().length > 0) return data.error
+  if (isRecord(data.reason)) {
+    if (typeof data.reason.message === 'string' && data.reason.message.trim().length > 0) return data.reason.message
+  }
+  if (typeof data.reason === 'string' && data.reason.trim().length > 0) return data.reason
+  return ''
+}
+
+function normalizeTranscriptLimit(value: unknown): number {
+  if (value === undefined || value === null) return MAX_TRANSCRIPT_ROWS
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
+    throw new TypeError('limit must be a positive integer')
+  }
+  return Math.min(MAX_TRANSCRIPT_ROWS, Math.floor(value))
+}
+
+async function readLiveTranscriptEvents(session: any): Promise<unknown[]> {
+  let readError: unknown
+  if (hasFunction(session, 'readEvents')) {
+    try {
+      const end = finiteNonNegativeInt(session.seq)
+      const result = await Promise.resolve(
+        end !== undefined ? session.readEvents(0, end) : session.readEvents(),
+      )
+      const events = transcriptEventArray(result)
+      if (events.length > 0 || end === 0) return events
+    } catch (error) {
+      readError = error
+    }
+  }
+  if (hasFunction(session, 'snapshotEvents')) {
+    try {
+      return transcriptEventArray(session.snapshotEvents())
+    } catch (error) {
+      readError ??= error
+    }
+  }
+  if (readError !== undefined) throw readError
+  return []
+}
+
+function safeSessionGet(sessions: any, id: string): any {
+  if (!hasFunction(sessions, 'get')) return undefined
+  try { return sessions.get(id) } catch { return undefined }
+}
+
+interface TranscriptSourceData {
+  events: unknown[]
+  inheritedEventCount: number
+  projectionValues?: unknown
+  header?: unknown
+}
+
+async function readTranscriptSource(
+  ctx: any,
+  childSessionId: string,
+  sessions: any,
+  sessionQuery: any,
+  persistence: any,
+): Promise<TranscriptSourceData> {
+  const projections = serviceOf(ctx, 'sessionProjections')
+  const live = safeSessionGet(sessions, childSessionId)
+  if (live !== undefined && live !== null) {
+    let events: unknown[]
+    try {
+      events = await readLiveTranscriptEvents(live)
+    } catch (error) {
+      throw new Error(`failed to read subagent transcript: ${transcriptErrorMessage(error)}`)
+    }
+    let projectionValues: unknown
+    if (hasFunction(projections, 'getProjections')) {
+      try {
+        projectionValues = projections.getProjections(
+          live,
+          ['subagent', 'subagentTiming', 'tokenUsage'],
+        )?.values
+      } catch { /* projections are best effort */ }
+    }
+    return {
+      events,
+      inheritedEventCount: finiteNonNegativeInt(live.inheritedEventCount) ?? 0,
+      ...(projectionValues === undefined ? {} : { projectionValues }),
+      ...(live.header === undefined ? {} : { header: live.header }),
+    }
+  }
+  if (hasFunction(sessionQuery, 'observeSession')) {
+    let observation: any
+    try {
+      observation = await Promise.resolve(
+        sessionQuery.observeSession(childSessionId, { signal: abortSignalAfter(TRANSCRIPT_READ_TIMEOUT_MS) }),
+      )
+      const events = transcriptEventArray(observation?.events)
+      let projectionValues = observation?.projections?.values
+      if (projectionValues === undefined && observation?.header !== undefined
+        && hasFunction(projections, 'getProjectionsFromCache')) {
+        try {
+          projectionValues = projections.getProjectionsFromCache(
+            observation.header,
+            ['subagent', 'subagentTiming', 'tokenUsage'],
+          )?.values
+        } catch { /* cache is best effort */ }
+      }
+      return {
+        events,
+        inheritedEventCount: finiteNonNegativeInt(observation?.inheritedEventCount) ?? 0,
+        ...(projectionValues === undefined ? {} : { projectionValues }),
+        ...(observation?.header === undefined ? {} : { header: observation.header }),
+      }
+    } catch (error) {
+      throw new Error(`failed to read subagent transcript: ${transcriptErrorMessage(error)}`)
+    } finally {
+      disposeObservation(observation)
+    }
+  }
+  if (hasFunction(persistence, 'open')) {
+    let handle: any
+    try {
+      handle = await Promise.resolve(persistence.open(childSessionId, 'read'))
+      const result = await Promise.resolve(handle.read())
+      const events = transcriptEventArray(result?.events)
+      let projectionValues: unknown
+      if (handle?.header !== undefined && hasFunction(projections, 'getProjectionsFromCache')) {
+        try {
+          projectionValues = projections.getProjectionsFromCache(
+            handle.header,
+            ['subagent', 'subagentTiming', 'tokenUsage'],
+          )?.values
+        } catch { /* cache is best effort */ }
+      }
+      return {
+        events,
+        inheritedEventCount: finiteNonNegativeInt(handle?.inheritedEventCount) ?? 0,
+        ...(projectionValues === undefined ? {} : { projectionValues }),
+        ...(handle?.header === undefined ? {} : { header: handle.header }),
+      }
+    } catch (error) {
+      throw new Error(`failed to read subagent transcript: ${transcriptErrorMessage(error)}`)
+    } finally {
+      if (handle !== undefined && typeof handle.close === 'function') {
+        try { await Promise.resolve(handle.close()) } catch { /* already closed */ }
+      }
+    }
+  }
+  throw new Error('dst/subagent-transcript needs a readable session source in this profile')
+}
+
+interface TranscriptDescriptorIdentity {
+  provider?: string
+  mode?: string
+  label?: string
+}
+
+function buildTranscriptRows(
+  events: readonly unknown[],
+  inheritedEventCount: number,
+  limit: number,
+): { rows: DstSubagentTranscriptRow[]; truncated: boolean; descriptor: TranscriptDescriptorIdentity } {
+  const toolNameByCallId = new Map<string, string>()
+  const explicitCallIds = new Set<string>()
+  for (const rawEvent of events) {
+    if (!isRecord(rawEvent)) continue
+    if (rawEvent.type === 'tool/call' && isRecord(rawEvent.data)) {
+      const id = typeof rawEvent.data.callId === 'string' ? rawEvent.data.callId : ''
+      if (id.length === 0) continue
+      explicitCallIds.add(id)
+      const name = transcriptLine(rawEvent.data.name, MAX_TRANSCRIPT_TOOL_BYTES)
+      if (name.length > 0) toolNameByCallId.set(id, name)
+      continue
+    }
+    if (rawEvent.type === 'assistant/message' && isRecord(rawEvent.data)) {
+      const blocks = rawEvent.data.message?.content ?? rawEvent.data.content
+      if (!Array.isArray(blocks)) continue
+      for (const block of blocks) {
+        if (!isRecord(block) || block.type !== 'tool-call') continue
+        const id = typeof block.id === 'string' ? block.id : ''
+        if (id.length === 0 || toolNameByCallId.has(id)) continue
+        const name = transcriptLine(block.name, MAX_TRANSCRIPT_TOOL_BYTES)
+        if (name.length > 0) toolNameByCallId.set(id, name)
+      }
+    }
+  }
+  const descriptor: TranscriptDescriptorIdentity = {}
+  const rows: DstSubagentTranscriptRow[] = []
+  let truncated = false
+  let currentTurn: number | undefined
+  let currentStep: number | undefined
+
+  const addRow = (row: DstSubagentTranscriptRow): void => {
+    if (row.tool !== undefined) {
+      const clean = transcriptLine(row.tool, MAX_TRANSCRIPT_TOOL_BYTES)
+      if (clean.length > 0) row.tool = clean
+      else delete row.tool
+    }
+    if (row.callId !== undefined) {
+      const clean = transcriptLine(row.callId, MAX_TRANSCRIPT_CALL_ID_BYTES)
+      if (clean.length > 0) row.callId = clean
+      else delete row.callId
+    }
+    const metaBytes = Buffer.byteLength(row.tool ?? '', 'utf8') + Buffer.byteLength(row.callId ?? '', 'utf8')
+    const textBudget = Math.max(0, MAX_TRANSCRIPT_ROW_BYTES - metaBytes)
+    if (row.text !== undefined) {
+      const clean = cleanTranscriptText(row.text)
+      if (clean.trim().length === 0) {
+        delete row.text
+      } else {
+        const bounded = boundTranscriptUtf8(clean, textBudget)
+        if (bounded.text.length === 0) {
+          delete row.text
+        } else {
+          row.text = bounded.text
+          if (bounded.trimmed) truncated = true
+        }
+      }
+    }
+    if (row.argsSummary !== undefined) {
+      const clean = transcriptLine(row.argsSummary, MAX_TRANSCRIPT_ARGS_BYTES)
+      const used = metaBytes + (row.text === undefined ? 0 : Buffer.byteLength(row.text, 'utf8'))
+      const room = Math.min(MAX_TRANSCRIPT_ARGS_BYTES, Math.max(0, MAX_TRANSCRIPT_ROW_BYTES - used))
+      if (clean.length === 0 || room <= 0) {
+        delete row.argsSummary
+      } else {
+        const bounded = boundTranscriptUtf8(clean, room)
+        row.argsSummary = bounded.text
+        if (bounded.trimmed) truncated = true
+      }
+    }
+    rows.push(row)
+  }
+
+  for (let index = 0; index < events.length; index += 1) {
+    const rawEvent = events[index]
+    if (!isRecord(rawEvent)) continue
+    const type = typeof rawEvent.type === 'string' ? rawEvent.type : ''
+    const data = isRecord(rawEvent.data) ? rawEvent.data : {}
+    const seq = finiteNonNegativeInt(rawEvent.seq) ?? index
+    const inherited = seq < inheritedEventCount
+    const time = finiteNonNegativeInt(rawEvent.time)
+    const eventTurn = finiteNonNegativeInt(data.turn)
+    const eventStep = finiteNonNegativeInt(data.step)
+    if (type === 'turn/start') {
+      currentTurn = eventTurn ?? currentTurn
+      currentStep = undefined
+      continue
+    }
+    if (type === 'step/start') {
+      currentTurn = eventTurn ?? currentTurn
+      currentStep = eventStep ?? currentStep
+      continue
+    }
+    const meta = {
+      ...(eventTurn !== undefined || currentTurn !== undefined
+        ? { turn: eventTurn ?? currentTurn } : {}),
+      ...(eventStep !== undefined || currentStep !== undefined
+        ? { step: eventStep ?? currentStep } : {}),
+      ...(time === undefined ? {} : { time }),
+      ...(inherited ? { inherited: true as const } : {}),
+    }
+    if (type === 'subagent/descriptor') {
+      const provider = transcriptLine(data.provider, MAX_SUBAGENT_PROVIDER)
+      const mode = transcriptLine(data.mode, MAX_SUBAGENT_MODE)
+      const label = transcriptLine(data.label, MAX_SUBAGENT_LABEL)
+      if (provider.length > 0) descriptor.provider = provider
+      if (mode.length > 0) descriptor.mode = mode
+      if (label.length > 0) descriptor.label = label
+      continue
+    }
+    if (type === 'user/message') {
+      let text = transcriptContentText(data.content ?? data.message?.content, { placeholders: true })
+      const source = isRecord(data.source) ? data.source
+        : isRecord(data.message?.source) ? data.message.source : undefined
+      if (text.trim().length === 0 && isRecord(source) && typeof source.summary === 'string') {
+        text = source.summary
+      }
+      if (text.trim().length === 0) continue
+      const kind = isRecord(source) && typeof source.kind === 'string' && source.kind !== 'user'
+        ? 'notice' : 'user'
+      addRow({ kind, ...meta, text })
+      continue
+    }
+    if (type === 'assistant/message') {
+      const blocks = data.message?.content ?? data.content
+      const text = transcriptContentText(blocks, { reasoning: true })
+      if (text.trim().length > 0) addRow({ kind: 'assistant', ...meta, text })
+      if (Array.isArray(blocks)) {
+        for (const block of blocks) {
+          if (!isRecord(block) || block.type !== 'tool-call') continue
+          const id = typeof block.id === 'string' ? block.id : ''
+          if (id.length > 0 && explicitCallIds.has(id)) continue
+          const tool = typeof block.name === 'string' ? block.name : ''
+          const args = compactOneLineArgs(block.arguments)
+          addRow({
+            kind: 'tool-call', ...meta,
+            ...(tool.length > 0 ? { tool } : {}),
+            ...(id.length > 0 ? { callId: id } : {}),
+            ...(args.length > 0 ? { argsSummary: args } : {}),
+          })
+        }
+      }
+      continue
+    }
+    if (type === 'tool/call') {
+      const id = typeof data.callId === 'string' ? data.callId : ''
+      const tool = typeof data.name === 'string' ? data.name : ''
+      const args = compactOneLineArgs(data.arguments)
+      addRow({
+        kind: 'tool-call', ...meta,
+        ...(tool.length > 0 ? { tool } : {}),
+        ...(id.length > 0 ? { callId: id } : {}),
+        ...(args.length > 0 ? { argsSummary: args } : {}),
+      })
+      continue
+    }
+    if (type === 'tool/result') {
+      const message = isRecord(data.message) ? data.message : {}
+      const callId = typeof message.toolCallId === 'string' ? message.toolCallId
+        : typeof message.source?.callId === 'string' ? message.source.callId
+          : typeof data.callId === 'string' ? data.callId : ''
+      const tool = toolNameByCallId.get(callId) ?? (typeof data.name === 'string' ? data.name : '')
+      const ok = !(message.isError === true || data.isError === true || data.error !== undefined)
+      let text = transcriptContentText(message.content ?? data.content, { placeholders: true })
+      if (text.trim().length === 0 && data.error !== undefined) text = transcriptErrorText(data)
+      if (text.trim().length === 0 && typeof message.text === 'string') text = message.text
+      addRow({
+        kind: 'tool-result', ...meta,
+        ...(tool.length > 0 ? { tool } : {}),
+        ...(callId.length > 0 ? { callId } : {}),
+        ok,
+        ...(text.trim().length > 0 ? { text } : {}),
+      })
+      continue
+    }
+    if (type === 'turn/end') {
+      const reason = data.reason
+      const reasonKind = typeof reason === 'string'
+        ? reason
+        : isRecord(reason) && typeof reason.kind === 'string' ? reason.kind : ''
+      if (reasonKind === 'error') {
+        const message = isRecord(reason) && isRecord(reason.error)
+          && typeof reason.error.message === 'string' ? reason.error.message : 'turn failed'
+        addRow({ kind: 'error', ...meta, text: message })
+      } else if (reasonKind === 'blocked' || reasonKind === 'aborted'
+        || reasonKind === 'max-tokens' || reasonKind === 'interrupted') {
+        addRow({ kind: 'notice', ...meta, text: `Turn ${reasonKind}` })
+      }
+      continue
+    }
+    if (type === 'error' || type.endsWith('/error')) {
+      const text = transcriptErrorText(data)
+      if (text.trim().length > 0) addRow({ kind: 'error', ...meta, text })
+      continue
+    }
+    if (type === 'notice' || type.endsWith('/notice')) {
+      const text = transcriptErrorText(data)
+      if (text.trim().length > 0) addRow({ kind: 'notice', ...meta, text })
+    }
+  }
+
+  let kept = rows
+  if (kept.length > limit) {
+    kept = kept.slice(kept.length - limit)
+    truncated = true
+  }
+  let totalBytes = kept.reduce((sum, row) => sum
+    + Buffer.byteLength(row.text ?? '', 'utf8')
+    + Buffer.byteLength(row.argsSummary ?? '', 'utf8'), 0)
+  while (kept.length > 0 && totalBytes > MAX_TRANSCRIPT_TOTAL_TEXT_BYTES) {
+    const dropped = kept.shift()!
+    totalBytes -= Buffer.byteLength(dropped.text ?? '', 'utf8')
+      + Buffer.byteLength(dropped.argsSummary ?? '', 'utf8')
+    truncated = true
+  }
+  return { rows: kept, truncated, descriptor }
+}
+
+/**
+ * `dst/subagent-transcript`: bounded, sanitized transcript + stats for one descendant child
+ * of the active session. Ownership is proven through durable `listDescendants` (fail closed);
+ * live sessions use `readEvents`/`snapshotEvents`, cold ones use a disposable
+ * `sessionQuery.observeSession` lease or the persistence read handle.
+ */
+export async function readDstSubagentTranscript(
+  host: DstEcosystemHost,
+  params: any,
+): Promise<DstSubagentTranscriptReply> {
+  const rawSessionId = params?.sessionId
+  const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+  if (sessionId.length === 0) throw new TypeError('sessionId must be a non-empty string')
+  const rawChildId = params?.childSessionId
+  const childSessionId = typeof rawChildId === 'string' ? rawChildId.trim() : ''
+  if (childSessionId.length === 0) throw new TypeError('childSessionId must be a non-empty string')
+  const limit = normalizeTranscriptLimit(params?.limit)
+  const ctx = host.ctx
+  const subagents = serviceOf(ctx, 'subagents')
+  if (!hasFunction(subagents, 'listDescendants')) {
+    throw new Error('dst/subagent-transcript needs the subagents service with listDescendants in this profile')
+  }
+  let listed: unknown
+  try {
+    listed = await Promise.resolve(
+      subagents.listDescendants(sessionId, abortSignalAfter(SUBAGENT_LIST_TIMEOUT_MS)),
+    )
+  } catch (error) {
+    throw new Error(`failed to list subagents: ${transcriptErrorMessage(error)}`)
+  }
+  const entries = transcriptEventArray(listed)
+  let descendant: Record<string, any> | undefined
+  let diagnostic: Record<string, any> | undefined
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.id !== childSessionId) continue
+    if (entry.kind === 'diagnostic' || (entry.kind !== 'child' && typeof entry.reason === 'string')) {
+      diagnostic ??= entry
+      continue
+    }
+    if (entry.kind === 'child') {
+      descendant = entry
+      break
+    }
+  }
+  if (descendant === undefined && diagnostic !== undefined) {
+    const reason = typeof diagnostic.reason === 'string' && diagnostic.reason.length > 0
+      ? sanitizeSubagentText(diagnostic.reason, 32) || 'unavailable'
+      : 'unavailable'
+    throw new Error(`subagent ${transcriptLine(childSessionId, MAX_SUBAGENT_ID) || childSessionId} has a diagnostic catalog entry (${reason}) and no readable transcript`)
+  }
+  if (descendant === undefined) {
+    throw new Error(`subagent ${transcriptLine(childSessionId, MAX_SUBAGENT_ID) || childSessionId} is not a descendant of session ${transcriptLine(sessionId, MAX_SUBAGENT_ID) || sessionId}`)
+  }
+  const descendantMode = typeof descendant.mode === 'string' ? descendant.mode : ''
+  if (descendantMode === 'external') {
+    throw new Error(`subagent ${transcriptLine(childSessionId, MAX_SUBAGENT_ID) || childSessionId} is external and has no local transcript`)
+  }
+
+  const sessions = serviceOf(ctx, 'sessions')
+  const sessionQuery = serviceOf(ctx, 'sessionQuery')
+  const persistence = serviceOf(ctx, 'sessionPersistence')
+  const agents = serviceOf(ctx, 'agents')
+  const source = await readTranscriptSource(ctx, childSessionId, sessions, sessionQuery, persistence)
+  const { rows, truncated, descriptor } = buildTranscriptRows(
+    source.events,
+    source.inheritedEventCount,
+    limit,
+  )
+  const cached = cachedSubagentMeta(ctx, childSessionId)
+  const projectionValues = isRecord(source.projectionValues) ? source.projectionValues : undefined
+  const projectionIdentity = isRecord(projectionValues?.subagent) ? projectionValues.subagent : undefined
+  const rawPath = sanitizeSubagentText(descendant.path, MAX_SUBAGENT_PATH)
+  const path = rawPath
+    || sanitizeSubagentText(cached?.path, MAX_SUBAGENT_PATH)
+    || sanitizeSubagentText(projectionIdentity?.path, MAX_SUBAGENT_PATH)
+  const rawName = sanitizeSubagentText(descendant.name, MAX_SUBAGENT_NAME)
+  const label = sanitizeSubagentText(descendant.label, MAX_SUBAGENT_LABEL)
+    || sanitizeSubagentText(cached?.label, MAX_SUBAGENT_LABEL)
+    || sanitizeSubagentText(projectionIdentity?.label, MAX_SUBAGENT_LABEL)
+    || descriptor.label
+    || ''
+  const mode = sanitizeSubagentText(descendant.mode, MAX_SUBAGENT_MODE)
+    || sanitizeSubagentText(cached?.mode, MAX_SUBAGENT_MODE)
+    || sanitizeSubagentText(projectionIdentity?.mode, MAX_SUBAGENT_MODE)
+    || descriptor.mode
+    || ''
+  const provider = sanitizeSubagentText(descendant.provider, MAX_SUBAGENT_PROVIDER)
+    || sanitizeSubagentText(cached?.provider, MAX_SUBAGENT_PROVIDER)
+    || descriptor.provider
+    || ''
+  const name = path
+    || rawName
+    || sanitizeSubagentText(cached?.name, MAX_SUBAGENT_NAME)
+    || childSessionId
+  const parentId = sanitizeSubagentText(descendant.parentId, MAX_SUBAGENT_ID)
+    || sanitizeSubagentText(cached?.parentSessionId, MAX_SUBAGENT_ID)
+  const depth = finiteNonNegativeInt(descendant.depth) ?? cached?.depth
+  const agent = safeAgentGet(agents, childSessionId)
+  const status: DstSubagentSnapshotStatus = agent !== undefined && agent !== null
+    ? (agent.status === 'running' ? 'running' : 'idle')
+    : 'inactive'
+  const stats = extractSubagentStats(source.projectionValues, Date.now(), status === 'running')
+  const continuable = mode === 'continuable'
+  const canSteer = continuable && (hasFunction(subagents, 'prompt') || hasFunction(subagents, 'sendMessage'))
+  return {
+    sessionId,
+    childSessionId,
+    name,
+    ...(path.length === 0 ? {} : { path }),
+    ...(label.length === 0 ? {} : { label }),
+    ...(mode.length === 0 ? {} : { mode }),
+    ...(provider.length === 0 ? {} : { provider }),
+    ...(parentId.length === 0 ? {} : { parentId }),
+    ...(depth === undefined ? {} : { depth }),
+    status,
+    ...(stats.timing === undefined ? {} : { timing: stats.timing }),
+    ...(stats.tokens === undefined ? {} : { tokens: stats.tokens }),
+    lastTurnCompleted: stats.timing?.lastTurnCompleted === true,
+    continuable,
+    canSteer,
+    inheritedEventCount: source.inheritedEventCount,
+    eventCount: source.events.length,
+    truncated,
+    rows,
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -1218,7 +1856,7 @@ export async function listDstSubagents(
     const agent = safeAgentGet(agents, id)
     const status: DstSubagentSnapshotStatus = mode === 'external'
       ? 'external'
-      : agent !== undefined
+      : agent !== undefined && agent !== null
         ? agent.status === 'running' ? 'running' : 'idle'
         : 'inactive'
     const activity = raw.activity === 'running' || raw.activity === 'inactive' ? raw.activity : undefined
@@ -1745,6 +2383,7 @@ export function createDstBtwRunner(host: DstBridgeHost): DstBtwRunner {
         case 'dst/mcp': return await listDstMcp(host, params)
         case BRIDGE_METHODS.dstSubagentCancel: return await cancelDstSubagent(host, params)
         case BRIDGE_METHODS.dstSubagents: return await listDstSubagents(host, params)
+        case BRIDGE_METHODS.dstSubagentTranscript: return await readDstSubagentTranscript(host, params)
         case BRIDGE_METHODS.dstJobs: return await listDstJobs(host, params)
         case BRIDGE_METHODS.dstJobKill: return await killDstJob(host, params)
         default: throw new Error(`unhandled dst method ${method}`)

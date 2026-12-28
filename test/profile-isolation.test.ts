@@ -585,6 +585,22 @@ describe('core isolation: the core never knows Flare', () => {
       if (/^\s*import\b/.test(line)) expect(line.trimStart()).toMatch(/^import type /)
     }
   })
+
+  it('keeps the generic profile-overlay seam free of DST identifiers', () => {
+    for (const file of ['profiles/types.ts', 'ui/profile-overlay.ts', 'ui/App.tsx']) {
+      const code = codeOnly(srcOf(file))
+      expect(code, `${file} must not hardcode subagent/dst overlay vocabulary`)
+        .not.toMatch(/\bsubagent\w*|\bdst\/|\bdstProfile\b/i)
+    }
+    const types = srcOf('profiles/types.ts')
+    expect(types).toContain('ProfileOverlayKey')
+    expect(types).toContain('ProfileOverlayKeyResult')
+    expect(types).toContain('autoRefreshMs?')
+    expect(types).toContain('footerHints?')
+    expect(srcOf('ui/profile-overlay.ts')).toContain('normalizeProfileOverlayKey')
+    expect(srcOf('ui/profile-overlay.ts')).toContain('applyProfileOverlayKeyResult')
+    expect(srcOf('ui/profile-overlay.ts')).toContain('clampProfileOverlayAutoRefreshMs')
+  })
 })
 
 /** Compile-time guard: both profiles satisfy the seam. */

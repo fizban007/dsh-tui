@@ -816,7 +816,7 @@ describe('DST /subagents UX (src/profiles/dst/state.ts + ecosystem.ts)', () => {
 
     const usage = fakeController(stateWithSubagents({ sole }), async () => ({}))
     await showDstSubagents(usage.controller, 'nope')
-    expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents [cancel [#|id|path]]', style: 'dim' })
+    expect(usage.notices.at(-1)).toEqual({ text: 'no subagent matches "nope"', style: 'warn' })
     await showDstSubagents(usage.controller, 'cancel #1 extra')
     expect(usage.notices.at(-1)).toEqual({ text: 'Usage: /subagents cancel [#|id|path]', style: 'dim' })
     expect(usage.requests).toEqual([])

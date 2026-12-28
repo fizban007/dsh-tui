@@ -78,6 +78,7 @@ export type BridgeServiceName =
   | 'flareCompactionThreshold'
   | 'subagents'
   | 'subagentList'
+  | 'subagentTranscript'
   | 'subagentCancel'
   | 'jobs'
   | 'jobKill'
@@ -137,6 +138,12 @@ export interface BridgeServiceAvailability {
    * and 0.4.x `ctx.subagents`): the DST `/subagents` authoritative snapshot verb.
    */
   subagentList?: boolean
+  /**
+   * The mounted subagent runner can enumerate descendants AND at least one readable
+   * session source exists (`sessions.get`, `sessionQuery.observeSession` or
+   * `sessionPersistence.open`): the DST transcript viewer verb.
+   */
+  subagentTranscript?: boolean
   /**
    * The mounted subagent runner exposes `interrupt(targetSessionId, authority)`
    * (both 0.3.x and 0.4.x `ctx.subagents`): the DST `/subagents cancel` command's verb.
@@ -283,9 +290,10 @@ const METHODS: readonly MethodEntry[] = [
   { method: 'dst/mcp', anyOf: ['mcpManager', 'mcpResources'] },
   // DST subagent control and background-job views: each verb is gated on the exact
   // callable it uses, so a bare profile or an older service advertises only what it can
-  // serve. The Flare template disables `subagent` and `jobs`, keeping all four off Flare.
+  // serve. The Flare template disables `subagent` and `jobs`, keeping all five off Flare.
   { method: BRIDGE_METHODS.dstSubagentCancel, needs: 'subagentCancel' },
   { method: BRIDGE_METHODS.dstSubagents, needs: 'subagentList' },
+  { method: BRIDGE_METHODS.dstSubagentTranscript, needs: 'subagentTranscript' },
   { method: BRIDGE_METHODS.dstJobs, needs: 'jobs' },
   { method: BRIDGE_METHODS.dstJobKill, needs: 'jobKill' },
   // Read-only `timeline` projection snapshot; gated on the mounted dsh-timeline service
@@ -451,7 +459,7 @@ export function bridgeCapabilities(
 /** One optional profile service as the bridge sees it, or `undefined` when it is absent. */
 export type BridgeServiceLookup = (
   name: BridgeServiceName | 'sessionPersistence' | 'workspaceRegistry' | 'compaction'
-    | 'sessionProjections' | 'timeline'
+    | 'sessionProjections' | 'timeline' | 'sessions' | 'sessionQuery'
     | 'loader' | 'pluginManager' | 'hmr'
 ) => unknown
 
@@ -579,6 +587,8 @@ export function probeServiceAvailability(
   const compaction = serviceOf('compaction')
   const agents = serviceOf('agents')
   const subagents = serviceOf('subagents')
+  const sessions = serviceOf('sessions')
+  const sessionQuery = serviceOf('sessionQuery')
   const jobs = serviceOf('jobs')
   const skills = serviceOf('skills')
   const mcpManager = serviceOf('mcpManager')
@@ -608,6 +618,9 @@ export function probeServiceAvailability(
       && hasFunction(compaction, 'setCompactionThreshold'),
     subagents: subagents !== undefined,
     subagentList: hasFunction(subagents, 'listDescendants'),
+    subagentTranscript: hasFunction(subagents, 'listDescendants')
+      && (hasFunction(sessions, 'get') || hasFunction(sessionQuery, 'observeSession')
+        || hasFunction(sessionPersistence, 'open')),
     subagentCancel: hasFunction(subagents, 'interrupt'),
     jobs: hasFunction(jobs, 'list'),
     jobKill: hasFunction(jobs, 'kill'),

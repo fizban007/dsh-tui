@@ -42,8 +42,9 @@ import { runLocalShell, type LocalShellResult } from '../core/shell.js'
 import { readWorkingTreeDiff, type WorkingTreeDiffOk } from '../core/gitDiff.js'
 import { buildDiffOverlayLines, diffOverlayFooter, diffOverlayHeader, DIFF_TABS, type DiffLayout, type DiffTab } from './diff.js'
 import {
-  clampOverlayScroll, overlayMaxScroll as maxOverlayScroll, profileOverlayFooter, profileOverlayHeader,
-  profileOverlayTabIndex, profileOverlayTabLines,
+  applyProfileOverlayKeyResult, clampOverlayScroll, clampProfileOverlayAutoRefreshMs,
+  normalizeProfileOverlayKey, overlayMaxScroll as maxOverlayScroll, profileOverlayFooter,
+  profileOverlayHeader, profileOverlayTabIndex, profileOverlayTabLines,
 } from './profile-overlay.js'
 import { appendHistory, loadHistory } from '../state/history.js'
 import { updatePreferences, type ThemePreference, type TuiPreferences } from '../state/preferences.js'
@@ -67,7 +68,8 @@ import {
 import { applyRail, computeRail, railColumns, railEligible, RAIL_WIDTH } from './rail.js'
 import { findMatches, highlightMatches, searchBarLine, type SearchMatch } from './search.js'
 import type {
-  ApprovalCustomization, EscapeResult, ProfileController, ProfileExtension, ProfileOverlaySpec,
+  ApprovalCustomization, EscapeResult, ProfileController, ProfileExtension, ProfileOverlayKeyResult,
+  ProfileOverlaySpec,
 } from '../profiles/types.js'
 import {
   applySelection, decorWidth, lineRangeAt, lineText, selectionFromPoints, selectionText, wordRangeAt,
@@ -1155,6 +1157,9 @@ export function App({
   const [profileOverlay, setProfileOverlayState] = useState<ProfileOverlayState | undefined>(undefined)
   const profileOverlayRef = useRef<ProfileOverlayState | undefined>(undefined)
   const profileOverlayReloadSeq = useRef(0)
+  const profileOverlayReloading = useRef<number | null>(null)
+  const profileOverlayGeneration = useRef(0)
+  const [profileOverlayAutoTick, setProfileOverlayAutoTick] = useState(0)
   const setProfileOverlay = (
     next: ProfileOverlayState | undefined | ((current: ProfileOverlayState | undefined) => ProfileOverlayState | undefined),
   ): void => {
@@ -1241,6 +1246,16 @@ export function App({
   const beginPanelTransition = (panel: BottomPanel | undefined): void => {
     ui.setPanel(panel)
     invalidatePointerPresses()
+  }
+  /** Close the generic profile overlay with every fence and lifecycle callback updated. */
+  const closeProfileOverlay = (): void => {
+    const closing = profileOverlayRef.current
+    profileOverlayReloadSeq.current += 1
+    profileOverlayGeneration.current += 1
+    profileOverlayReloading.current = null
+    beginPanelTransition(undefined)
+    setProfileOverlay(undefined)
+    try { closing?.spec.onClose?.() } catch { /* profile cleanup is best effort */ }
   }
   const busySince = useRef<number | undefined>(undefined)
   /** When the last idle Esc landed: a second one inside DOUBLE_ESC_MS rewinds. */
@@ -1494,8 +1509,12 @@ export function App({
     // A `/diff` overlay belongs to the session it was opened in (its `cwd` may differ).
     setDiffOverlay(undefined)
     // A profile overlay is bound to the session it was opened for too.
+    const closingOverlay = profileOverlayRef.current
     profileOverlayReloadSeq.current += 1
+    profileOverlayGeneration.current += 1
+    profileOverlayReloading.current = null
     setProfileOverlay(undefined)
+    try { closingOverlay?.spec.onClose?.() } catch { /* profile cleanup is best effort */ }
     // A background `!<command>` from the session being left must not outlive it — and must
     // not steal Esc/Ctrl+C from the new session: abort every shell still in flight, and say
     // so — the card it was streaming into is no longer part of the session on screen.
@@ -3040,9 +3059,16 @@ export function App({
       },
       openOverlay: (spec) => {
         profileOverlayReloadSeq.current += 1
+        profileOverlayGeneration.current += 1
+        profileOverlayReloading.current = null
+        setProfileOverlayAutoTick(tick => tick + 1)
         beginPanelTransition(undefined)
         setDiffOverlay(undefined)
-        setProfileOverlay({ spec, tabIndex: 0, scroll: 0 })
+        setProfileOverlay({
+          spec,
+          tabIndex: profileOverlayTabIndex(spec, spec.initialTabIndex ?? 0),
+          scroll: 0,
+        })
       },
       submitNative: (command, raw) => {
         const latest = profileControllerLatest.current
@@ -3062,19 +3088,27 @@ export function App({
    * Reload one profile overlay spec in place, guarding a closed/replaced overlay and
    * clamping the retained scroll offset to the refreshed tab's content.
    */
-  const reloadProfileOverlay = async (overlay: ProfileOverlayState): Promise<void> => {
+  const reloadProfileOverlay = async (overlay: ProfileOverlayState): Promise<boolean> => {
     const spec = overlay.spec
-    if (spec.reload === undefined) return
+    if (spec.reload === undefined) return false
+    if (profileOverlayReloading.current !== null) return false
     const token = ++profileOverlayReloadSeq.current
+    profileOverlayReloading.current = token
+    const generation = profileOverlayGeneration.current
+    const sessionId = controller.getSnapshot().sessionId
     let nextSpec: ProfileOverlaySpec | undefined
     try {
       nextSpec = await spec.reload()
     } catch {
-      return
+      return false
+    } finally {
+      if (profileOverlayReloading.current === token) profileOverlayReloading.current = null
     }
-    if (nextSpec === undefined || token !== profileOverlayReloadSeq.current) return
+    if (nextSpec === undefined || token !== profileOverlayReloadSeq.current) return false
+    if (generation !== profileOverlayGeneration.current) return false
+    if (controller.getSnapshot().sessionId !== sessionId) return false
     const current = profileOverlayRef.current
-    if (current === undefined || current.spec !== spec) return
+    if (current === undefined || current.spec !== spec) return false
     const currentTabId = current.spec.tabs[current.tabIndex]?.id ?? current.spec.tabs[0]?.id
     const found = currentTabId === undefined
       ? -1
@@ -3085,7 +3119,50 @@ export function App({
     const lines = profileOverlayTabLines(nextSpec, tabIndex, width)
     const scroll = clampOverlayScroll(current.scroll, lines.length, overlayViewport)
     setProfileOverlay({ spec: nextSpec, tabIndex, scroll })
+    return true
   }
+
+  const profileOverlayAutoRefresh = clampProfileOverlayAutoRefreshMs(profileOverlay?.spec.autoRefreshMs)
+  const profileOverlayHasReload = profileOverlay?.spec.reload !== undefined
+  useEffect(() => {
+    if (profileOverlay === undefined || profileOverlayAutoRefresh === undefined || !profileOverlayHasReload) return
+    if (state.pendingApproval !== undefined || state.pendingQuestion !== undefined) return
+    const generation = profileOverlayGeneration.current
+    const sessionId = controller.getSnapshot().sessionId
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const alive = (): boolean => !cancelled
+      && profileOverlayRef.current !== undefined
+      && profileOverlayGeneration.current === generation
+      && controller.getSnapshot().sessionId === sessionId
+    timer = setTimeout(() => {
+      timer = undefined
+      void (async () => {
+        if (!alive()) return
+        const live = controller.getSnapshot()
+        if (live.pendingApproval !== undefined || live.pendingQuestion !== undefined) return
+        const current = profileOverlayRef.current
+        if (current === undefined || current.spec.reload === undefined) return
+        if (clampProfileOverlayAutoRefreshMs(current.spec.autoRefreshMs) === undefined) return
+        await reloadProfileOverlay(current)
+        if (!alive()) return
+        const after = profileOverlayRef.current
+        if (after === undefined || after.spec.reload === undefined) return
+        if (clampProfileOverlayAutoRefreshMs(after.spec.autoRefreshMs) === undefined) return
+        const liveAfter = controller.getSnapshot()
+        if (liveAfter.pendingApproval !== undefined || liveAfter.pendingQuestion !== undefined) return
+        setProfileOverlayAutoTick(tick => tick + 1)
+      })()
+    }, profileOverlayAutoRefresh)
+    return () => {
+      cancelled = true
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [
+    profileOverlay !== undefined, profileOverlayAutoRefresh, profileOverlayHasReload, profileOverlayAutoTick,
+    state.pendingApproval !== undefined, state.pendingQuestion !== undefined, state.sessionId,
+    width, overlayViewport,
+  ])
 
   /**
    * `/diff`: read the working tree and open (or refresh) the overlay for `tab`.
@@ -5095,8 +5172,12 @@ export function App({
     if (profileOverlayNow !== undefined && !overlayPreemptedForKeys) {
       // The generic profile overlay owns the keyboard while open: Tab/Shift+Tab cycle its
       // tabs, the scroll keys move its body, r reloads and Esc/q/Ctrl+C close it — nothing
-      // typed here can leak into the composer or steer a turn.
-      const plain = !key.ctrl && !key.meta && !key.shift
+      // typed here can leak into the composer or steer a turn. Ctrl+C always closes, before
+      // any profile key hook sees the key.
+      if (key.ctrl && (chunk === 'c' || chunk === '\u0003')) {
+        closeProfileOverlay()
+        return
+      }
       const scrollWith = (next: (base: number, total: number, viewport: number) => number): void => {
         setProfileOverlay(current => {
           if (current === undefined) return current
@@ -5106,33 +5187,81 @@ export function App({
           return { ...current, scroll: clampOverlayScroll(target, total, overlayViewport) }
         })
       }
-      if (key.tab && !key.meta && !key.ctrl) {
-        const count = profileOverlayNow.spec.tabs.length
-        if (count > 0) {
-          const currentIndex = profileOverlayTabIndex(profileOverlayNow.spec, profileOverlayNow.tabIndex)
-          const delta = key.shift ? -1 : 1
-          const nextIndex = ((currentIndex + delta) % count + count) % count
-          // A new tab is new content: reading it starts at the top.
-          setProfileOverlay(current => current === undefined ? current : { ...current, tabIndex: nextIndex, scroll: 0 })
+      const genericOverlayKey = (rawChunk: string, rawKey: typeof key): void => {
+        const rawPlain = !rawKey.ctrl && !rawKey.meta && !rawKey.shift
+        if (rawKey.tab && !rawKey.meta && !rawKey.ctrl) {
+          setProfileOverlay(current => {
+            if (current === undefined) return current
+            const count = current.spec.tabs.length
+            if (count === 0) return current
+            const currentIndex = profileOverlayTabIndex(current.spec, current.tabIndex)
+            const delta = rawKey.shift ? -1 : 1
+            const nextIndex = ((currentIndex + delta) % count + count) % count
+            // A new tab is new content: reading it starts at the top.
+            return { ...current, tabIndex: nextIndex, scroll: 0 }
+          })
+          return
         }
-        return
+        if (rawKey.escape || (rawChunk === 'q' && rawPlain)) { closeProfileOverlay(); return }
+        if (rawChunk === 'r' && rawPlain) {
+          const now = profileOverlayRef.current
+          if (now !== undefined) void reloadProfileOverlay(now)
+          return
+        }
+        if (rawKey.upArrow || (rawChunk === 'k' && rawPlain)) { scrollWith(base => base - 1); return }
+        if (rawKey.downArrow || (rawChunk === 'j' && rawPlain)) { scrollWith(base => base + 1); return }
+        if (rawKey.pageUp || (rawChunk === 'u' && rawPlain)) { scrollWith((base, _total, viewport) => base - viewport); return }
+        if (rawKey.pageDown || (rawChunk === ' ' && rawPlain) || (rawChunk === 'd' && rawPlain)) {
+          scrollWith((base, _total, viewport) => base + viewport)
+          return
+        }
+        if (rawKey.home || (rawChunk === 'g' && rawPlain)) { scrollWith(() => 0); return }
+        if (rawKey.end || rawChunk === 'G') {
+          scrollWith((_base, total, viewport) => maxOverlayScroll(total, viewport))
+          return
+        }
       }
-      if (key.escape || (chunk === 'q' && plain) || (key.ctrl && chunk === 'c')) {
-        profileOverlayReloadSeq.current += 1
-        beginPanelTransition(undefined)
-        setProfileOverlay(undefined)
-        return
+      const applyProfileKeyResult = (result: ProfileOverlayKeyResult, generation: number): boolean => {
+        if (generation !== profileOverlayGeneration.current || profileOverlayRef.current === undefined) return true
+        if (result === null || typeof result !== 'object' || result.handled !== true) return false
+        const current = profileOverlayRef.current
+        const outcome = applyProfileOverlayKeyResult(current, result, { width, viewportRows: overlayViewport })
+        if (outcome === undefined) return false
+        if (outcome.kind === 'close') {
+          closeProfileOverlay()
+          return true
+        }
+        setProfileOverlay({ spec: outcome.spec, tabIndex: outcome.tabIndex, scroll: outcome.scroll })
+        return true
       }
-      if (chunk === 'r' && plain) { void reloadProfileOverlay(profileOverlayNow); return }
-      if (key.upArrow || (chunk === 'k' && plain)) { scrollWith(base => base - 1); return }
-      if (key.downArrow || (chunk === 'j' && plain)) { scrollWith(base => base + 1); return }
-      if (key.pageUp || (chunk === 'u' && plain)) { scrollWith((base, _total, viewport) => base - viewport); return }
-      if (key.pageDown || (chunk === ' ' && plain) || (chunk === 'd' && plain)) {
-        scrollWith((base, _total, viewport) => base + viewport)
-        return
+      const profileKeyHandler = profileOverlayNow.spec.onKey
+      if (profileKeyHandler !== undefined) {
+        const generation = profileOverlayGeneration.current
+        const lines = profileOverlayTabLines(profileOverlayNow.spec, profileOverlayNow.tabIndex, width)
+        const keyContext = {
+          tabIndex: profileOverlayTabIndex(profileOverlayNow.spec, profileOverlayNow.tabIndex),
+          scroll: clampOverlayScroll(profileOverlayNow.scroll, lines.length, overlayViewport),
+          viewportRows: overlayViewport,
+        }
+        const normalizedKey = normalizeProfileOverlayKey(chunk, key)
+        let result: ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult>
+        try {
+          result = profileKeyHandler(normalizedKey, keyContext)
+        } catch {
+          result = { handled: false }
+        }
+        if (typeof (result as Promise<ProfileOverlayKeyResult>)?.then === 'function') {
+          void Promise.resolve(result).then(next => {
+            if (applyProfileKeyResult(next, generation)) return
+            if (profileOverlayGeneration.current === generation && profileOverlayRef.current !== undefined) {
+              genericOverlayKey(chunk, key)
+            }
+          }).catch(() => { /* a rejected profile key hook leaves the overlay open */ })
+          return
+        }
+        if (applyProfileKeyResult(result as ProfileOverlayKeyResult, generation)) return
       }
-      if (key.home || (chunk === 'g' && plain)) { scrollWith(() => 0); return }
-      if (key.end || chunk === 'G') { scrollWith((_base, total, viewport) => maxOverlayScroll(total, viewport)); return }
+      genericOverlayKey(chunk, key)
       return
     }
     // Shift+Tab cycles the session's permission preset (never Alt+Tab). It is claimed before
@@ -6035,6 +6164,7 @@ export function App({
       profileOverlayFooter(
         profileOverlayScroll, profileOverlayLines.length, overlayViewport, width,
         profileOverlay.spec.reload !== undefined,
+        profileOverlay.spec.footerHints ?? [],
       ),
     ], width)
   } else if (!overlayPreempted && diffOverlay !== undefined) {

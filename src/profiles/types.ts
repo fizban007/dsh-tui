@@ -190,6 +190,44 @@ export interface ProfileOverlayTab {
   render(width: number): RenderedLine[]
 }
 
+/** Normalized key descriptor handed to a profile overlay's optional `onKey` hook. */
+export interface ProfileOverlayKey {
+  /** Raw input chunk delivered by the terminal (possibly empty for named keys). */
+  chunk: string
+  up: boolean
+  down: boolean
+  left: boolean
+  right: boolean
+  pageUp: boolean
+  pageDown: boolean
+  home: boolean
+  end: boolean
+  tab: boolean
+  shiftTab: boolean
+  enter: boolean
+  escape: boolean
+  backspace: boolean
+  delete: boolean
+  ctrl: boolean
+  meta: boolean
+  shift: boolean
+}
+
+/**
+ * Outcome of a profile overlay's `onKey` hook: unhandled keys fall through to the core's
+ * generic overlay navigation; handled keys may close the overlay or return an updated
+ * spec/tab/scroll.
+ */
+export type ProfileOverlayKeyResult =
+  | { handled: false }
+  | {
+    handled: true
+    spec?: ProfileOverlaySpec
+    tabIndex?: number
+    scroll?: number
+    close?: boolean
+  }
+
 /**
  * A read-only, tabbed overlay a profile asks the core to display (for `/timeline` and
  * similar viewers). `reload` is invoked by `r`; the core guards stale/closed replies and
@@ -199,6 +237,19 @@ export interface ProfileOverlaySpec {
   title: string
   tabs: readonly ProfileOverlayTab[]
   reload?: () => Promise<ProfileOverlaySpec | undefined> | ProfileOverlaySpec | undefined
+  /** Optional key hook receiving normalized keys before generic overlay navigation. */
+  onKey?: (
+    key: ProfileOverlayKey,
+    ctx: { tabIndex: number; scroll: number; viewportRows: number },
+  ) => ProfileOverlayKeyResult | Promise<ProfileOverlayKeyResult>
+  /** Optional auto-refresh interval in ms, clamped to 500..10_000 by the core. */
+  autoRefreshMs?: number
+  /** Optional extra footer hint tokens merged before the closing hint and width-clamped. */
+  footerHints?: readonly string[]
+  /** Optional initial tab index used when the overlay opens (clamped; default 0). */
+  initialTabIndex?: number
+  /** Optional lifecycle callback invoked when the overlay closes or the session switches. */
+  onClose?: () => void
 }
 
 /**

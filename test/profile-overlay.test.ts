@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  clampOverlayScroll, clampProfileOverlayScroll, overlayMaxScroll, profileOverlayFooter,
+  applyProfileOverlayKeyResult, clampOverlayScroll, clampProfileOverlayAutoRefreshMs,
+  clampProfileOverlayScroll, normalizeProfileOverlayKey, overlayMaxScroll, profileOverlayFooter,
   profileOverlayHeader, profileOverlayMaxScroll, profileOverlayTab, profileOverlayTabIndex,
   profileOverlayTabLines, type ProfileOverlayTab,
 } from '../src/ui/profile-overlay.js'
@@ -91,6 +92,41 @@ describe('profile overlay chrome helpers', () => {
     expect(plain(profileOverlayFooter(0, 10, 5, 0).spans)).toBe('')
   })
 
+  it('merges sanitized profile footer hints before Esc close and clamps them to width', () => {
+    const footer = profileOverlayFooter(0, 40, 10, 120, true, [
+      'Enter transcript', '\u001b[31mc cancel\u001b[0m\u202e', 'b back\nhome', '   ', 42 as unknown as string,
+    ])
+    expectSafeRow(footer, 120, 'footer-with-hints')
+    const text = plain(footer.spans)
+    expect(text).toContain('Enter transcript')
+    expect(text).toContain('c cancel')
+    expect(text).toContain('b back home')
+    expect(text).toContain('Esc close')
+    expect(text.indexOf('Enter transcript')).toBeLessThan(text.indexOf('Esc close'))
+    expect(text).not.toContain('\u001b')
+    expect(text).not.toContain('\u202e')
+    expect(text).not.toMatch(/[\r\n\t]/)
+    // At narrow widths the profile hints are dropped rather than overflowing the row,
+    // and the closing hint stays at the end of the chosen hint set.
+    for (let width = 0; width <= 120; width += 1) {
+      const narrow = profileOverlayFooter(0, 40, 10, width, true, ['Enter transcript', 'c cancel'])
+      expectSafeRow(narrow, width, `footer-hints@${width}`)
+      const plainNarrow = plain(narrow.spans)
+      expect(plainNarrow).not.toContain('\u001b')
+      expect(plainNarrow).not.toMatch(/[\r\n\t]/)
+      if (width >= 60) expect(plainNarrow).toContain('Esc close')
+    }
+    // Without reload the r hint is omitted but profile hints remain merged.
+    const noReload = plain(profileOverlayFooter(0, 40, 10, 120, false, ['b back']).spans)
+    expect(noReload).toContain('b back')
+    expect(noReload).not.toContain('r refresh')
+    expect(noReload).toContain('Esc close')
+    // Extremely long tokens are bounded before joining.
+    const long = profileOverlayFooter(0, 40, 10, 200, true, ['x'.repeat(200)]).spans
+    expectSafeRow({ spans: long, decor: 0 }, 200, 'footer-long-hint')
+    expect(plain(long)).toContain('…')
+  })
+
   it('clamps scroll offsets and viewport math for edge inputs', () => {
     expect(overlayMaxScroll(50, 10)).toBe(40)
     expect(overlayMaxScroll(5, 10)).toBe(0)
@@ -129,5 +165,83 @@ describe('profile overlay chrome helpers', () => {
     }
     expect(profileOverlayTabLines(specOne, 0, 0)).toEqual([])
     expect(profileOverlayTabLines({ title: 'None', tabs: [] }, 0, 40)).toEqual([])
+  })
+
+  it('normalizes terminal keys into the generic profile overlay key descriptor', () => {
+    expect(normalizeProfileOverlayKey('j', {})).toEqual({
+      chunk: 'j', up: false, down: false, left: false, right: false,
+      pageUp: false, pageDown: false, home: false, end: false,
+      tab: false, shiftTab: false, enter: false, escape: false, backspace: false, delete: false,
+      ctrl: false, meta: false, shift: false,
+    })
+    expect(normalizeProfileOverlayKey('\t', { tab: true, shift: true })).toMatchObject({
+      chunk: '\t', tab: false, shiftTab: true, shift: true,
+    })
+    expect(normalizeProfileOverlayKey('', {
+      upArrow: true, downArrow: true, leftArrow: true, rightArrow: true,
+      pageUp: true, pageDown: true, home: true, end: true,
+      return: true, escape: true, backspace: true, delete: true,
+      ctrl: true, meta: true,
+    })).toEqual({
+      chunk: '', up: true, down: true, left: true, right: true,
+      pageUp: true, pageDown: true, home: true, end: true,
+      tab: false, shiftTab: false, enter: true, escape: true, backspace: true, delete: true,
+      ctrl: true, meta: true, shift: false,
+    })
+    expect(normalizeProfileOverlayKey('x', { tab: true })).toMatchObject({
+      tab: true, shiftTab: false, shift: false,
+    })
+  })
+
+  it('clamps profile overlay auto-refresh intervals to 500..10_000 ms', () => {
+    expect(clampProfileOverlayAutoRefreshMs(undefined)).toBeUndefined()
+    expect(clampProfileOverlayAutoRefreshMs(null)).toBeUndefined()
+    expect(clampProfileOverlayAutoRefreshMs(Number.NaN)).toBeUndefined()
+    expect(clampProfileOverlayAutoRefreshMs(Number.POSITIVE_INFINITY)).toBeUndefined()
+    expect(clampProfileOverlayAutoRefreshMs('1000')).toBeUndefined()
+    expect(clampProfileOverlayAutoRefreshMs(-10)).toBe(500)
+    expect(clampProfileOverlayAutoRefreshMs(0)).toBe(500)
+    expect(clampProfileOverlayAutoRefreshMs(499)).toBe(500)
+    expect(clampProfileOverlayAutoRefreshMs(500)).toBe(500)
+    expect(clampProfileOverlayAutoRefreshMs(1500.9)).toBe(1500)
+    expect(clampProfileOverlayAutoRefreshMs(10_000)).toBe(10_000)
+    expect(clampProfileOverlayAutoRefreshMs(25_000)).toBe(10_000)
+  })
+
+  it('applies generic profile overlay key results to spec/tab/scroll and close', () => {
+    const current = { spec, tabIndex: 1, scroll: 7 }
+    const nextSpec: ProfileOverlaySpec = { ...spec, title: 'Next' }
+    expect(applyProfileOverlayKeyResult(current, { handled: false }, { width: 80, viewportRows: 10 }))
+      .toBeUndefined()
+    expect(applyProfileOverlayKeyResult(current, { handled: true, close: true }, {
+      width: 80, viewportRows: 10,
+    })).toEqual({ kind: 'close' })
+    // Switching tabs defaults to the top; a provided scroll is clamped into range.
+    const switched = applyProfileOverlayKeyResult(current, { handled: true, tabIndex: 0 }, {
+      width: 80, viewportRows: 10,
+    })
+    expect(switched).toMatchObject({ kind: 'update', tabIndex: 0, scroll: 0 })
+    const scrolled = applyProfileOverlayKeyResult(current, { handled: true, scroll: 9999 }, {
+      width: 80, viewportRows: 10,
+    })
+    expect(scrolled).toMatchObject({ kind: 'update', spec, tabIndex: 1, scroll: 0 })
+    const explicit = applyProfileOverlayKeyResult(current, { handled: true, spec: nextSpec, tabIndex: 99 }, {
+      width: 80, viewportRows: 10,
+    })
+    expect(explicit).toMatchObject({ kind: 'update', spec: nextSpec, tabIndex: 1, scroll: 0 })
+    // No-op handled result preserves/clamps the existing tab and scroll.
+    const kept = applyProfileOverlayKeyResult(current, { handled: true }, { width: 80, viewportRows: 10 })
+    expect(kept).toMatchObject({ kind: 'update', spec, tabIndex: 1, scroll: 0 })
+    const tall: ProfileOverlayTab = {
+      id: 'tall', label: 'Tall',
+      render: () => Array.from({ length: 30 }, () => ({ spans: [{ text: 'row' }] })),
+    }
+    const tallSpec: ProfileOverlaySpec = { title: 'Tall', tabs: [tall] }
+    expect(applyProfileOverlayKeyResult({ spec: tallSpec, tabIndex: 0, scroll: 0 }, {
+      handled: true, scroll: 25,
+    }, { width: 80, viewportRows: 10 })).toMatchObject({ kind: 'update', scroll: 20 })
+    expect(applyProfileOverlayKeyResult({ spec: tallSpec, tabIndex: 0, scroll: 15 }, {
+      handled: true, spec: { ...tallSpec, title: 'Tall 2' },
+    }, { width: 80, viewportRows: 10 })).toMatchObject({ kind: 'update', scroll: 15 })
   })
 })

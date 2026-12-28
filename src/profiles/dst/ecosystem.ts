@@ -1,6 +1,6 @@
 /**
  * DST ecosystem visibility and control commands: `/skills [filter]`, `/mcp`,
- * `/jobs [kill <id>]` and `/subagents [cancel [#|id]]`.
+ * `/jobs [kill <id>]` and `/subagents [<#|id|path>|cancel [#|id|path]]`.
  *
  * They are thin, capability-gated clients of the bridge's `dst/skills`, `dst/mcp`,
  * `dst/jobs`/`dst/job-kill` and `dst/subagent-cancel` verbs. Every card is compact and
@@ -17,6 +17,9 @@ import {
   type DstSubagentCapacity, type DstSubagentDiagnostic, type DstSubagentProgress, type DstSubagentRow,
   type DstSubagentSnapshot,
 } from './state.js'
+import {
+  fetchDstSubagentTranscript, openDstSubagentsOverlay, transcriptCardLines,
+} from './subagents-view.js'
 
 const OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
 const CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
@@ -756,7 +759,20 @@ async function loadSubagentRows(controller: ProfileController, sessionId: string
   return { kind: 'ok', rows: orderDstSubagents(live), diagnostics: [] }
 }
 
-/** `/subagents` — show active and recent subagents; `/subagents cancel [#|id|path]` cancels one. */
+function subagentRowIsExternal(row: DstSubagentRow): boolean {
+  return row.entry.mode === 'external' || row.entry.status === 'external'
+}
+
+function overlayWidth(): number {
+  const columns = process.stdout.columns ?? 100
+  return Math.max(20, Math.min(160, Number.isFinite(columns) ? columns : 100))
+}
+
+/**
+ * `/subagents` — open the interactive overlay (or show the bounded card on a stub
+ * controller), `/subagents <#|id|path>` opens that child's transcript, and
+ * `/subagents cancel [#|id|path]` cancels one running child.
+ */
 export async function showDstSubagents(controller: ProfileController, rawArgs: string): Promise<void> {
   const snapshot = controller.getSnapshot()
   const host = controller.profileHost
@@ -768,6 +784,12 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
   }
   const trimmed = String(rawArgs ?? '').trim()
   const sessionId = snapshot.sessionId
+  const tokens = trimmed.length === 0 ? [] : trimmed.split(/\s+/)
+  const isCancel = tokens[0]?.toLowerCase() === 'cancel'
+  const canOverlay = typeof controller.openOverlay === 'function'
+
+  const rowsNow = (): DstSubagentRow[] => orderDstSubagents(dstState(snapshot).subagents)
+
   if (trimmed.length === 0) {
     let rows: DstSubagentRow[]
     let diagnostics: DstSubagentDiagnostic[] = []
@@ -783,7 +805,15 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
       diagnostics = loaded.diagnostics
       capacity = loaded.capacity
     } else {
-      rows = orderDstSubagents(dstState(snapshot).subagents)
+      rows = rowsNow()
+    }
+    if (hasList && canOverlay) {
+      openDstSubagentsOverlay(controller, {
+        rows,
+        diagnostics,
+        ...(capacity === undefined ? {} : { capacity }),
+      })
+      return
     }
     controller.addInfo(subagentsCardLines(rows, {
       canCancel: hasCancel,
@@ -792,11 +822,83 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
     }))
     return
   }
-  const tokens = trimmed.split(/\s+/)
-  if (tokens[0]!.toLowerCase() !== 'cancel') {
-    host.addNotice('Usage: /subagents [cancel [#|id|path]]', 'dim')
+
+  if (!isCancel) {
+    if (tokens.length > 1) {
+      host.addNotice('Usage: /subagents [<#|id|path>|cancel [#|id|path]]', 'dim')
+      return
+    }
+    let rows: DstSubagentRow[]
+    let diagnostics: DstSubagentDiagnostic[] = []
+    let capacity: DstSubagentCapacity | undefined
+    if (hasList) {
+      const loaded = await loadSubagentRows(controller, sessionId)
+      if (loaded.kind === 'stale') return
+      if (loaded.kind === 'error') {
+        host.addNotice(`subagents failed: ${loaded.message}`, 'err')
+        return
+      }
+      rows = loaded.rows
+      diagnostics = loaded.diagnostics
+      capacity = loaded.capacity
+    } else {
+      rows = rowsNow()
+    }
+    const live = controller.getSnapshot()
+    if (live.sessionId !== sessionId) return
+    const resolved = resolveSubagentReference(rows, tokens[0]!)
+    if (resolved.kind === 'none') {
+      host.addNotice(`no subagent matches "${oneLine(tokens[0], 80)}"`, 'warn')
+      return
+    }
+    if (resolved.kind === 'ambiguous') {
+      host.addNotice(`subagent id "${oneLine(tokens[0], 80)}" is ambiguous — use a longer prefix`, 'warn')
+      return
+    }
+    const row = resolved.row
+    const hasTranscript = live.bridgeMethods.includes(BRIDGE_METHODS.dstSubagentTranscript)
+    if (subagentRowIsExternal(row)) {
+      if (hasTranscript && canOverlay) {
+        openDstSubagentsOverlay(controller, {
+          rows,
+          diagnostics,
+          ...(capacity === undefined ? {} : { capacity }),
+          initialTab: 1,
+          selectedId: row.childId,
+        })
+        return
+      }
+      host.addNotice(`Subagent ${renderSubagentReference(row)} is external and has no local transcript`, 'warn')
+      return
+    }
+    if (hasTranscript && canOverlay) {
+      openDstSubagentsOverlay(controller, {
+        rows,
+        diagnostics,
+        ...(capacity === undefined ? {} : { capacity }),
+        initialTab: 1,
+        selectedId: row.childId,
+      })
+      return
+    }
+    if (!hasTranscript) {
+      host.addNotice('subagent transcript needs the dsh-tui bridge with the subagent transcript capability in this profile', 'warn')
+      return
+    }
+    const fetched = await fetchDstSubagentTranscript(controller, sessionId, dstSubagentTarget(row.entry))
+    if (fetched.kind === 'stale') return
+    if (fetched.kind === 'unavailable') {
+      host.addNotice('subagent transcript is unavailable in this bridge', 'warn')
+      return
+    }
+    if (fetched.kind === 'error') {
+      host.addNotice(`subagent transcript failed: ${fetched.message}`, 'err')
+      return
+    }
+    controller.addInfo(transcriptCardLines(fetched.transcript, overlayWidth(), row))
     return
   }
+
   if (!hasCancel) {
     host.addNotice('subagent cancel needs the dsh-tui bridge with the subagent interrupt capability in this profile', 'warn')
     return
@@ -816,7 +918,7 @@ export async function showDstSubagents(controller: ProfileController, rawArgs: s
     }
     rows = loaded.rows
   } else {
-    rows = orderDstSubagents(dstState(snapshot).subagents)
+    rows = rowsNow()
   }
   if (args.length === 0) {
     const running = rows.filter(row => row.entry.status === 'running')

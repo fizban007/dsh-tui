@@ -161,6 +161,8 @@ export const BRIDGE_METHODS = {
   dstSubagentCancel: 'dst/subagent-cancel',
   /** List durable descendant subagent sessions with live status and bounded stats. */
   dstSubagents: 'dst/subagents',
+  /** Read one owned descendant subagent's bounded transcript and current stats. */
+  dstSubagentTranscript: 'dst/subagent-transcript',
   /** List bounded background jobs owned by a session through the host's job registry. */
   dstJobs: 'dst/jobs',
   /** Request cancellation of one background job through the host's job registry. */

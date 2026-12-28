@@ -6,7 +6,9 @@
  * Every row is sanitized and width-clamped to one terminal row with no embedded newline;
  * the module knows nothing about any profile or particular overlay content.
  */
-import type { ProfileOverlaySpec, ProfileOverlayTab } from '../profiles/types.js'
+import type {
+  ProfileOverlayKey, ProfileOverlayKeyResult, ProfileOverlaySpec, ProfileOverlayTab,
+} from '../profiles/types.js'
 import {
   cellWidth, fitText, mergeSpans, sanitizeRow, sanitizeTerminalText,
   type RenderedLine, type Span,
@@ -20,6 +22,97 @@ function overlayWidth(width: number): number {
 
 function sanitizeLine(value: unknown): string {
   return sanitizeTerminalText(String(value ?? '')).replace(/\s+/g, ' ').trim()
+}
+
+/** Raw key flags supplied by the terminal input layer, normalized for profiles. */
+export interface ProfileOverlayRawKey {
+  upArrow?: boolean
+  downArrow?: boolean
+  leftArrow?: boolean
+  rightArrow?: boolean
+  pageUp?: boolean
+  pageDown?: boolean
+  home?: boolean
+  end?: boolean
+  tab?: boolean
+  return?: boolean
+  escape?: boolean
+  backspace?: boolean
+  delete?: boolean
+  ctrl?: boolean
+  meta?: boolean
+  shift?: boolean
+}
+
+/** Normalize an Ink key event into the stable descriptor profiles receive. */
+export function normalizeProfileOverlayKey(
+  chunk: string,
+  raw: ProfileOverlayRawKey = {},
+): ProfileOverlayKey {
+  const text = typeof chunk === 'string' ? chunk : ''
+  const tabKey = raw.tab === true
+  const shift = raw.shift === true
+  return {
+    chunk: text,
+    up: raw.upArrow === true,
+    down: raw.downArrow === true,
+    left: raw.leftArrow === true,
+    right: raw.rightArrow === true,
+    pageUp: raw.pageUp === true,
+    pageDown: raw.pageDown === true,
+    home: raw.home === true,
+    end: raw.end === true,
+    tab: tabKey && !shift,
+    shiftTab: tabKey && shift,
+    enter: raw.return === true,
+    escape: raw.escape === true,
+    backspace: raw.backspace === true,
+    delete: raw.delete === true,
+    ctrl: raw.ctrl === true,
+    meta: raw.meta === true,
+    shift,
+  }
+}
+
+/** Clamp `autoRefreshMs` into the core's safe 500..10_000 ms band. */
+export function clampProfileOverlayAutoRefreshMs(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  return Math.max(500, Math.min(10_000, Math.floor(value)))
+}
+
+/** Pure transition produced by a profile overlay key result. */
+export type ProfileOverlayKeyOutcome =
+  | { kind: 'close' }
+  | { kind: 'update'; spec: ProfileOverlaySpec; tabIndex: number; scroll: number }
+
+/**
+ * Apply one handled profile overlay key result to the current spec/tab/scroll. An
+ * unhandled result returns undefined so the caller can fall through to core navigation.
+ */
+export function applyProfileOverlayKeyResult(
+  current: { spec: ProfileOverlaySpec; tabIndex: number; scroll: number },
+  result: ProfileOverlayKeyResult,
+  metrics: { width: number; viewportRows: number },
+): ProfileOverlayKeyOutcome | undefined {
+  if (!result.handled) return undefined
+  if (result.close === true) return { kind: 'close' }
+  const spec = result.spec ?? current.spec
+  const currentTab = profileOverlayTabIndex(current.spec, current.tabIndex)
+  const nextTab = profileOverlayTabIndex(spec, result.tabIndex ?? currentTab)
+  const lines = profileOverlayTabLines(spec, nextTab, metrics.width)
+  const viewport = Number.isFinite(metrics.viewportRows)
+    ? Math.max(1, Math.floor(metrics.viewportRows))
+    : Math.max(1, lines.length)
+  const tabChanged = result.tabIndex !== undefined && nextTab !== currentTab
+  const requestedScroll = result.scroll !== undefined
+    ? result.scroll
+    : tabChanged ? 0 : current.scroll
+  return {
+    kind: 'update',
+    spec,
+    tabIndex: nextTab,
+    scroll: clampOverlayScroll(requestedScroll, lines.length, viewport),
+  }
 }
 
 /**
@@ -142,12 +235,25 @@ export function profileOverlayHeader(
  * (`L1-30/120`), clamped strictly to `width`. `canReload` false omits the `r refresh` hint
  * for overlays whose spec carries no reload callback.
  */
+function overlayHintTokens(hints: readonly unknown[] | undefined): string[] {
+  if (!Array.isArray(hints)) return []
+  const out: string[] = []
+  for (const raw of hints) {
+    const clean = sanitizeLine(raw)
+    if (clean.length === 0) continue
+    out.push(clean.length > 48 ? fitText(clean, 48) : clean)
+    if (out.length >= 8) break
+  }
+  return out
+}
+
 export function profileOverlayFooter(
   scrollTop: number,
   totalLines: number,
   viewportHeight: number,
   width: number,
   canReload = true,
+  footerHints: readonly string[] = [],
 ): RenderedLine {
   const w = overlayWidth(width)
   if (w <= 0) return { spans: [], decor: 0 }
@@ -157,16 +263,25 @@ export function profileOverlayFooter(
   const first = total === 0 ? 0 : top + 1
   const last = total === 0 ? 0 : Math.min(total, top + viewport)
   const position = `L${first}-${last}/${total}`
-  const fullHints = ['↑↓/jk scroll', 'PgUp/PgDn page', 'Tab switch']
-  if (canReload) fullHints.push('r refresh')
-  fullHints.push('Esc close')
-  const shortHints = ['Tab switch']
-  if (canReload) shortHints.push('r refresh')
-  shortHints.push('Esc close')
-  const fullHint = fullHints.join(' · ')
-  const shortHint = shortHints.join(' · ')
+  const extraHints = overlayHintTokens(footerHints)
+  const reloadHints = canReload ? ['r refresh'] : []
+  const fullHints = ['↑↓/jk scroll', 'PgUp/PgDn page', 'Tab switch', ...reloadHints, ...extraHints, 'Esc close']
+  const compactCandidates = extraHints.length > 0
+    ? [
+        fullHints,
+        [...extraHints, ...reloadHints, 'Esc close'],
+        [...extraHints.slice(0, Math.max(1, Math.ceil(extraHints.length / 2))), 'Esc close'],
+        [...extraHints.slice(0, 1), 'Esc close'],
+        ['Esc close'],
+      ]
+    : [
+        fullHints,
+        ['Tab switch', ...reloadHints, 'Esc close'],
+        [...reloadHints, 'Esc close'],
+        ['Esc close'],
+      ]
   const fits = (hint: string): boolean => cellWidth(hint) + 1 + 1 + cellWidth(position) <= w
-  const hint = fits(fullHint) ? fullHint : fits(shortHint) ? shortHint : shortHint
+  const hint = compactCandidates.map(candidate => candidate.join(' · ')).find(fits) ?? 'Esc close'
   const left: Span[] = [{ text: ` ${hint}`, dim: true }]
   const right: Span[] = [{ text: position, color: 'accent', bold: true }]
   const leftWidth = cellWidth(hint) + 1
