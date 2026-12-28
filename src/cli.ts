@@ -403,12 +403,21 @@ function rawPromptStart(args: string[]): number {
 }
 
 /**
+ * Whether the token after an optional-value flag (`-w`/`--worktree`, `--resume`, `--fork`)
+ * is that flag's value. A literal `.` stays a positional launch directory (`dst --resume .`,
+ * `dst --fork .`, `dst -w .`), as do flag-like tokens and subcommand names.
+ */
+function isOptionalFlagValue(next: string | undefined): next is string {
+  return next !== undefined && next !== '.' && !next.startsWith('-') && !SUBCOMMANDS.has(next)
+}
+
+/**
  * `--resume` without an id opens the picker; `--resume <id>` or `--resume=<id>` resumes
  * directly. A `--resume` value that names a subcommand is not a session id (`--resume raw
- * hi` asks for the picker and leaves `raw hi` alone). Everything from `--` onward — and
- * everything after a `raw` prompt begins (`raw explain the --resume flag`) — is passed
- * through verbatim: past those points the words belong to the prompt rather than to our
- * flags.
+ * hi` asks for the picker and leaves `raw hi` alone); a literal `.` is a launch directory
+ * (`dst --resume .`), not a session id. Everything from `--` onward — and everything after
+ * a `raw` prompt begins (`raw explain the --resume flag`) — is passed through verbatim:
+ * past those points the words belong to the prompt rather than to our flags.
  */
 export function extractResume(argv: string[]): { args: string[]; resumeId?: string; resumePicker: boolean } {
   const args: string[] = []
@@ -430,7 +439,7 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
     }
     if (arg === '--resume') {
       const next = argv[index + 1]
-      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+      if (isOptionalFlagValue(next)) {
         resumeId = next
         index++
       } else {
@@ -465,10 +474,10 @@ export function extractResume(argv: string[]): { args: string[]; resumeId?: stri
  *
  * `--fork` alone forks the most recent session in the workspace; `--fork <id-or-title>`
  * and `--fork=<id-or-title>` name the stored session to fork. A following token that
- * starts with `-` or names a subcommand is not a fork target, so `--fork --resume abc`
- * leaves `--resume abc` for {@link extractResume} and bare `--fork` for the newest session.
- * Everything from `--` onward and everything after a `raw`/`exec` prompt begins passes
- * through verbatim.
+ * starts with `-`, names a subcommand, or is the literal launch directory `.` is not a
+ * fork target, so `--fork --resume abc` leaves `--resume abc` for {@link extractResume}
+ * and bare `--fork` for the newest session. Everything from `--` onward and everything
+ * after a `raw`/`exec` prompt begins passes through verbatim.
  */
 export function extractFork(argv: string[]): { args: string[]; forkRequested: boolean; forkTarget?: string } {
   const args: string[] = []
@@ -488,7 +497,7 @@ export function extractFork(argv: string[]): { args: string[]; forkRequested: bo
     if (arg === '--fork') {
       forkRequested = true
       const next = argv[index + 1]
-      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+      if (isOptionalFlagValue(next)) {
         forkTarget = next
         index++
       }
@@ -523,10 +532,11 @@ export interface ExtractedWorktree {
  * Extract the optional `-w` / `--worktree [name]` selection before `parseArgs`.
  *
  * Like `--resume`, the name is optional: a following non-flag token that is not a subcommand
- * is taken as the name; otherwise the name is generated later. `--worktree=name` works too.
- * Everything from `--` onward, and everything after a `raw`/`exec` prompt begins, passes
- * through verbatim (a prompt that mentions `-w` is prompt text). `--resume` and its value
- * stay attached as an option pair so extractResume still sees them.
+ * and not the literal launch directory `.` is taken as the name; otherwise the name is
+ * generated later. `--worktree=name` works too. Everything from `--` onward, and everything
+ * after a `raw`/`exec` prompt begins, passes through verbatim (a prompt that mentions `-w`
+ * is prompt text). `--resume` and its value stay attached as an option pair so extractResume
+ * still sees them.
  */
 export function extractWorktree(argv: string[]): ExtractedWorktree {
   const args: string[] = []
@@ -544,7 +554,7 @@ export function extractWorktree(argv: string[]): ExtractedWorktree {
     }
     if (arg === '-w' || arg === '--worktree') {
       const next = argv[index + 1]
-      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+      if (isOptionalFlagValue(next)) {
         worktree = { name: next }
         index++
       } else {
@@ -567,7 +577,7 @@ export function extractWorktree(argv: string[]): ExtractedWorktree {
     if (arg === '--resume') {
       args.push(arg)
       const next = argv[index + 1]
-      if (next !== undefined && !next.startsWith('-') && !SUBCOMMANDS.has(next)) {
+      if (isOptionalFlagValue(next)) {
         args.push(next)
         index++
       }

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const capture = vi.hoisted(() => ({
   tui: [] as Array<Record<string, any>>,
   connect: [] as Array<Record<string, any>>,
+  worktree: [] as Array<{ baseCwd: string; selection: Record<string, any> }>,
 }))
 
 vi.mock('../src/tui.js', () => ({
@@ -24,6 +25,14 @@ vi.mock('../src/dsh/connection.js', () => ({
   connect: (options: Record<string, any>) => {
     capture.connect.push(options)
     return Promise.resolve({ close: async () => {} })
+  },
+}))
+
+vi.mock('../src/core/worktree.js', () => ({
+  WorktreeError: class WorktreeError extends Error {},
+  resolveWorktree: async (baseCwd: string, selection: Record<string, any>) => {
+    capture.worktree.push({ baseCwd, selection })
+    return { path: baseCwd, branch: 'dst/generated', name: 'generated', repoRoot: baseCwd, reused: false }
   },
 }))
 
@@ -61,6 +70,7 @@ beforeEach(() => {
   delete process.env.DSH_TUI_PROFILE
   capture.tui.length = 0
   capture.connect.length = 0
+  capture.worktree.length = 0
   restoreTty = stubTty()
 })
 
@@ -134,6 +144,35 @@ describe('positional launch directory helpers', () => {
     expect(resolveCwdFlag({ cwd: a, directory: a }, 'tui')).toBe(a)
     expect(resolveCwdFlag({ repo: a, directory: b, directoryIsDot: true }, 'tui')).toBe(resolve(a))
   })
+
+  it('keeps `.` positional after optional-value flags while explicit = forms stay values', () => {
+    const resume = parseCliArgs(['--resume', '.'])
+    expect(resume.resume.resumeId).toBeUndefined()
+    expect(resume.resume.resumePicker).toBe(true)
+    expect(resume.positionals).toEqual(['.'])
+
+    const fork = parseCliArgs(['--fork', '.'])
+    expect(fork.fork).toEqual({})
+    expect(fork.positionals).toEqual(['.'])
+
+    const worktree = parseCliArgs(['-w', '.'])
+    expect(worktree.worktree).toEqual({})
+    expect(worktree.positionals).toEqual(['.'])
+
+    const tuiResume = parseCliArgs(['tui', '--resume', '.'])
+    expect(tuiResume.resume.resumeId).toBeUndefined()
+    expect(tuiResume.resume.resumePicker).toBe(true)
+    expect(tuiResume.positionals).toEqual(['tui', '.'])
+
+    const resumeWithId = parseCliArgs(['--resume', 'abc123', '.'])
+    expect(resumeWithId.resume.resumeId).toBe('abc123')
+    expect(resumeWithId.positionals).toEqual(['.'])
+
+    // Explicit `=` forms stay flag values untouched.
+    expect(parseCliArgs(['--resume=.']).resume.resumeId).toBe('.')
+    expect(parseCliArgs(['--fork=.']).fork).toEqual({ target: '.' })
+    expect(parseCliArgs(['--worktree=.']).worktree).toEqual({ name: '.' })
+  })
 })
 
 describe('positional directory launch (Orca appends `.`)', () => {
@@ -183,6 +222,40 @@ describe('positional directory launch (Orca appends `.`)', () => {
     expect(prompt.code).toBe(0)
     expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve('.'))
     expect(capture.tui.at(-1)!.initialPrompt).toBe('hi')
+  })
+
+  it('keeps `.` as the launch directory after --resume, --fork, -w and tui --resume', async () => {
+    process.chdir(root)
+    const resume = await runCli(['--resume', '.'])
+    expect(resume.code).toBe(0)
+    expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve(root))
+    expect('resumeSessionId' in capture.tui.at(-1)!).toBe(false)
+    expect(capture.tui.at(-1)!.resumePicker).toBe(true)
+
+    const fork = await runCli(['--fork', '.'])
+    expect(fork.code).toBe(0)
+    expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve(root))
+    expect(capture.tui.at(-1)!.fork).toEqual({})
+
+    const tuiResume = await runCli(['tui', '--resume', '.'])
+    expect(tuiResume.code).toBe(0)
+    expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve(root))
+    expect('resumeSessionId' in capture.tui.at(-1)!).toBe(false)
+    expect(capture.tui.at(-1)!.resumePicker).toBe(true)
+    expect('initialPrompt' in capture.tui.at(-1)!).toBe(false)
+
+    const worktree = await runCli(['-w', '.'])
+    expect(worktree.code).toBe(0)
+    expect(capture.worktree).toHaveLength(1)
+    expect(capture.worktree[0]!.baseCwd).toBe(resolve(root))
+    expect(capture.worktree[0]!.selection.name).toBeUndefined()
+    expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve(root))
+
+    const resumeWithId = await runCli(['--resume', 'abc123', '.'])
+    expect(resumeWithId.code).toBe(0)
+    expect(capture.tui.at(-1)!.profile.cwd).toBe(resolve(root))
+    expect(capture.tui.at(-1)!.resumeSessionId).toBe('abc123')
+    expect(capture.tui.at(-1)!.resumePicker).toBeUndefined()
   })
 
   it('keeps an explicit --cwd/--repo over `.` and rejects a conflicting positional directory', async () => {
