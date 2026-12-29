@@ -451,9 +451,18 @@ thread registers only `scout`, `audit`, and `modify`:
   (`O_NOFOLLOW` + `fstat.isFile`, normal line/offset/size limits). Unregistered
   paths in the spill directory or workspace temp tree are rejected, and
   `edit` / `write` reject spill paths (and out-of-repo paths without an
-  authorizer) so spill logs stay read-only. `shell` runs inside an
-  unprivileged user-namespace mount namespace with the source tree bind-mounted
-  read-only and the merged overlay as its working directory.
+  authorizer) so spill logs stay read-only. `shell` runs inside an unprivileged
+  user-namespace mount namespace. A modify shell mounts its merged overlay
+  directly over the repository root (so both relative and absolute repository
+  paths see worker edits and `pwd` reports the real repository path), retries
+  transient overlay `EBUSY`, and unmounts on exit. A read-only (`scout`/`audit`)
+  shell bind-mounts the source tree read-only (source writes fail with
+  `Read-only file system`) while a top-level `target/` gets a per-worker writable
+  overlay (or `CARGO_TARGET_DIR` defaults to a per-worker `cargo-target/` when
+  absent). Shells prefer `bash` when available and fall back to `/bin/sh`, set
+  `TERM=xterm-256color`, `PAGER=cat`, `GIT_OPTIONAL_LOCKS=0`, and
+  `PYTHONDONTWRITEBYTECODE=1`, and reject a missing or non-directory `cwd`
+  before authorizing or spawning.
 - Shell output keeps at most a 24 KiB ANSI-stripped head (UTF-8 bytes, never
   splitting a multi-byte character or CSI escape) plus an 8 KiB tail. Output
   past 24 KiB lazily creates a `0600` spill log in the private `0700`

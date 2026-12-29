@@ -898,7 +898,7 @@ async function makeIgnoredBinaryRepo(count, size) {
   return repo;
 }
 
-test('a read-only shell snapshots nothing and records no base (U23)', async (t) => {
+test('a read-only shell mounts the source read-only, records no base and leaves upper clean (U23)', async (t) => {
   const repo = await makeIgnoredBinaryRepo(8, 2 * 1024 * 1024);
   const workspace = makeWorkspace(repo, { readOnly: true });
   // Probe userns availability before the read counter is installed: the guard's own shell
@@ -916,7 +916,8 @@ test('a read-only shell snapshots nothing and records no base (U23)', async (t) 
   };
   try {
     const ran = await workspace.shell('mkdir f && echo A > f/child', '.', 30);
-    assert.equal(ran.isError, false, ran.content);
+    assert.equal(ran.isError, true, ran.content);
+    assert.match(ran.content, /read-only file system/i);
     // A read-only worker (scout, audit, /btw) never applies back, so the pre-command base it
     // would record is never consulted: not one file of the checkout was hashed, ignored
     // binaries included (Round-5 U23).
@@ -924,8 +925,8 @@ test('a read-only shell snapshots nothing and records no base (U23)', async (t) 
     assert.equal(workspace.baseSnapshots.size, 0);
     assert.equal(workspace.ancestorSnapshots.size, 0);
     assert.equal(workspace.deletionScopes.size, 0);
-    // The command itself still ran in the overlay.
-    assert.equal(await fs.readFile(path.join(workspace.upper, 'f', 'child'), 'utf8'), 'A\n');
+    // The read-only source mount rejected the write, so the upper layer source tree stays clean.
+    await assert.rejects(fs.stat(path.join(workspace.upper, 'f')), { code: 'ENOENT' });
   } finally {
     fs.readFile = originalReadFile;
     await fs.rm(repo, { recursive: true, force: true });

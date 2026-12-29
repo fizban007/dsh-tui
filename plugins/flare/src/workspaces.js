@@ -90,9 +90,9 @@ const MAX_EFFECTIVE_READ_BYTES = 64 * 1024 * 1024;
  * and the kernel SIGKILLs every process in that namespace the instant PID 1 (or the outer
  * `unshare` process) exits. That reaps descendants even when they call `setsid()` to escape
  * the process group, on timeout or abort alike. `--mount-proc` is deliberately omitted:
- * mounting a fresh procfs is not needed for the overlay mount or the kill guarantee, and it
- * can fail in restricted rootless user-namespace environments where the PID namespace
- * itself still works.
+ * the shell wrapper mounts proc best-effort (`mount -t proc proc /proc 2>/dev/null || true`)
+ * only when the PID namespace is active, so a restricted rootless environment where a fresh
+ * procfs fails still keeps the PID namespace's kill guarantee.
  */
 const PID_NAMESPACE_UNSHARE_ARGS = ['--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child=SIGKILL'];
 /** The original user+mount namespace invocation, used when PID namespaces are unavailable. */
@@ -136,6 +136,126 @@ export function probePidNamespaceSupport() {
   }
   pidNamespaceSupport = probe.error === undefined && probe.status === 0;
   return pidNamespaceSupport;
+}
+
+/**
+ * Preferred Unix interactive shell executable: `bash` when available at `/bin/bash` or
+ * `/usr/bin/bash` (or another executable `bash` on `PATH`), falling back cleanly to
+ * `/bin/sh` (upstream `preferred_unix_shell`). The shell path is passed to the overlay
+ * wrapper as a positional argument so a path containing shell metacharacters cannot inject
+ * wrapper syntax.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, fileSystem?: { existsSync: Function, statSync: Function, accessSync: Function } }} [options]
+ * @returns {string}
+ */
+export function preferredUnixShell({ env = process.env, fileSystem = fs } = {}) {
+  const executable = (candidate) => {
+    try {
+      if (!fileSystem.existsSync(candidate)) return false;
+      if (!fileSystem.statSync(candidate).isFile()) return false;
+      fileSystem.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const fixed of ['/bin/bash', '/usr/bin/bash']) {
+    if (executable(fixed)) return fixed;
+  }
+  const searchPath = String(env?.PATH ?? '');
+  for (const dir of searchPath.split(path.delimiter)) {
+    if (dir.length === 0) continue;
+    const candidate = path.join(dir, 'bash');
+    if (executable(candidate)) return candidate;
+  }
+  return '/bin/sh';
+}
+
+/**
+ * Build the POSIX shell wrapper that runs one overlay shell command inside the
+ * private mount namespace. Kept as a pure string builder so tests can verify the
+ * mount and cleanup paths without needing a live mount.
+ *
+ * Positional arguments: `$1` lower/repo root, `$2` upper, `$3` work dir, `$4`
+ * merged dir, `$5` target cwd, `$6` chosen shell executable, `$7` command text,
+ * followed by external git dirs to bind read-only. `_dsh_lower` and `_dsh_merged`
+ * are saved before `shift 7` so cleanup unmounts the actual mountpoints rather
+ * than the shifted arguments.
+ *
+ * @param {{ readOnly?: boolean, usePidNamespace?: boolean }} [options]
+ * @returns {string}
+ */
+export function buildOverlayShellWrapper({ readOnly = false, usePidNamespace = false } = {}) {
+  // Retry transient EBUSY (exit 32) from asynchronous kernel `ovl_put_super` teardown on
+  // back-to-back overlay mounts, and use the dedicated source name `flare-code-ov` so
+  // `mount(8)` never blames an unrelated host `overlay` mount on EBUSY.
+  const ovMountFunction = [
+    'ov_mount() {',
+    '  _i=0',
+    '  while :; do',
+    '    _err=$(mount -t overlay flare-code-ov -o "$1" "$2" 2>&1) && return 0',
+    '    _rc=$?',
+    '    _i=$((_i + 1))',
+    '    if [ "$_rc" -ne 32 ] || [ "$_i" -ge 40 ]; then printf "%s\\n" "$_err" >&2; return "$_rc"; fi',
+    '    sleep 0.05',
+    '  done',
+    '}',
+  ].join('\n');
+  const procMountLines = usePidNamespace
+    ? ['mount -t proc proc /proc 2>/dev/null || true']
+    : [];
+  const saveAndMountExternal = [
+    '_dsh_lower=$1',
+    '_dsh_merged=$4',
+    '_dsh_cwd=$5',
+    '_dsh_shell=$6',
+    '_dsh_cmd=$7',
+    'shift 7',
+    'for d in "$@"; do',
+    '  mount --bind "$d" "$d" && mount -o remount,bind,ro "$d" || exit $?',
+    'done',
+  ];
+  if (readOnly) {
+    return [
+      ovMountFunction,
+      ...procMountLines,
+      'mount --bind "$1" "$1" && mount -o remount,ro,bind "$1" || exit $?',
+      '_ov_t=0',
+      'if [ -d "$1/target" ]; then',
+      // `userxattr` first; kernels predating the option fall back to the plain mount.
+      '  if ! ov_mount "userxattr,lowerdir=$1/target,upperdir=$2/target,workdir=$3/target" "$4/target" 2>/dev/null; then',
+      '    ov_mount "lowerdir=$1/target,upperdir=$2/target,workdir=$3/target" "$4/target" || exit $?',
+      '  fi',
+      '  mount --bind "$4/target" "$1/target" || { umount "$4/target" 2>/dev/null; exit 1; }',
+      '  _ov_t=1',
+      'else',
+      '  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$2/cargo-target}"',
+      'fi',
+      ...saveAndMountExternal,
+      'export PYTHONDONTWRITEBYTECODE=1',
+      '(cd "$_dsh_cwd" && "$_dsh_shell" -c "$_dsh_cmd")',
+      '_rc=$?',
+      'if [ "$_ov_t" -eq 1 ]; then',
+      '  umount "${_dsh_lower}/target" 2>/dev/null || umount -l "${_dsh_lower}/target" 2>/dev/null || true',
+      '  umount "${_dsh_merged}/target" 2>/dev/null || umount -l "${_dsh_merged}/target" 2>/dev/null || true',
+      'fi',
+      'exit "$_rc"',
+    ].join('\n');
+  }
+  return [
+    ovMountFunction,
+    ...procMountLines,
+    'if ! ov_mount "userxattr,lowerdir=$1,upperdir=$2,workdir=$3" "$4" 2>/dev/null; then',
+    '  ov_mount "lowerdir=$1,upperdir=$2,workdir=$3" "$4" || exit $?',
+    'fi',
+    'mount --bind "$4" "$1" || { umount "$4" 2>/dev/null; exit 1; }',
+    ...saveAndMountExternal,
+    '(cd "$_dsh_cwd" && "$_dsh_shell" -c "$_dsh_cmd")',
+    '_rc=$?',
+    'umount "$_dsh_lower" 2>/dev/null || umount -l "$_dsh_lower" 2>/dev/null || true',
+    'umount "$_dsh_merged" 2>/dev/null || umount -l "$_dsh_merged" 2>/dev/null || true',
+    'exit "$_rc"',
+  ].join('\n');
 }
 
 /**
@@ -3260,6 +3380,11 @@ export class OverlayWorkspace {
     this.merged = path.join(this.root, 'merged');
     fs.mkdirSync(this.upper, { recursive: true });
     fs.mkdirSync(this.merged, { recursive: true });
+    if (readOnly) {
+      fs.mkdirSync(path.join(this.upper, 'target'), { recursive: true });
+      fs.mkdirSync(path.join(this.merged, 'target'), { recursive: true });
+      fs.mkdirSync(path.join(this.upper, 'cargo-target'), { recursive: true });
+    }
     /**
      * Whether `<repoRoot>/.git` existed when this workspace opened. A worker that runs
      * `git init` in a plain non-git directory leaves a brand-new `.git` directory in the
@@ -4904,6 +5029,7 @@ export class OverlayWorkspace {
     // read-only worker delete files the repository does not own.
     if (!isInsideRoot(this.repoRoot, cwdAbsolute, true)) return escapeError;
     const cwdRel = path.relative(this.repoRoot, cwdAbsolute).replace(/\\/g, '/') || '.';
+    let effectiveCwdRel = cwdRel;
     if (cwdRel !== '.') {
       if (hasGitComponent(cwdRel)) return escapeError;
       const canonical = this.canonicalInside(cwdAbsolute, cwdRel);
@@ -4918,6 +5044,31 @@ export class OverlayWorkspace {
       const canonicalRel = path.relative(this.repoRoot, canonical).replace(/\\/g, '/');
       if (!isInsideRoot(this.repoRoot, canonical, true)) return escapeError;
       if (canonicalRel !== '.' && hasGitComponent(canonicalRel)) return escapeError;
+      effectiveCwdRel = canonicalRel.length > 0 ? canonicalRel : '.';
+    }
+    // Refuse a missing or non-directory cwd before authorization or spawning: upstream
+    // returns `working directory does not exist: <cwd>` from the resolved view. A writable
+    // workspace checks its merged upper/lower view (a directory created earlier in the
+    // overlay is usable); a read-only workspace checks the live repository tree, which is
+    // all its read-only source bind mount shows.
+    const isEffectiveDirectory = async (rel) => {
+      if (rel === '.') return true;
+      const entry = await resolveEffectiveEntry(this, rel);
+      return entry?.kind === 'dir';
+    };
+    let cwdExists;
+    if (this.readOnly) {
+      cwdExists = await fsp.stat(path.join(this.repoRoot, cwdRel)).then(stat => stat.isDirectory(), () => false);
+    } else {
+      cwdExists = await isEffectiveDirectory(cwdRel);
+      if (!cwdExists && effectiveCwdRel !== cwdRel) cwdExists = await isEffectiveDirectory(effectiveCwdRel);
+    }
+    if (!cwdExists) {
+      return {
+        content: `working directory does not exist: ${cwdRelRaw}`,
+        summary: cwdSummary,
+        isError: true,
+      };
     }
     if (typeof this.authorizer === 'function') {
       const decision = await this.authorizer({
@@ -4945,28 +5096,30 @@ export class OverlayWorkspace {
     const mergedDir = path.join(runRoot, 'merged');
     fs.mkdirSync(workDir, { recursive: true });
     fs.mkdirSync(mergedDir, { recursive: true });
+    if (this.readOnly) {
+      // Upstream `build_tool_executor` prepares the per-worker writable `target/` overlay
+      // roots (and the fallback `CARGO_TARGET_DIR`) for read-only workspaces.
+      for (const dir of [
+        path.join(this.upper, 'target'),
+        path.join(this.upper, 'cargo-target'),
+        path.join(workDir, 'target'),
+        path.join(mergedDir, 'target'),
+      ]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+    }
     // A linked worktree's gitdir and shared commondir live outside `repoRoot`: the read-only
     // bind mount of the worktree alone left them writable inside the overlay shell, so a
     // staged file wrote the live linked worktree index (v0.6.4 H06). They travel to the
     // wrapper as positional arguments (never interpolated into the script) and are each
     // bind-mounted read-only before the command runs.
     const externalGitDirs = resolveLinkedGitDirs(this.repoRoot);
-    const wrapper = [
-      'set -e',
-      'mount --bind "$1" "$1"',
-      'mount -o remount,bind,ro "$1"',
-      'mkdir -p "$4"',
-      // `userxattr` first: inside a user namespace the overlay's own metadata must live in
-      // the `user.` xattr namespace, and without it `rm -rf` of a directory that exists in
-      // `lowerdir` fails with EIO when overlayfs tries to mark the upper copy opaque. Kernels
-      // that predate the option fall back to the plain mount.
-      'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3,userxattr" "$4" 2>/dev/null || mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3" "$4"',
-      'cd "$4/$5"',
-      'cmd="$6"',
-      'shift 6',
-      'for d in "$@"; do mount --bind "$d" "$d"; mount -o remount,bind,ro "$d"; done',
-      'exec bash -c "$cmd"',
-    ].join('\n');
+    const shellBinary = preferredUnixShell();
+    const usePidNamespace = typeof this.pidNamespace === 'boolean'
+      ? this.pidNamespace
+      : probePidNamespaceSupport();
+    const targetCwd = cwdRel === '.' ? this.repoRoot : path.join(this.repoRoot, cwdRel);
+    const wrapper = buildOverlayShellWrapper({ readOnly: this.readOnly, usePidNamespace });
     // The repository as it stands BEFORE the command runs (Round-4 T09): everything the
     // command writes goes into the upper layer, so any change an editor makes to the live
     // repository while the command runs — a file saved above a directory the command created,
@@ -4983,13 +5136,10 @@ export class OverlayWorkspace {
     const preCommand = this.readOnly
       ? undefined
       : await snapshotRepositoryTree(this.repoRoot, '', { signal, deadlineAt });
-    const usePidNamespace = typeof this.pidNamespace === 'boolean'
-      ? this.pidNamespace
-      : probePidNamespaceSupport();
     const unshareArgs = [
       ...overlayUnshareFlags(usePidNamespace),
       'sh', '-c', wrapper, 'sh',
-      this.repoRoot, this.upper, workDir, mergedDir, cwdRel, commandText, ...externalGitDirs,
+      this.repoRoot, this.upper, workDir, mergedDir, targetCwd, shellBinary, commandText, ...externalGitDirs,
     ];
     const callId = typeof options === 'string' ? options : options?.callId;
     const capture = new ShellOutputCapture(this, callId, onOutput);
@@ -5009,6 +5159,8 @@ export class OverlayWorkspace {
             // override (`PYTHONDONTWRITEBYTECODE=0` / `py_compile`) still lands raw on single
             // apply like upstream `apply_accepted_overlay`.
             PYTHONDONTWRITEBYTECODE: '1',
+            TERM: 'xterm-256color',
+            PAGER: 'cat',
           },
           signal,
           timeoutMs: timeout * 1000,
