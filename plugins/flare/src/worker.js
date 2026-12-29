@@ -34,13 +34,26 @@ const ROLE = {
   tool: 'ROLE_TOOL',
 };
 
-/** The default worker round budget: the backstop for a worker doing endlessly *different* calls. */
-const MAX_ROUNDS = 128;
+/**
+ * The default `modify` round budget: the backstop for a worker doing endlessly
+ * *different* calls (kept for backwards compatibility with callers/tests).
+ */
+export const MAX_ROUNDS = 128;
+/**
+ * The default round budget for read-only `scout`/`audit` workers and `/btw` side
+ * questions: enough for a focused investigation without a 100+ round marathon.
+ */
+export const SCOUT_AUDIT_MAX_ROUNDS = 32;
+/**
+ * Round at which a `modify` worker gets one soft half-budget nudge (default 128-round
+ * budget), well before the final wrap-up warning.
+ */
+export const MODIFY_HALF_BUDGET_NUDGE_ROUND = 64;
 /**
  * How many rounds before the limit the worker is told to wrap up, so it can call
  * `finish` itself (summary, pins, honest success flag) instead of being cut off.
  */
-const ROUND_LIMIT_NUDGE_ROUNDS = 2;
+export const ROUND_LIMIT_NUDGE_ROUNDS = 2;
 const MAX_PREMATURE_FINISH_RETRIES = 2;
 const MAX_LOOP_BREAKS_PER_WORKER = 2;
 const MAX_INLINE_DIFF_LINES = 160;
@@ -1014,25 +1027,25 @@ function buildForkActivationDeltas(allTurnCalls, activeCallId, activeAssignment,
   return deltas;
 }
 
-function workerUserPrompt(kind, question, capabilities) {
+export function workerUserPrompt(kind, question, capabilities) {
   const vision = Boolean(capabilities?.supports_vision);
   const callable = vision ? '`read`, `grep`, `view_image`, `shell`, `finish`' : '`read`, `grep`, `shell`, `finish`';
   const finishCall = vision ? '`finish(success: true, summary, pins, image_pins)`' : '`finish(success: true, summary, pins)`';
   const imageClause = vision ? ' and optional `image_pins` (only for images the coordinator must see directly)' : '';
   if (kind === 'modify') {
     return vision
-      ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
-      : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
+      ? `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`view_image\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files or images you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins, image_pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, empty \`pins\` unless specific lines need attention, and optional \`image_pins\` only for final images the coordinator must see directly. Chunk discipline: implement one self-contained milestone or fix, run the fastest focused check that proves it, then call \`finish(success: true, summary, pins, image_pins)\` promptly so your overlay is applied—do not hold multiple milestones or a full-suite run inside this worker. Keep the whole run focused: target under ~40 rounds and a few minutes; avoid long shell commands (well under the 120s default unless the assignment requires it) and never loop on the same failing check. If the assignment is larger than one chunk or you pass ~60 rounds (half the 128-round budget), stop at the first coherent verified state and call \`finish\` with what changed, what was verified, and what remains. Call \`finish(success: false, summary)\` only when no coherent working edit exists, because \`success: false\` rolls back the overlay.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`
+      : `[MODIFY — AUTONOMOUS BUILDER] You have ENTERED an isolated copy-on-write workspace.\nCallable tools right now: \`read\`, \`grep\`, \`edit\`, \`write\`, \`shell\`, \`finish\`.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`.\n\nYou are an autonomous builder whom the coordinator trusts to own this assignment end-to-end: read the full source files you need, implement changes directly in the workspace (not scratch copies in /tmp), run focused verification confirming all required outputs and checks pass, and call \`finish(success, summary, pins)\` promptly once verified with \`success: true\`, a crisp authoritative summary of changes/APIs/verification results, and empty \`pins\` unless specific lines need attention. Chunk discipline: implement one self-contained milestone or fix, run the fastest focused check that proves it, then call \`finish(success: true, summary, pins)\` promptly so your overlay is applied—do not hold multiple milestones or a full-suite run inside this worker. Keep the whole run focused: target under ~40 rounds and a few minutes; avoid long shell commands (well under the 120s default unless the assignment requires it) and never loop on the same failing check. If the assignment is larger than one chunk or you pass ~60 rounds (half the 128-round budget), stop at the first coherent verified state and call \`finish\` with what changed, what was verified, and what remains. Call \`finish(success: false, summary)\` only when no coherent working edit exists, because \`success: false\` rolls back the overlay.\n\n[YOUR MODIFY ASSIGNMENT]\n${question}`;
   }
   if (kind === 'btw') {
     return vision
-      ? `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`view_image\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, \`view_image\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins, image_pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`
-      : `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins)\` alone with a clear, self-contained answer and optional targeted pins:\n\n${question}`;
+      ? `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`view_image\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, \`view_image\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins, image_pins)\` alone with a clear, self-contained answer and optional targeted pins. Keep the side answer quick (target <=20 rounds; hard cap 32); do not chase unrelated details.\n\n${question}`
+      : `[SCOUT — /btw SIDE QUESTION] You have ENTERED an isolated read-only \`/btw\` side-question scout workspace (it did NOT fail or return empty; this answer will NOT be added to the main thread's history). Callable tools right now: \`read\`, \`grep\`, \`shell\`, \`finish\`. Unavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only). As a rapid, laser-focused scout, answer ONLY the user's side question below quickly using \`read\`, \`grep\`, or \`shell\` if needed, then call \`finish(success: true, summary, pins)\` alone with a clear, self-contained answer and optional targeted pins. Keep the side answer quick (target <=20 rounds; hard cap 32); do not chase unrelated details.\n\n${question}`;
   }
   if (kind === 'audit') {
-    return `[AUDIT — READ-ONLY REVIEW SUB-MISSION] You have ENTERED an isolated read-only audit workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—do NOT edit files, prototype fixes, or write scratch scripts here. You are executing ONE targeted read-only AUDIT SUB-MISSION for the coordinator: inspect the named files, symbols, or stages against the stated invariants or expected behavior and report concrete violations, root causes, and edge cases with exact \`file:line\` evidence plus targeted \`pins\`${imageClause}—never dump whole files verbatim. Run diagnostics or tests only when this audit sub-mission explicitly asks or strictly requires them to confirm a violation. As soon as your audit findings are complete, call ${finishCall} immediately so the coordinator can act directly.\n\n[YOUR AUDIT SUB-MISSION]\n${question}`;
+    return `[AUDIT — READ-ONLY REVIEW SUB-MISSION] You have ENTERED an isolated read-only audit workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—do NOT edit files, prototype fixes, or write scratch scripts here. You are executing ONE targeted read-only AUDIT SUB-MISSION for the coordinator: inspect the named files, symbols, or stages against the stated invariants or expected behavior and report concrete violations, root causes, and edge cases with exact \`file:line\` evidence plus targeted \`pins\`${imageClause}—never dump whole files verbatim. Run diagnostics or tests only when this audit sub-mission explicitly asks or strictly requires them to confirm a violation. As soon as your audit findings are complete, call ${finishCall} immediately so the coordinator can act directly. Keep the audit bounded: inspect only the named files/symbols/stages, target <=20 rounds (hard cap 32), and call \`finish\` as soon as the findings are complete.\n\n[YOUR AUDIT SUB-MISSION]\n${question}`;
   }
-  return `[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call ${finishCall} immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted \`pins\`${imageClause} so the coordinator can move on.\n\n[YOUR SCOUT SUB-MISSION]\n${question}`;
+  return `[SCOUT — SUB-MISSION] You have ENTERED an isolated read-only scout workspace.\nCallable tools right now: ${callable}.\nUnavailable tools here (will error if called): \`scout\`, \`audit\`, \`modify\`, \`edit\`, \`write\` (source tree is mounted read-only).\n\nThe user's original prompt above is the overarching MAIN MISSION handled by the coordinator and later specialists—NOT your job to solve here. You are executing ONE specific read-only SUB-MISSION for the coordinator. A scout ALWAYS answers the coordinator's specific sub-mission rapidly, accurately, and completely while staying laser-focused on that sub-mission alone—never expanding scope to solve, prototype, or test fixes for the overarching main mission (run diagnostics or benchmarks only when this sub-mission explicitly asks for them or they are strictly essential to answer it). As soon as you have the exact facts answering your sub-mission, call ${finishCall} immediately with a crisp, authoritative brief (exact file paths, symbols, types, signatures, invariants, line numbers, and requested outputs) plus targeted \`pins\`${imageClause} so the coordinator can move on. Scout budget: answer only the named sub-mission with targeted \`read\`/\`grep\` and short \`shell\` commands; target <=20 rounds (hard cap 32) and a few minutes, and do not launch a full reverse-engineering campaign or long-running experiments. If the question is still open when the budget is spent, call \`finish\` with the concrete findings and open questions rather than continuing.\n\n[YOUR SCOUT SUB-MISSION]\n${question}`;
 }
 
 async function streamWorkerTurn(client, start, signal, loopGuard, onReasoning) {
@@ -1235,23 +1248,25 @@ export async function runWorker({
   onSummary,
   onImagePins = undefined,
   onControl = undefined,
-  maxRounds = MAX_ROUNDS,
+  maxRounds = undefined,
   btwTrailing = [],
   btwToolNames = undefined,
   rebuildBtwRoot = undefined,
 }) {
-  // 128 rounds by default. The loop guard (a repetition loop breaks twice then terminates,
-  // and the progress guard terminates identical calls and redundant reads), the output
-  // token limit, a model stop and a user abort all end a worker earlier; the round limit
-  // is the last backstop for one making endlessly *different* calls. Hitting it is not a
-  // rollback: a modify worker's partial work is applied and reported (see the `partial`
-  // flag below). `maxRounds: Infinity` removes the cap outright, and tests pass a small
-  // finite budget to exercise the limit path without mocking hundreds of rounds.
+  // `modify` defaults to 128 rounds, while read-only scout/audit workers (and /btw side
+  // questions) default to 32. The loop guard (a repetition loop breaks twice then
+  // terminates, and the progress guard terminates identical calls and redundant reads),
+  // the output token limit, a model stop and a user abort all end a worker earlier; the
+  // round limit is the last backstop for one making endlessly *different* calls. Hitting
+  // it is not a rollback: a modify worker's partial work is applied and reported (see the
+  // `partial` flag below). An explicit `maxRounds` overrides either default;
+  // `maxRounds: Infinity` removes the cap outright.
+  const defaultRoundLimit = kind === 'modify' ? MAX_ROUNDS : SCOUT_AUDIT_MAX_ROUNDS;
   const roundLimit = maxRounds === Number.POSITIVE_INFINITY
     ? Number.POSITIVE_INFINITY
     : Number.isFinite(maxRounds) && Number(maxRounds) >= 1
       ? Math.trunc(Number(maxRounds))
-      : MAX_ROUNDS;
+      : defaultRoundLimit;
   const capabilities = await service.adapter.capabilities(signal);
   const workspace = new OverlayWorkspace(repoRoot, { readOnly: kind !== 'modify' });
   if (typeof authorizer === 'function') workspace.setAuthorizer(authorizer);
@@ -1380,6 +1395,7 @@ export async function runWorker({
   let isFirstRound = true;
   let loopBreaksUsed = 0;
   let roundLimitNudgeSent = false;
+  let modifyHalfBudgetNudgeSent = false;
   let loopBreakBaseLen;
   /** Set after a loop break that carries clean reasoning into the next round only. */
   let continueFinalMessage = '';
@@ -2194,6 +2210,30 @@ export async function runWorker({
       }
       if (!roundHadRedundantRead && roundHadFreshProgress) progressGuard.resetRedundantReadStrikes();
       deltaMessages = usedAppended ? [] : nextDeltas;
+      // A modify worker gets one soft half-budget nudge at round 64 (or half the explicit
+      // budget when that is smaller) so it checkpoints a verified slice while there is
+      // still time, well before the final wrap-up warning.
+      const halfBudgetRound = Math.min(
+        MODIFY_HALF_BUDGET_NUDGE_ROUND,
+        Math.floor(roundLimit / 2),
+      );
+      if (!modifyHalfBudgetNudgeSent
+        && kind === 'modify'
+        && Number.isFinite(roundLimit)
+        && roundLimit >= MODIFY_HALF_BUDGET_NUDGE_ROUND
+        && round + 1 === halfBudgetRound
+        && round + 1 < roundLimit - ROUND_LIMIT_NUDGE_ROUNDS) {
+        modifyHalfBudgetNudgeSent = true;
+        emitProgress({
+          phase: 'nudge',
+          round: round + 1,
+          message: 'round budget — half rounds used, finish a verified slice soon',
+        });
+        deltaMessages.push(textMessage(
+          'user',
+          'You have used about half your round budget: stop expanding scope, verify the smallest coherent slice, and call `finish(success: true, summary, pins)` now so the overlay commits to the live repository (remaining work can continue in a follow-up `modify` worker).',
+        ));
+      }
       // The budget is nearly spent: say so once, so the worker can call `finish` itself
       // (its own summary, pins and success flag) instead of being stopped at the limit.
       const remainingRounds = roundLimit - (round + 1);

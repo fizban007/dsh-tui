@@ -1730,7 +1730,7 @@ function scoutService(client) {
   };
 }
 
-test('the default round budget stops a worker that never calls finish at 128 rounds', async () => {
+test('the default scout round budget stops a worker that never calls finish at 32 rounds', async () => {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-worker-default-cap-'));
   // One distinct file per round, so every read is fresh progress: the progress guard's
   // repeated-call and redundant-read rules never fire, and only the default round cap
@@ -1750,12 +1750,12 @@ test('the default round budget stops a worker that never calls finish at 128 rou
     signal: new AbortController().signal,
     onProgress: (event) => { progress.push(event); },
   });
-  assert.equal(starts.length, 128);
-  assert.match(result, /^success: false\nSummary: worker reached 128-round limit without calling finish/);
+  assert.equal(starts.length, 32);
+  assert.match(result, /^success: false\nSummary: worker reached 32-round limit without calling finish/);
   assert.doesNotMatch(result, /repetition loop/);
   const rounds = progress.filter(event => event.phase === 'round');
-  assert.equal(rounds.length, 128);
-  assert.equal(rounds[rounds.length - 1]?.round, 128);
+  assert.equal(rounds.length, 32);
+  assert.equal(rounds[rounds.length - 1]?.round, 32);
   // One wrap-up nudge, two rounds before the cap.
   const nudges = progress.filter(event => event.phase === 'nudge');
   assert.equal(nudges.length, 1);

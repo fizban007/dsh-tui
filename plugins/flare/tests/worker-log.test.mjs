@@ -325,7 +325,7 @@ test('runWorker classifications: succeeded, failed, round-limit, loop-detected a
   assert.match(ok.result, /^success: true\nSummary: all good/);
   assert.equal(ok.record.outcome, 'succeeded');
   assert.equal(ok.record.rounds, 2);
-  assert.equal(ok.record.maxRounds, 128);
+  assert.equal(ok.record.maxRounds, 32);
   assert.equal('reason' in ok.record, false);
   assert.deepEqual(ok.record.steps.map(step => step.tool), ['read', 'finish']);
   assert.equal(ok.record.task, 'read a.txt');

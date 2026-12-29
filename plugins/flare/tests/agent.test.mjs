@@ -46,6 +46,15 @@ test('flare system prompt matches flare-code default and composes AGENTS.md', as
   assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /only a single accepted `modify` applies its full CoW worktree as-is/);
   assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /strictly file-disjoint and interface-independent/);
   assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /never ask parallel `modify` workers to `git commit`/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /\(aim for <=400 chars; calls over 1200 are rejected\)/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /\*\*Scout budget:\*\* run at most one focused `scout`\/`audit` wave before dispatching `modify`/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /scouts\/audits have a 32-round cap/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /never launch a second scout wave over the same target/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /Keep each fork brief <=400 chars and never past the 1200-char hard cap/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /\*\*Checkpoint, don't marathon:\*\*/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /well under half its 128-round budget/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /one quick focused check \(not a full suite\)/);
+  assert.match(DEFAULT_MAIN_SYSTEM_PROMPT, /applied partial changes from its round limit, continue from those files/);
   // The `\n\nSpecialists:` anchor `withProgressUpdates` inserts before is intact.
   assert.ok(DEFAULT_MAIN_SYSTEM_PROMPT.includes('\n\nSpecialists:'));
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'flare-agents-'));
@@ -1184,6 +1193,9 @@ test('non-vision catalog carries the light sequential modify guidance and never 
   assert.match(modify.description, /never have parallel `modify` workers `git commit`/);
   assert.doesNotMatch(modify.description, /inspects artifacts visually/);
   assert.ok(!modify.description.includes('image_pins'));
+  assert.match(modify.description, /\*\*Checkpoint, don't marathon:\*\* Keep each `modify` chunk small enough to implement and verify in a few minutes/);
+  assert.match(modify.description, /well under half its 128-round budget/);
+  assert.match(modify.description, /call `finish\(success: true, \.\.\.\)` as soon as the chunk works/);
   const finish = catalog.find(tool => tool.name === 'finish');
   assert.match(finish.description, /\{success, summary, pins\}/);
   assert.equal(finish.parameters.properties.image_pins, undefined);
@@ -1196,6 +1208,8 @@ test('vision catalog adds view_image and image_pins and keeps the light sequenti
   assert.match(modify.description, /`read`, `grep`, `view_image`, `edit`, `write`, `shell`, `finish`/);
   assert.match(modify.description, /inspects artifacts visually/);
   assert.ok(modify.description.endsWith('Optional `image_pins` expand final artifacts visually.'));
+  assert.match(modify.description, /\*\*Checkpoint, don't marathon:\*\*/);
+  assert.match(modify.description, /well under half its 128-round budget/);
   assert.match(modify.description, /light, self-contained unit—one cohesive feature, fix, or small cluster of files/);
   assert.match(modify.description, /run `modify` calls sequentially when their units share files/);
   assert.match(modify.description, /never have parallel `modify` workers `git commit`/);
@@ -1526,6 +1540,11 @@ test('scout/audit/modify task descriptions target <=400 chars under a 1200-char 
   assert.match(modify.description, /1-2 short sentences/);
   assert.doesNotMatch(modify.description, /2-4 short sentences/);
   assert.match(modify.description, /If a change needs more detail than 1-2 short sentences, split it into smaller sequential `modify` calls\./);
+  assert.match(modify.description, /Keep each task to one small verifiable milestone\./);
+  const scoutQuestion = catalog.find(entry => entry.name === 'scout').parameters.properties.question;
+  const auditQuestion = catalog.find(entry => entry.name === 'audit').parameters.properties.question;
+  assert.match(scoutQuestion.description, /Ask only for the minimal facts needed to unblock `modify`; never commission full reverse-engineering\./);
+  assert.match(auditQuestion.description, /Ask only for the minimal findings needed to unblock `modify`; never commission full reverse-engineering\./);
   // The registry's parameter description is the catalog's, verbatim (single source of truth).
   assert.equal(mainToolSpec('modify').parameterDescription, modify.description);
 });

@@ -100,9 +100,11 @@ the base `agent-default-model` row and mount a profile-local one:
 ## Flare Code system prompt and workers
 
 `flare-agent` installs a `complete: true` system-prompt section containing
-flare-code's `DEFAULT_MAIN_SYSTEM_PROMPT` — edited so routing asks for light,
-self-contained `modify` units and states when `modify` calls run sequentially
-versus in parallel — plus the
+flare-code's `DEFAULT_MAIN_SYSTEM_PROMPT` — tuned for the small-chunk routing
+wave: Shared context aims for `<=400` chars (hard cap 1200), one focused
+`scout`/`audit` wave (32-round cap) precedes `modify`, each `modify` is a
+checkpointed self-contained chunk well under half its 128-round budget, and
+sequential small chunks are preferred unless edits are strictly disjoint — plus the
 repository `AGENTS.md` composition from
 `flare-code/src/agents_md.rs` (root plus up to 8 ancestors, ordered outermost
 first, 32 KiB shared byte budget). Each on-disk candidate is confined to the
@@ -125,6 +127,12 @@ The block is written for Flare's two-level loop — a progress update is a brief
 found or changed and what the next dispatch will do. Set
 `progressUpdates: false` on `flare-agent` to omit the block and match
 flare-code's prompt exactly.
+
+Worker system/user prompts mirror the small-chunk rules: `modify` carries
+**Chunk discipline** (one self-contained milestone, fastest focused check,
+`finish(success: true, ...)` promptly; target under ~40 rounds, checkpoint by
+~60 rounds inside the 128-round budget), `scout`/`audit` target `<=20` rounds
+under a 32-round hard cap, and `/btw` asks for a quick `<=20`-round side answer.
 
 With `catalog: flare`, the adapter declares flare-code's immutable 9-tool
 (10-tool on vision cores) catalog once on continuation creation and mirrors
@@ -211,10 +219,15 @@ thread registers only `scout`, `audit`, and `modify`:
   created with an exclusive open) and `candidates` lists the names actually
   written. Sibling edits that reach identical bytes are
   not conflicts at all. `mergeModifyWorkspaces` returns structured
-  `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates }`) plus `owner`
+  `conflicts` (`{ rel, kind: 'text'|'binary', reason, candidates, conflictSpans? }`) plus `owner`
   when the caller supplied owners — a worktree → owner map, which is what the
   batch passes; a conflict belongs to the incoming sibling whose change could not
-  be applied.
+  be applied. Text conflicts that write markers include 1-indexed
+  `conflictSpans` (`{ startLine, endLine }`), rendered inline as
+  `rel (L<start>-L<end>, ...) — reason`; the reporting worker auto-hydrates
+  `±5` lines around every marker block (`hydrateConflictPins`) and appends the
+  verbatim pins block to its Conflicts section, and `hydratePins` rejects
+  binary/NUL content while clamping requested ends to EOF.
 - **Structural conflicts** are decided before either sibling is applied. A
   proposed leaf — a regular file *or* a symlink — and a path beneath it (`f` and
   `f/child`) cannot both land, so the directory form owns the path, the leaf's
@@ -380,9 +393,11 @@ thread registers only `scout`, `audit`, and `modify`:
   always-ignored directory names. `.git` path checks cover trailing dots/spaces,
   NTFS `:stream` suffixes and the `git~1` short alias. Build output and dependency churn therefore
   stay out of the `Changed files (N, +A -R)` summary, `modified_paths`, and the
-  parallel merge. A single accepted modify still applies its upper layer as-is
-  (gitignored outputs and build caches included), like flare-code's
-  `apply_accepted_overlay` — except for `.git` internals, which are best-effort:
+  parallel merge. A single accepted modify still applies its upper layer raw,
+  exactly like upstream flare-code's `apply_accepted_overlay` (gitignored
+  outputs and build caches included, with ignored symlinks, whiteouts, opaque
+  directories, mtime preservation and hardlink detachment handled like
+  upstream) — except for `.git` internals, which are best-effort:
   a loose object the repository already has is left alone (objects are
   content-addressed, and git writes them `0444`, so copying over one raised
   EACCES and aborted the whole apply), and any other `.git` path that cannot be
@@ -396,13 +411,16 @@ thread registers only `scout`, `audit`, and `modify`:
   by the parallel merge like any other ignored output. A git-tracked file
   inside such a tree still lands through the change set.
 - Worker tool calls stay on their forked continuation, passing tool results
-  back as `ROLE_TOOL` deltas. A worker runs until it calls `finish`, the loop
-  guard ends a repetition or no-progress loop, the output token limit trips,
-  the user aborts, or it reaches the **128-round cap** — a deliberate backstop
-  (flare-code's loop is unbounded) for a worker making endlessly *different*
-  calls, which no guard ever catches; `maxRounds: Infinity` removes it and
-  tests pass a small finite budget. Two rounds before the cap the worker is
-  nudged once to call `finish` itself. Hitting the cap is not a rollback: a
+  back as `ROLE_TOOL` deltas. A `modify` worker defaults to the **128-round
+  cap** — a deliberate backstop for a worker making endlessly *different*
+  calls, which no guard ever catches — while `scout`, `audit`, and `/btw`
+  default to a **32-round cap**; an explicit `maxRounds` overrides either
+  default and `maxRounds: Infinity` removes the cap. A `modify` worker gets one
+  soft nudge at round 64 (or half an explicit smaller budget) to stop expanding
+  scope, verify the smallest coherent slice, and call `finish(success: true,
+  ...)` so its overlay commits (remaining work can continue in a follow-up
+  `modify`); two rounds before the cap every worker is nudged once to call
+  `finish` itself. Hitting the cap is not a rollback: a
   `modify` worker's completed work is applied and reported through the normal
   accepted-change path (diff, `Changed files`, conflicts, batch join) while
   the result still opens with `success: false` and a summary saying the
@@ -455,10 +473,11 @@ thread registers only `scout`, `audit`, and `modify`:
   user-namespace mount namespace. A modify shell mounts its merged overlay
   directly over the repository root (so both relative and absolute repository
   paths see worker edits and `pwd` reports the real repository path), retries
-  transient overlay `EBUSY`, and unmounts on exit. A read-only (`scout`/`audit`)
-  shell bind-mounts the source tree read-only (source writes fail with
-  `Read-only file system`) while a top-level `target/` gets a per-worker writable
-  overlay (or `CARGO_TARGET_DIR` defaults to a per-worker `cargo-target/` when
+  transient overlay `EBUSY`, and unmounts on exit after saving the real mount
+  paths before argument shifting. A read-only (`scout`/`audit`) shell binds the
+  source tree and remounts it read-only (`mount --bind` + `remount,ro,bind`), so
+  source writes fail with `Read-only file system`/EROFS, while a top-level
+  `target/` gets a per-worker writable overlay (or `CARGO_TARGET_DIR` defaults to a per-worker `cargo-target/` when
   absent). Shells prefer `bash` when available and fall back to `/bin/sh`, set
   `TERM=xterm-256color`, `PAGER=cat`, `GIT_OPTIONAL_LOCKS=0`, and
   `PYTHONDONTWRITEBYTECODE=1`, and reject a missing or non-directory `cwd`
@@ -476,7 +495,8 @@ thread registers only `scout`, `audit`, and `modify`:
   on errors, timeouts and cancellation.
 - Worker `finish` payloads are hydrated from disk: line `pins` become numbered
   `L<n>:` blocks, vision `image_pins` become image attachments, and modify
-  results include a bounded unified diff.
+  results include a bounded unified diff plus auto-hydrated `±5`-line conflict
+  context pins for marker-writing conflicts.
 - Single-shell worker calls stream only the ANSI-stripped 24 KiB head through
   `ContinuationService/Append` (`ephemeral_prefix_cache: true`), flushing
   pending head chunks with `flush_prefill: true` every 4 KiB or 250 ms (timer
@@ -539,7 +559,14 @@ thread registers only `scout`, `audit`, and `modify`:
   rescanning long unbroken tokens, with up to two restarts/nudges per turn, plus repeated-call,
   redundant-read, micro-read, no-op-shell, and read-only-write guards in
   workers. Trunk responses are buffered per attempt so a loop-broken attempt
-  can restart cleanly without emitting duplicate chunks.
+  can restart cleanly without emitting duplicate chunks. Loop breaks carry
+  clean reasoning across `continue_final_message` (when supported and at least
+  64 characters) with `LoopBroken`/`keptReasoningChars` reporting. Session
+  streams send explicit `CancelTurn` (`{ cancel: {} }`) on abort or early exit
+  with a bounded 50 ms drain before forcing RPC cancellation. The trunk repeat
+  guard denies the third consecutive identical tool-call round with a
+  recoverable nudge and ends the turn with a warning on the fourth instead of
+  dispatching the same calls again.
 - 85% context-anchor compaction uses a `flare-compaction` (`plugins/flare/compaction.js`) backend
   (subclass of `dsh-compaction-basic`): when the last Flare `prompt_tokens /
   max_model_len` reaches `thresholdRatio` (configured 0.85), it asks the live
