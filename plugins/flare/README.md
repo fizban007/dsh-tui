@@ -301,9 +301,12 @@ thread registers only `scout`, `audit`, and `modify`:
   (`OverlayWorkspace.deletionScopes`): what stood there then and is unchanged since
   is deleted, while a file the editor added or changed under it afterwards is kept
   and reported as a structural conflict of the sibling whose removal it survived,
-  in the single apply and the merge alike (Round-3 R14). The same scope governs a
-  directory replaced by a leaf (`rm -rf f && echo A > f`, `rm -rf f && ln -s t f`):
-  the subtree is captured when the overlay stages the leaf (`OverlayWorkspace.
+  in the single apply and the merge alike (Round-3 R14). Ignored untracked descendants
+  inside a skipped always-ignored tree (`__pycache__`, `.venv`, `target`, `node_modules`)
+  or matched by repository ignore rules are removed raw with the deleted directory instead of
+  being reported as host additions, while force-added tracked files stay protected.
+  The same scope governs a directory replaced by a leaf (`rm -rf f && echo A > f`,
+  `rm -rf f && ln -s t f`): the subtree is captured when the overlay stages the leaf (`OverlayWorkspace.
   replacedDirectoryState`), so the replacement lands only while the live subtree is
   exactly what the worker removed — an entry the editor added or changed under it
   keeps the directory and the incoming leaf (or link target) is preserved beside it

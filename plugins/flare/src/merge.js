@@ -813,6 +813,24 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       if (providedModes !== undefined && !providedModes.has(change.rel)) providedModes.set(change.rel, mode);
     }
   }
+  // Paths beneath a preserved deletion entry are host entries a sibling's deletion scope
+  // kept; a deletion change for the same path (for example a git-tracked file inside an
+  // ignored directory, reported by `trackedIgnored`) must not remove the live host entry.
+  const preservedDeletionRels = new Set(preservedDeletions.map(entry => entry.rel));
+  /**
+   * Whether `rel` is a preserved deletion entry or lies beneath one.
+   * @param {string} rel
+   * @returns {boolean}
+   */
+  const isPreservedDeletionPath = (rel) => {
+    if (preservedDeletionRels.has(rel)) return true;
+    let cut = rel.lastIndexOf('/');
+    while (cut > 0) {
+      if (preservedDeletionRels.has(rel.slice(0, cut))) return true;
+      cut = rel.lastIndexOf('/', cut - 1);
+    }
+    return false;
+  };
   const modifiedPaths = new Set();
   /**
    * The sibling each landed path belongs to (`rel → owner`, Round-3 R16).
@@ -870,7 +888,26 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
    * these names, because a sibling's change still has to land there (v0.7.0 Pass 4B review).
    * Each candidate written is added too, so two conflicts never pick the same free name.
    */
-  const blockedCandidateNames = new Set(changedByWorkspace.flat().map(change => change.rel));
+  const blockedCandidateNames = new Set();
+  /** Proper ancestor directories of every name in {@link blockedCandidateNames}. */
+  const blockedCandidateAncestors = new Set();
+  /**
+   * Reserve a path a sibling's change or conflict candidate owns, and every ancestor it
+   * lives beneath, so an ignored raw removal inside a deleted directory never takes it.
+   * @param {string} rel
+   */
+  const blockCandidateName = (rel) => {
+    blockedCandidateNames.add(rel);
+    let cut = rel.lastIndexOf('/');
+    while (cut > 0) {
+      blockedCandidateAncestors.add(rel.slice(0, cut));
+      cut = rel.lastIndexOf('/', cut - 1);
+    }
+  };
+  for (const changes of changedByWorkspace) {
+    for (const change of changes) blockCandidateName(change.rel);
+  }
+  for (const rel of landedLeaves.keys()) blockCandidateName(rel);
   /**
    * Write a conflict candidate that no sibling's proposal claims and that destroys nothing
    * already in the repository: `firstRel`, then `.1` … `.20`, each `wx` `0600`. Returns the
@@ -881,7 +918,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
   const allocateCandidate = async (firstRel, bytes) => {
     try {
       const written = await writeConflictCandidate(canonicalRoot, firstRel, bytes, blockedCandidateNames);
-      if (written !== undefined) blockedCandidateNames.add(written);
+      if (written !== undefined) blockCandidateName(written);
       return written;
     } catch {
       return undefined;
@@ -1379,6 +1416,10 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
       // sibling's addition or edit with it, so nothing is removed and both versions stay
       // (reported above, re-audit H10).
       if (change.kind === 'deleted' && blockedDeletions.has(`${index}\u0000${change.rel}`)) continue;
+      // A host entry the workspace's deletion scope preserved (for example a tracked file
+      // inside an ignored directory that the host edited) stays: its deletion change must
+      // not remove the live entry the preserved-deletion conflict just protected.
+      if (change.kind === 'deleted' && isPreservedDeletionPath(change.rel)) continue;
       if (change.kind !== 'deleted') {
         const ancestorPaths = descendantAncestors.get(`${index}\u0000${change.rel}`);
         if (ancestorPaths !== undefined) {
@@ -1547,7 +1588,13 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
        */
       const liveDirectoryScope = async () => {
         if (typeof workspace?.replacedDirectoryState !== 'function') return undefined;
-        return await workspace.replacedDirectoryState(change.rel);
+        return await workspace.replacedDirectoryState(change.rel, {
+          // Paths owned by any sibling's change, or reserved for a conflict candidate, are
+          // protected from an ignored raw removal inside the deleted/replaced directory.
+          isProtected: (rel) => rel !== change.rel
+            && (blockedCandidateNames.has(rel) || blockedCandidateAncestors.has(rel)),
+          escapes: rel => writeEscapesRepo(canonicalRoot, rel, false),
+        });
       };
       /**
        * Keep a live directory the editor changed under, preserve the incoming leaf (bytes
@@ -1558,6 +1605,12 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
        *   the conflict reason
        */
       const keepLiveDirectory = async (state, describe, kind = /** @type {'structural' | 'text' | 'binary'} */ ('structural')) => {
+        // The live directory is kept, but ignored descendants the worker deleted (and that
+        // are untracked/unprotected) are still removed raw rather than left behind.
+        for (const entry of state?.ignoredRemovals ?? []) {
+          if (writeEscapesRepo(canonicalRoot, entry.rel, false)) continue;
+          await fs.rm(entry.lowerPath, { recursive: entry.lowerStat?.isDirectory() === true, force: true }).catch(() => {});
+        }
         await keepLive(describe, kind);
         for (const entry of state?.preserved ?? []) {
           conflicts.push({

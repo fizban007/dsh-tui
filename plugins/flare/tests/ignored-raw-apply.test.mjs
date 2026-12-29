@@ -387,3 +387,215 @@ test('ignored directory whiteout and opaque removal keep live directories with t
     }
   }
 });
+
+
+test('removing a non-ignored directory holding ignored dependency trees and pycache removes cleanly (incident #1)', async (t) => {
+  for (const hostAddsEditor of [false, true]) {
+    const repo = await makeRepo(`flare-incident1-${hostAddsEditor ? 'editor' : 'clean'}-`);
+    try {
+      gitSync(repo, 'init', '-q');
+      await writeFiles(repo, {
+        '.gitignore': '__pycache__/\n.venv/\ntarget/\n*.log\n',
+        'app.txt': 'one\n',
+        '.nxref/networkx/__init__.py': 'VALUE = 1\n',
+        '.nxref/networkx/__pycache__/net.cpython-312.pyc': 'net bytecode\n',
+        '.nxref/.venv/lib/site-packages/mod.py': 'venv module\n',
+        '.nxref/target/debug/out.txt': 'target output\n',
+        '.nxref/build.log': 'build log\n',
+      });
+      gitSync(repo, 'add', '-A');
+      gitSync(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const removed = await workspace.shell('rm -rf .nxref', '.', 30);
+      assert.equal(removed.isError, false, removed.content);
+      assert.equal((await workspace.edit('app.txt', 'one', 'two')).isError, false);
+      if (hostAddsEditor) await fs.writeFile(path.join(repo, '.nxref', 'editor.py'), 'hand edit\n');
+
+      const applied = await workspace.applyToRepo();
+      assert.equal(await fs.readFile(path.join(repo, 'app.txt'), 'utf8'), 'two\n');
+      if (!hostAddsEditor) {
+        assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+        assert.notEqual(applied.unpreserved, true);
+        await assert.rejects(fs.stat(path.join(repo, '.nxref')), { code: 'ENOENT' });
+      } else {
+        assert.equal(await fs.readFile(path.join(repo, '.nxref', 'editor.py'), 'utf8'), 'hand edit\n');
+        const conflict = applied.conflicts.find(entry => entry.rel === '.nxref/editor.py');
+        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.equal(conflict.kind, 'structural');
+        assert.match(conflict.reason, /the repository entry \.nxref\/editor\.py was added after this worker removed \.nxref; kept it/);
+        assert.equal(
+          applied.conflicts.some(entry => entry.rel.includes('__pycache__')
+            || entry.rel.includes('/.venv')
+            || entry.rel.includes('/target/')
+            || entry.rel === '.nxref/build.log'),
+          false,
+          JSON.stringify(applied.conflicts),
+        );
+        await assert.rejects(fs.stat(path.join(repo, '.nxref', 'networkx')), { code: 'ENOENT' });
+      }
+      assert.deepEqual(await conflictFiles(repo), []);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('direct rm -rf evalbench/__pycache__ with untracked pyc removes cleanly (incident #2)', async (t) => {
+  for (const cacheExistedBeforeWorkspace of [false, true]) {
+    const repo = await makeRepo(`flare-incident2-${cacheExistedBeforeWorkspace ? 'before' : 'after'}-`);
+    try {
+      gitSync(repo, 'init', '-q');
+      await writeFiles(repo, {
+        '.gitignore': '__pycache__/\n*.pyc\n*.pyo\n',
+        'evalbench/__init__.py': 'VALUE = 1\n',
+      });
+      gitSync(repo, 'add', '-A');
+      gitSync(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+      const writeCache = () => writeFiles(repo, {
+        'evalbench/__pycache__/mod.cpython-312.pyc': 'untracked bytecode\n',
+        'evalbench/__pycache__/eval.cpython-312.pyc': 'more bytecode\n',
+      });
+      if (cacheExistedBeforeWorkspace) await writeCache();
+      const workspace = makeWorkspace(repo);
+      if (!cacheExistedBeforeWorkspace) await writeCache();
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const removed = await workspace.shell('rm -rf evalbench/__pycache__', '.', 30);
+      assert.equal(removed.isError, false, removed.content);
+      assert.equal((await workspace.edit('evalbench/__init__.py', 'VALUE = 1', 'VALUE = 2')).isError, false);
+
+      const applied = await workspace.applyToRepo();
+      assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+      assert.notEqual(applied.unpreserved, true);
+      assert.equal(await fs.readFile(path.join(repo, 'evalbench', '__init__.py'), 'utf8'), 'VALUE = 2\n');
+      await assert.rejects(fs.stat(path.join(repo, 'evalbench', '__pycache__')), { code: 'ENOENT' });
+      assert.deepEqual(await conflictFiles(repo), []);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a git-tracked file forced inside an ignored __pycache__ stays protected when edited on the host', async (t) => {
+  const repo = await makeRepo('flare-incident2-tracked-');
+  try {
+    gitSync(repo, 'init', '-q');
+    await writeFiles(repo, {
+      '.gitignore': '__pycache__/\n*.pyc\n*.pyo\n',
+      'evalbench/__init__.py': 'VALUE = 1\n',
+      'evalbench/__pycache__/tracked.pyc': 'old tracked bytecode\n',
+      'evalbench/__pycache__/untracked.pyc': 'untracked bytecode\n',
+    });
+    gitSync(repo, 'add', '.gitignore', 'evalbench/__init__.py');
+    gitSync(repo, 'add', '-f', 'evalbench/__pycache__/tracked.pyc');
+    gitSync(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const removed = await workspace.shell('rm -rf evalbench/__pycache__', '.', 30);
+    assert.equal(removed.isError, false, removed.content);
+    await fs.writeFile(path.join(repo, 'evalbench', '__pycache__', 'tracked.pyc'), 'host edited tracked bytecode\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(
+      await fs.readFile(path.join(repo, 'evalbench', '__pycache__', 'tracked.pyc'), 'utf8'),
+      'host edited tracked bytecode\n',
+      JSON.stringify(applied.conflicts),
+    );
+    const conflict = applied.conflicts.find(entry => entry.rel === 'evalbench/__pycache__/tracked.pyc');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry evalbench\/__pycache__\/tracked\.pyc was (changed|added) after this worker removed evalbench\/__pycache__; kept it/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('a git-tracked file forced inside .nxref survives rm -rf .nxref when edited on the host', async (t) => {
+  const repo = await makeRepo('flare-incident1-tracked-');
+  try {
+    gitSync(repo, 'init', '-q');
+    await writeFiles(repo, {
+      '.gitignore': '*.txt\n__pycache__/\n',
+      'app.txt': 'one\n',
+      '.nxref/networkx/__pycache__/net.pyc': 'bytecode\n',
+      '.nxref/tracked.txt': 'old tracked\n',
+    });
+    gitSync(repo, 'add', '-A');
+    gitSync(repo, 'add', '-f', '.nxref/tracked.txt');
+    gitSync(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+
+    const workspace = makeWorkspace(repo);
+    if (!(await requireOverlayShell(t, workspace))) return;
+    const removed = await workspace.shell('rm -rf .nxref', '.', 30);
+    assert.equal(removed.isError, false, removed.content);
+    await fs.writeFile(path.join(repo, '.nxref', 'tracked.txt'), 'host edited\n');
+
+    const applied = await workspace.applyToRepo();
+    assert.equal(await fs.readFile(path.join(repo, '.nxref', 'tracked.txt'), 'utf8'), 'host edited\n',
+      JSON.stringify(applied.conflicts));
+    const conflict = applied.conflicts.find(entry => entry.rel === '.nxref/tracked.txt');
+    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
+    assert.equal(conflict.kind, 'structural');
+    assert.match(conflict.reason, /the repository entry \.nxref\/tracked\.txt was (changed|added) after this worker removed \.nxref; kept it/);
+    assert.equal(applied.conflicts.some(entry => entry.rel.includes('__pycache__')), false,
+      JSON.stringify(applied.conflicts));
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test('replacing a directory holding ignored __pycache__ with a file resolves cleanly unless the host added a non-ignored entry', async (t) => {
+  for (const hostAddsFile of [false, true]) {
+    const repo = await makeRepo(`flare-replaced-ignored-${hostAddsFile ? 'host' : 'clean'}-`);
+    try {
+      gitSync(repo, 'init', '-q');
+      await writeFiles(repo, {
+        '.gitignore': '__pycache__/\n*.pyc\n',
+        'build_dir/main.txt': 'old main\n',
+      });
+      gitSync(repo, 'add', '-A');
+      gitSync(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+      await writeFiles(repo, {
+        'build_dir/__pycache__/main.cpython-312.pyc': 'build bytecode\n',
+      });
+
+      const workspace = makeWorkspace(repo);
+      if (!(await requireOverlayShell(t, workspace))) return;
+      const replaced = await workspace.shell('rm -rf build_dir && echo replacement > build_dir', '.', 30);
+      assert.equal(replaced.isError, false, replaced.content);
+      if (hostAddsFile) {
+        await fs.writeFile(path.join(repo, 'build_dir', 'host.txt'), 'host file\n');
+      }
+
+      const applied = await workspace.applyToRepo();
+      if (!hostAddsFile) {
+        assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+        assert.notEqual(applied.unpreserved, true);
+        assert.equal((await fs.lstat(path.join(repo, 'build_dir'))).isFile(), true);
+        assert.equal(await fs.readFile(path.join(repo, 'build_dir'), 'utf8'), 'replacement\n');
+        await assert.rejects(fs.stat(path.join(repo, 'build_dir', '__pycache__')),
+          error => error.code === 'ENOENT' || error.code === 'ENOTDIR');
+      } else {
+        assert.equal((await fs.lstat(path.join(repo, 'build_dir'))).isDirectory(), true);
+        assert.equal(await fs.readFile(path.join(repo, 'build_dir', 'host.txt'), 'utf8'), 'host file\n');
+        const directoryConflict = applied.conflicts.find(entry => entry.rel === 'build_dir');
+        assert.ok(directoryConflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.equal(directoryConflict.kind, 'structural');
+        assert.match(directoryConflict.reason, /the repository directory build_dir gained entries after this worker replaced it with a file/);
+        assert.deepEqual(directoryConflict.candidates, ['build_dir.conflict']);
+        assert.equal(await fs.readFile(path.join(repo, 'build_dir.conflict'), 'utf8'), 'replacement\n');
+        const hostConflict = applied.conflicts.find(entry => entry.rel === 'build_dir/host.txt');
+        assert.ok(hostConflict !== undefined, JSON.stringify(applied.conflicts));
+        assert.match(hostConflict.reason, /the repository entry build_dir\/host\.txt was added after this worker replaced build_dir; kept it/);
+        assert.equal(applied.conflicts.some(entry => entry.rel.includes('__pycache__')), false,
+          JSON.stringify(applied.conflicts));
+        await assert.rejects(fs.stat(path.join(repo, 'build_dir', '__pycache__')), { code: 'ENOENT' });
+      }
+      assert.deepEqual(await conflictFiles(repo), hostAddsFile ? ['build_dir.conflict'] : []);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  }
+});

@@ -1876,6 +1876,49 @@ async function forEachOpaqueHiddenEntry(upperDir, lowerDir, relDir, visit) {
 }
 
 /**
+ * A cheap fingerprint for an always-ignored directory whose children are not enumerated:
+ * its nanosecond mtime/ctime pair changes whenever the host adds, removes or renames an
+ * entry directly inside it, so the apply can tell pre-existing ignored descendants apart
+ * from host additions without walking the whole dependency tree.
+ *
+ * @param {string} absPath
+ * @returns {Promise<string | undefined>}
+ */
+async function ignoredDirectoryStamp(absPath) {
+  try {
+    const stat = await fsp.lstat(absPath, { bigint: true });
+    return `${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Tracked files living beneath `roots` (repository-relative paths), from one batched
+ * `git ls-files`. Used to keep force-added files inside always-ignored directories in the
+ * snapshot/deletion scope without descending the whole tree.
+ *
+ * @param {string} repoRoot
+ * @param {string[]} roots repository-relative directories
+ * @returns {Promise<string[]>}
+ */
+async function trackedFilesUnderIgnoredRoots(repoRoot, roots) {
+  if (roots.length === 0) return [];
+  // Avoid spawning git at all in a plain (non-repository) directory.
+  if (await lstatOrUndefined(path.join(repoRoot, '.git')) === undefined) return [];
+  const tracked = await gitTrackedRelPaths(repoRoot, roots.map(root => `./${root}`));
+  if (tracked === undefined) return [];
+  const prefixes = roots.map(root => `${root}/`);
+  const out = [];
+  for (const rel of tracked) {
+    if (containsGitComponent(rel)) continue;
+    if (!prefixes.some(prefix => rel.startsWith(prefix))) continue;
+    out.push(rel);
+  }
+  return out.sort();
+}
+
+/**
  * What a deletion scope records for one repository entry: its kind, a digest of its
  * content (the sha256 of a regular file's bytes, a symlink's target text, nothing for
  * anything else), and — for an always-ignored directory tree — that it was recorded whole
@@ -1904,10 +1947,11 @@ async function deletionEntryDigest(absPath, stat) {
  *
  * @param {string} repoRoot
  * @param {string} rel repository-relative path the overlay removed or re-created
- * @returns {Promise<Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean }>>}
+ * @returns {Promise<Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean, ignoredStamp?: string }>>}
  */
 async function collectDeletionScope(repoRoot, rel) {
   const scope = new Map();
+  const skippedIgnoredRoots = [];
   const walk = async (relPath, absPath) => {
     const stat = await lstatOrUndefined(absPath);
     if (stat === undefined) return;
@@ -1922,9 +1966,19 @@ async function collectDeletionScope(repoRoot, rel) {
       scope.set(relPath, { kind, digest, mode, ...(bytes === undefined ? {} : { bytes }), ...(linkTarget === undefined ? {} : { linkTarget }) });
       return;
     }
-    scope.set(relPath, { kind: 'dir', digest: '', mode });
     const name = relPath.split('/').pop() ?? '';
-    if (isAlwaysIgnoredDirName(name)) return;
+    const ignoredDir = isAlwaysIgnoredDirName(name);
+    const ignoredStamp = ignoredDir ? await ignoredDirectoryStamp(absPath) : undefined;
+    scope.set(relPath, {
+      kind: 'dir',
+      digest: '',
+      mode,
+      ...(ignoredStamp === undefined ? {} : { ignoredStamp }),
+    });
+    if (ignoredDir) {
+      if (!containsGitComponent(relPath)) skippedIgnoredRoots.push(relPath);
+      return;
+    }
     let children;
     try {
       children = await fsp.readdir(absPath);
@@ -1939,7 +1993,44 @@ async function collectDeletionScope(repoRoot, rel) {
     }
   };
   await walk(rel, path.join(repoRoot, rel));
+  // A force-added tracked file inside an always-ignored directory is still part of the
+  // repository and must be protected/verified exactly like any other file; enumerate only
+  // those tracked index entries, never the dependency tree itself.
+  for (const trackedRel of await trackedFilesUnderIgnoredRoots(repoRoot, skippedIgnoredRoots)) {
+    if (scope.has(trackedRel)) continue;
+    const absPath = path.join(repoRoot, trackedRel);
+    const stat = await lstatOrUndefined(absPath);
+    if (stat === undefined) continue;
+    const kind = entryKindOf(stat);
+    const mode = stat.mode & 0o777;
+    if (kind === 'file') {
+      const bytes = await fsp.readFile(absPath).catch(() => undefined);
+      const digest = bytes !== undefined
+        ? createHash('sha256').update(bytes).digest('hex')
+        : await deletionEntryDigest(absPath, stat);
+      scope.set(trackedRel, { kind, digest, mode, ...(bytes === undefined ? {} : { bytes }) });
+    } else if (kind === 'symlink') {
+      const linkTarget = await fsp.readlink(absPath).catch(() => undefined);
+      scope.set(trackedRel, { kind, digest: linkTarget, mode, ...(linkTarget === undefined ? {} : { linkTarget }) });
+    }
+  }
   return scope;
+}
+
+/**
+ * Whether a live entry is ignored by the always-ignored rules: an always-ignored ancestor
+ * directory, or the entry itself being an always-ignored directory (a file merely named
+ * like one is not ignored).
+ *
+ * @param {string} relPath
+ * @param {import('node:fs').Stats | boolean} statOrIsDir
+ * @returns {boolean}
+ */
+function isAlwaysIgnoredEntry(relPath, statOrIsDir) {
+  if (hasAlwaysIgnoredAncestor(relPath)) return true;
+  const isDir = typeof statOrIsDir === 'boolean' ? statOrIsDir : statOrIsDir?.isDirectory() === true;
+  if (!isDir) return false;
+  return isAlwaysIgnoredDirName(relPath.split('/').pop() ?? '');
 }
 
 /**
@@ -1951,66 +2042,279 @@ async function collectDeletionScope(repoRoot, rel) {
  * as a conflict; an unchanged entry is removed; an unreadable directory or a directory whose
  * permission bits changed is preserved whole.
  *
- * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, unreadable?: boolean }>} scope
+ * Live descendants absent from the scope because the scope deliberately skipped an
+ * always-ignored tree (`__pycache__`, `.venv`, `target`, `node_modules`) are not host
+ * additions: when they are ignored by the always-ignored rules or the repository's ignore
+ * rules, untracked (one batched `git ls-files`), and not protected by the caller's change
+ * set/candidates (or an escaping symlink), they are removed raw instead of reported as a
+ * concurrent edit. Tracked files force-added inside an ignored tree stay protected, and a
+ * non-ignored host addition still conflicts. For non-git repositories nothing can prove a
+ * path untracked, so only descendants of an ignored directory whose captured stamp is
+ * unchanged are treated as pre-existing ignored content (keeping H11's added-file conflict).
+ *
+ * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, unreadable?: boolean, ignoredStamp?: string }>} scope
  * @param {string} rel repository-relative path to classify
  * @param {string} absPath its absolute path in the repository
+ * @param {{
+ *   repoRoot?: string,
+ *   upperRoot?: string,
+ *   isProtected?: (rel: string, isDir: boolean) => boolean | Promise<boolean>,
+ *   escapes?: (rel: string) => boolean | Promise<boolean>,
+ * }} [options]
  * @returns {Promise<{
  *   removals: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>,
+ *   ignoredRemovals: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats, ignoredRaw: true }>,
  *   dirs: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>,
  *   preserved: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats, reason: 'added' | 'modified' }>,
  * }>}
  */
-async function classifyScopedDeletion(scope, rel, absPath) {
-  const removals = [];
-  const dirs = [];
-  const preserved = [];
-  const walk = async (relPath, path_) => {
-    const stat = await lstatOrUndefined(path_);
-    if (stat === undefined) return;
-    const recorded = scope.get(relPath);
-    if (recorded === undefined) {
-      preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'added' });
-      return;
+async function classifyScopedDeletion(scope, rel, absPath, options = {}) {
+  const { repoRoot, upperRoot } = options;
+  // One batched tracked-path query for the deleted/replaced subtree: a force-added file
+  // inside an always-ignored directory must stay protected, without spawning git per file.
+  const trackedPaths = repoRoot === undefined
+    ? undefined
+    : await gitTrackedRelPaths(repoRoot, [`./${rel}`]);
+  const trackedAncestors = new Set();
+  if (trackedPaths !== undefined) {
+    for (const trackedRel of trackedPaths) {
+      let cut = trackedRel.lastIndexOf('/');
+      while (cut > 0) {
+        trackedAncestors.add(trackedRel.slice(0, cut));
+        cut = trackedRel.lastIndexOf('/', cut - 1);
+      }
     }
-    if (stat.isDirectory()) {
-      if (recorded.kind !== 'dir') {
-        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
-        return;
+  }
+  const isProtectedByContext = async (relPath, isDir) => {
+    if (typeof options.isProtected !== 'function') return false;
+    return (await options.isProtected(relPath, isDir)) === true;
+  };
+  const escapesRepo = async (relPath) => {
+    if (typeof options.escapes !== 'function') return false;
+    return (await options.escapes(relPath)) === true;
+  };
+  /** @type {Array<any>} */
+  const nodes = [];
+  const walk = async (relPath, path_, parent) => {
+    const stat = await lstatOrUndefined(path_);
+    if (stat === undefined) return null;
+    const kind = entryKindOf(stat);
+    const mode = stat.mode & 0o777;
+    const isDir = stat.isDirectory();
+    const recorded = scope.get(relPath);
+    let match;
+    let unreadable = false;
+    if (recorded === undefined) {
+      match = 'added';
+    } else if (isDir) {
+      if (recorded.kind !== 'dir') match = 'modified';
+      else if (recorded.unreadable === true) match = 'modified';
+      else if (recorded.mode !== undefined && mode !== recorded.mode) match = 'modified';
+      else match = 'verified';
+    } else if (recorded.kind !== kind || recorded.digest === undefined
+      || recorded.digest !== await deletionEntryDigest(path_, stat)
+      || (recorded.mode !== undefined && mode !== recorded.mode)) {
+      match = 'modified';
+    } else {
+      match = 'verified';
+    }
+    const alwaysIgnored = isAlwaysIgnoredEntry(relPath, stat);
+    let stampMatchesIgnored = false;
+    if (isDir && match === 'verified' && recorded?.ignoredStamp !== undefined) {
+      stampMatchesIgnored = (await ignoredDirectoryStamp(path_)) === recorded.ignoredStamp;
+    }
+    const node = {
+      rel: relPath,
+      absPath: path_,
+      stat,
+      kind,
+      isDir,
+      recorded,
+      match,
+      unreadable,
+      alwaysIgnored,
+      stampMatchesIgnored,
+      inVerifiedIgnoredTree: parent === null
+        ? false
+        : (parent.inVerifiedIgnoredTree === true || parent.stampMatchesIgnored === true),
+      children: [],
+      ignored: alwaysIgnored,
+    };
+    nodes.push(node);
+    if (!isDir) return node;
+    if (match === 'verified') {
+      let children;
+      try {
+        children = await fsp.readdir(path_);
+      } catch {
+        node.match = 'modified';
+        node.unreadable = true;
+        return node;
       }
-      // An unreadable directory has no verified descendant list: nothing proves the live
-      // subtree is the one the worker removed, so it is preserved and reported (v0.6.4 H11).
-      if (recorded.unreadable === true) {
-        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
-        return;
+      for (const child of children) {
+        const childNode = await walk(`${relPath}/${child}`, path.join(path_, child), node);
+        if (childNode !== null) node.children.push(childNode);
       }
-      if (recorded.mode !== undefined && (stat.mode & 0o777) !== recorded.mode) {
-        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
-        return;
+      return node;
+    }
+    if (recorded === undefined) {
+      // An unrecorded always-ignored directory with no protected descendant can be raw
+      // removed whole without walking a dependency tree. Any other unrecorded directory is
+      // walked so ignored descendants can be told apart from non-ignored host additions.
+      if (alwaysIgnored && !containsGitComponent(relPath)) {
+        const trackedUnder = trackedPaths !== undefined
+          && (trackedPaths.has(relPath) || trackedAncestors.has(relPath));
+        const protectedByContext = await isProtectedByContext(relPath, true);
+        const escaped = await escapesRepo(relPath);
+        if (!trackedUnder && !protectedByContext && !escaped) {
+          node.coarse = true;
+          return node;
+        }
       }
       let children;
       try {
         children = await fsp.readdir(path_);
       } catch {
-        // An unreadable live directory cannot be proven unchanged: keep it whole.
-        preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
-        return;
+        return node;
       }
-      dirs.push({ rel: relPath, lowerPath: path_, lowerStat: stat });
       for (const child of children) {
-        await walk(`${relPath}/${child}`, path.join(path_, child));
+        const childNode = await walk(`${relPath}/${child}`, path.join(path_, child), node);
+        if (childNode !== null) node.children.push(childNode);
       }
-      return;
     }
-    if (recorded.kind !== entryKindOf(stat) || recorded.digest === undefined
-      || recorded.digest !== await deletionEntryDigest(path_, stat)
-      || (recorded.mode !== undefined && (stat.mode & 0o777) !== recorded.mode)) {
-      preserved.push({ rel: relPath, lowerPath: path_, lowerStat: stat, reason: 'modified' });
-      return;
-    }
-    removals.push({ rel: relPath, lowerPath: path_, lowerStat: stat });
+    return node;
   };
-  await walk(rel, absPath);
-  return { removals, dirs, preserved };
+  const rootNode = await walk(rel, absPath, null);
+  const emptyResult = () => ({ removals: [], ignoredRemovals: [], dirs: [], preserved: [], hasKept: false });
+  if (rootNode === null) return emptyResult();
+
+  // Classify the non-verified, non-always-ignored paths against the repository's ignore
+  // rules in one batch; never spawn `git check-ignore` once per file.
+  const ignoreQueries = [];
+  const queryIsDir = new Map();
+  for (const node of nodes) {
+    if (node.alwaysIgnored || node.match === 'verified' || containsGitComponent(node.rel)) continue;
+    ignoreQueries.push(node.rel);
+    queryIsDir.set(node.rel, node.isDir);
+    if (node.isDir) {
+      ignoreQueries.push(`${node.rel}/`);
+      queryIsDir.set(`${node.rel}/`, true);
+    }
+  }
+  if (ignoreQueries.length > 0 && repoRoot !== undefined) {
+    const ignoredByRules = await ignoredRelPathsAtRoot(repoRoot, upperRoot, ignoreQueries, {
+      isDir: relPath => queryIsDir.get(String(relPath)) === true,
+    });
+    for (const node of nodes) {
+      if (node.alwaysIgnored || node.match === 'verified' || containsGitComponent(node.rel)) continue;
+      node.ignored = ignoredByRules.has(node.rel)
+        || (node.isDir && ignoredByRules.has(`${node.rel}/`));
+    }
+  }
+
+  const emit = async (node) => {
+    const result = emptyResult();
+    const containsGit = containsGitComponent(node.rel);
+    const trackedExact = trackedPaths !== undefined && trackedPaths.has(node.rel);
+    const trackedDescendant = node.isDir && trackedAncestors.has(node.rel);
+    const protectedNode = containsGit || trackedExact || trackedDescendant
+      || await isProtectedByContext(node.rel, node.isDir)
+      || await escapesRepo(node.rel);
+    const canProveUntracked = trackedPaths !== undefined
+      || node.inVerifiedIgnoredTree === true
+      || (node.isDir && node.stampMatchesIgnored === true);
+    if (!node.isDir) {
+      if (node.ignored && canProveUntracked && !protectedNode) {
+        result.ignoredRemovals.push({
+          rel: node.rel,
+          lowerPath: node.absPath,
+          lowerStat: node.stat,
+          ignoredRaw: true,
+        });
+        return result;
+      }
+      if (node.match === 'verified') {
+        result.removals.push({ rel: node.rel, lowerPath: node.absPath, lowerStat: node.stat });
+        return result;
+      }
+      result.preserved.push({
+        rel: node.rel,
+        lowerPath: node.absPath,
+        lowerStat: node.stat,
+        reason: node.match === 'added' ? 'added' : 'modified',
+      });
+      result.hasKept = true;
+      return result;
+    }
+    const childResults = [];
+    for (const child of node.children) childResults.push(await emit(child));
+    const childHasKept = childResults.some(child => child.hasKept === true);
+    if (node.ignored && canProveUntracked && !protectedNode && !childHasKept) {
+      // Every child is verified or ignored-removable and the directory itself is ignored:
+      // remove the whole ignored tree raw.
+      result.ignoredRemovals.push({
+        rel: node.rel,
+        lowerPath: node.absPath,
+        lowerStat: node.stat,
+        ignoredRaw: true,
+      });
+      return result;
+    }
+    if (node.ignored && canProveUntracked) {
+      if (node.match === 'verified' || childHasKept) {
+        if (node.match === 'verified') {
+          result.dirs.push({ rel: node.rel, lowerPath: node.absPath, lowerStat: node.stat });
+        }
+        for (const child of childResults) {
+          result.removals.push(...child.removals);
+          result.ignoredRemovals.push(...child.ignoredRemovals);
+          result.dirs.push(...child.dirs);
+          result.preserved.push(...child.preserved);
+        }
+        result.hasKept = result.preserved.length > 0 || result.dirs.length > 0;
+        // An unrecorded ignored directory kept for a protected descendant is a container:
+        // preserve the protected children, not a conflict on the ignored directory itself.
+        if (node.match !== 'verified' && childHasKept) {
+          result.dirs.push({ rel: node.rel, lowerPath: node.absPath, lowerStat: node.stat });
+        }
+        return result;
+      }
+      // Protected itself, unrecorded/modified: keep it as a conflict.
+      result.preserved.push({
+        rel: node.rel,
+        lowerPath: node.absPath,
+        lowerStat: node.stat,
+        reason: node.match === 'added' ? 'added' : 'modified',
+      });
+      for (const child of childResults) result.ignoredRemovals.push(...child.ignoredRemovals);
+      result.hasKept = true;
+      return result;
+    }
+    if (node.match === 'verified') {
+      result.dirs.push({ rel: node.rel, lowerPath: node.absPath, lowerStat: node.stat });
+      for (const child of childResults) {
+        result.removals.push(...child.removals);
+        result.ignoredRemovals.push(...child.ignoredRemovals);
+        result.dirs.push(...child.dirs);
+        result.preserved.push(...child.preserved);
+      }
+      result.hasKept = result.preserved.length > 0 || result.dirs.length > 0;
+      return result;
+    }
+    // An unverified non-ignored (or unprovable non-git ignored) directory is kept whole.
+    result.preserved.push({
+      rel: node.rel,
+      lowerPath: node.absPath,
+      lowerStat: node.stat,
+      reason: node.match === 'added' ? 'added' : 'modified',
+    });
+    for (const child of childResults) {
+      result.ignoredRemovals.push(...child.ignoredRemovals);
+    }
+    result.hasKept = true;
+    return result;
+  };
+  return await emit(rootNode);
 }
 
 /** How much of one file a snapshot reads per chunk, so an abort lands between them. */
@@ -2091,7 +2395,7 @@ async function readFileForSnapshot(absPath, size, stopped, keepBytes) {
  * @param {string} repoRoot canonical repository root
  * @param {string} root repository-relative path to snapshot (`''` for the whole repository)
  * @param {{ signal?: AbortSignal, deadlineAt?: number }} [options] cancellation for the walk
- * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, unreadable?: boolean }> | undefined>}
+ * @returns {Promise<Map<string, { kind: string, mode: number | undefined, bytes: Buffer | undefined, linkTarget: string | undefined, digest: string | undefined, unreadable?: boolean, ignoredStamp?: string }> | undefined>}
  *   `undefined` when the snapshot was cancelled before it finished
  */
 async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
@@ -2100,6 +2404,8 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
   const snapshot = new Map();
   /** Files whose digest (and bytes, unless gitignored) is filled in once the listing is known. */
   const files = [];
+  /** Always-ignored directories recorded whole; tracked files beneath them are still indexed. */
+  const skippedIgnoredRoots = [];
   const walk = async (relPath, absPath) => {
     if (stopped()) return;
     const stat = await lstatOrUndefined(absPath);
@@ -2107,9 +2413,21 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
     const kind = entryKindOf(stat);
     const mode = stat.mode & 0o777;
     if (kind === 'dir') {
-      snapshot.set(relPath, { kind: 'dir', mode, bytes: undefined, linkTarget: undefined, digest: '' });
       const name = relPath.split('/').pop() ?? '';
-      if (relPath.length > 0 && isAlwaysIgnoredDirName(name)) return;
+      const ignoredDir = relPath.length > 0 && isAlwaysIgnoredDirName(name);
+      const ignoredStamp = ignoredDir ? await ignoredDirectoryStamp(absPath) : undefined;
+      snapshot.set(relPath, {
+        kind: 'dir',
+        mode,
+        bytes: undefined,
+        linkTarget: undefined,
+        digest: '',
+        ...(ignoredStamp === undefined ? {} : { ignoredStamp }),
+      });
+      if (ignoredDir) {
+        if (!containsGitComponent(relPath)) skippedIgnoredRoots.push(relPath);
+        return;
+      }
       let children;
       try {
         children = await fsp.readdir(absPath);
@@ -2140,6 +2458,25 @@ async function snapshotRepositoryTree(repoRoot, root = '', options = {}) {
     snapshot.set(relPath, { kind, mode, bytes: undefined, linkTarget: undefined, digest: '' });
   };
   await walk(root, root.length === 0 ? repoRoot : path.join(repoRoot, root));
+  if (stopped()) return undefined;
+  // A tracked file force-added inside an always-ignored directory still needs its base: read
+  // only the index entries beneath skipped ignored trees, never the whole dependency tree.
+  for (const trackedRel of await trackedFilesUnderIgnoredRoots(repoRoot, skippedIgnoredRoots)) {
+    if (stopped()) return undefined;
+    if (snapshot.has(trackedRel)) continue;
+    const absPath = path.join(repoRoot, trackedRel);
+    const stat = await lstatOrUndefined(absPath);
+    if (stat === undefined) continue;
+    const kind = entryKindOf(stat);
+    const mode = stat.mode & 0o777;
+    if (kind === 'file') {
+      snapshot.set(trackedRel, { kind: 'file', mode, bytes: undefined, linkTarget: undefined, digest: undefined });
+      files.push({ rel: trackedRel, absPath, size: stat.size });
+    } else if (kind === 'symlink') {
+      const linkTarget = await fsp.readlink(absPath).catch(() => undefined);
+      snapshot.set(trackedRel, { kind: 'symlink', mode, bytes: undefined, linkTarget, digest: linkTarget });
+    }
+  }
   if (stopped()) return undefined;
   // Ignored paths never enter the change set, so their bytes are never a base: hashing them
   // without keeping the bytes keeps a repository full of ignored binaries cheap (Round-5 U23).
@@ -3491,7 +3828,7 @@ export class OverlayWorkspace {
      * bounded by this scope: what was there then and is unchanged since is removed, what
      * appeared or changed afterwards is kept and reported as a structural conflict. First
      * capture wins: an earlier scope is the true pre-mutation one.
-     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean }>>}
+     * @type {Map<string, Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean, ignoredStamp?: string }>>}
      */
     this.deletionScopes = new Map();
     /**
@@ -3684,7 +4021,7 @@ export class OverlayWorkspace {
    * record wins: an earlier scope is the true pre-mutation one.
    *
    * @param {string} rel repository-relative path the overlay removed or re-created
-   * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean }>} [preCommand]
+   * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, unreadable?: boolean, ignoredStamp?: string }>} [preCommand]
    * @returns {Promise<void>}
    */
   async captureDeletionScope(rel, preCommand = undefined) {
@@ -3706,6 +4043,7 @@ export class OverlayWorkspace {
           ...(entry.bytes === undefined ? {} : { bytes: entry.bytes }),
           ...(entry.linkTarget === undefined ? {} : { linkTarget: entry.linkTarget }),
           ...(entry.unreadable === true ? { unreadable: true } : {}),
+          ...(entry.ignoredStamp === undefined ? {} : { ignoredStamp: entry.ignoredStamp }),
         });
       }
     }
@@ -3731,7 +4069,7 @@ export class OverlayWorkspace {
    * own replacement still lands.
    *
    * @param {string} relative repository-relative path (must be inside the repository)
-   * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string }>} [preCommand]
+   * @param {Map<string, { kind: string, digest: string | undefined, mode?: number, bytes?: Buffer, linkTarget?: string, ignoredStamp?: string }>} [preCommand]
    * @returns {Promise<void>}
    */
   async recordBaseSnapshot(relative, preCommand = undefined) {
@@ -5297,7 +5635,10 @@ export class OverlayWorkspace {
     }
     const absPath = path.join(this.repoRoot, rel);
     if ((await lstatOrUndefined(absPath)) === undefined) return;
-    const classified = await classifyScopedDeletion(scope, rel, absPath);
+    const classified = await classifyScopedDeletion(scope, rel, absPath, {
+      repoRoot: this.repoRoot,
+      upperRoot: this.upper,
+    });
     for (const entry of classified.preserved) {
       // One record per path: a `.wh.<name>` marker inside an opaque directory names the same
       // deletion the opaque walk does.
@@ -5350,7 +5691,7 @@ export class OverlayWorkspace {
    * @param {string} scopeRel repository-relative path the overlay removed or re-created
    * @param {string} rel repository-relative path to remove from the repository
    * @param {Array<{ rel: string, kind: string, reason: string, candidates: string[] }>} conflicts
-   * @param {{ reportConflicts?: boolean }} [options]
+   * @param {{ reportConflicts?: boolean, isProtected?: (rel: string, isDir: boolean) => boolean | Promise<boolean>, block?: (rel: string) => void }} [options]
    * @returns {Promise<boolean>} true when a live directory was kept without a deletion scope
    */
   async removeScopedEntry(scopeRel, rel, conflicts, options = {}) {
@@ -5370,13 +5711,30 @@ export class OverlayWorkspace {
         }
         return true;
       }
+      if (this.writeEscapesRepo(rel, false)) {
+        if (typeof options.block === 'function') options.block(rel);
+        else conflicts.push({ rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
+        return false;
+      }
       await fsp.rm(absPath, { force: true }).catch(() => {});
       return false;
     }
-    const classified = await classifyScopedDeletion(scope, rel, absPath);
-    for (const entry of classified.removals) {
-      await fsp.rm(entry.lowerPath, { recursive: entry.lowerStat.isDirectory(), force: true }).catch(() => {});
-    }
+    const classified = await classifyScopedDeletion(scope, rel, absPath, {
+      repoRoot: this.repoRoot,
+      upperRoot: this.upper,
+      isProtected: options.isProtected,
+      escapes: relPath => this.writeEscapesRepo(relPath, false),
+    });
+    const removeEntry = async (entry) => {
+      if (this.writeEscapesRepo(entry.rel, false)) {
+        if (typeof options.block === 'function') options.block(entry.rel);
+        else conflicts.push({ rel: entry.rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
+        return;
+      }
+      await fsp.rm(entry.lowerPath, { recursive: entry.lowerStat.isDirectory() === true, force: true }).catch(() => {});
+    };
+    for (const entry of classified.removals) await removeEntry(entry);
+    for (const entry of classified.ignoredRemovals) await removeEntry(entry);
     // In-scope directories go only once nothing is left inside them, deepest first.
     for (const entry of [...classified.dirs].reverse()) {
       await fsp.rmdir(entry.lowerPath).catch(() => {});
@@ -5409,9 +5767,9 @@ export class OverlayWorkspace {
    * longer holds a directory there — the caller then falls back to its kind-only rule.
    *
    * @param {string} rel repository-relative path the overlay staged a leaf at
-   * @returns {Promise<{ scope: Map<string, { kind: string, digest: string | undefined, mode?: number, unreadable?: boolean }>, removals: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>, dirs: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>, preserved: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats, reason: 'added' | 'modified' }> } | undefined>}
+   * @returns {Promise<{ scope: Map<string, { kind: string, digest: string | undefined, mode?: number, unreadable?: boolean, ignoredStamp?: string }>, removals: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>, ignoredRemovals: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats, ignoredRaw: true }>, dirs: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats }>, preserved: Array<{ rel: string, lowerPath: string, lowerStat: import('node:fs').Stats, reason: 'added' | 'modified' }> } | undefined>}
    */
-  async replacedDirectoryState(rel) {
+  async replacedDirectoryState(rel, options = {}) {
     const trimmed = String(rel ?? '').replace(/^\/+/, '').replace(/\/+$/, '');
     if (trimmed.length === 0) return undefined;
     // A subdirectory the engine removes with its own deletion change borrows the nearest
@@ -5436,7 +5794,12 @@ export class OverlayWorkspace {
     const absPath = path.join(this.repoRoot, trimmed);
     const stat = await lstatOrUndefined(absPath);
     if (stat?.isDirectory() !== true) return undefined;
-    const classified = await classifyScopedDeletion(scope, trimmed, absPath);
+    const classified = await classifyScopedDeletion(scope, trimmed, absPath, {
+      repoRoot: this.repoRoot,
+      upperRoot: this.upper,
+      isProtected: options.isProtected,
+      escapes: options.escapes,
+    });
     return { scope, ...classified };
   }
 
@@ -6353,6 +6716,56 @@ export class OverlayWorkspace {
     }
     /** True when a conflicted entry, ref or candidate could not be preserved anywhere. */
     let walkUnpreserved = false;
+    /**
+     * Lazily read every tracked path once (`git ls-files -- .`) so ignored raw directory
+     * removals can protect a force-added tracked file beneath them without one git process
+     * per child. `undefined` when git cannot answer (not a repository).
+     */
+    let applyTrackedPathsPromise;
+    const applyTrackedPaths = async () => {
+      if (applyTrackedPathsPromise === undefined) {
+        applyTrackedPathsPromise = (async () => {
+          const tracked = await gitTrackedRelPaths(this.repoRoot, ['.']);
+          if (tracked === undefined) return undefined;
+          const paths = new Set();
+          const ancestors = new Set();
+          for (const rel of tracked) {
+            if (containsGitComponent(rel)) continue;
+            paths.add(rel);
+            let cut = rel.lastIndexOf('/');
+            while (cut > 0) {
+              ancestors.add(rel.slice(0, cut));
+              cut = rel.lastIndexOf('/', cut - 1);
+            }
+          }
+          return { paths, ancestors };
+        })();
+      }
+      return await applyTrackedPathsPromise;
+    };
+    /** Whether `rel` or a path beneath it was preserved by a deletion scope. */
+    const hasPreservedDeletionUnder = (rel) => {
+      const prefix = `${rel}/`;
+      for (const entry of this.deletionPreserved) {
+        if (entry.rel === rel || entry.rel.startsWith(prefix)) return true;
+      }
+      return false;
+    };
+    /** Whether `rel` is a git-tracked path or an ancestor directory of one. */
+    const hasTrackedUnder = async (rel) => {
+      const tracked = await applyTrackedPaths();
+      if (tracked === undefined) return false;
+      return tracked.paths.has(rel) || tracked.ancestors.has(rel);
+    };
+    /** Whether an ignored live path lies beneath/protects a change, candidate or tracked entry. */
+    const ignoredPathIsProtected = async (rel) => (
+      changeRels.has(rel)
+      || changeAncestors.has(rel)
+      || candidatePaths.has(rel)
+      || hasCandidateUnder(rel)
+      || hasPreservedDeletionUnder(rel)
+      || await hasTrackedUnder(rel)
+    );
     /** Nested repositories whose upper layer carries skipped `.git` metadata mutations. */
     const nestedGitRepos = new Set();
     /** Keep the live entry, preserve the worker's version as a candidate and report a conflict. */
@@ -6394,11 +6807,18 @@ export class OverlayWorkspace {
       }
       return false;
     };
-    /** Explain why an ignored raw directory removal must keep the live directory intact. */
-    const ignoredDirectoryConflictReason = (rel) => {
+    /**
+     * Explain why an ignored raw directory removal must keep the live directory intact.
+     * @param {string} rel
+     * @returns {Promise<string>}
+     */
+    const ignoredDirectoryConflictReason = async (rel) => {
+      const tracked = await hasTrackedUnder(rel);
+      const trackedChange = changeAncestors.has(rel) || tracked;
       const contents = [];
-      if (changeAncestors.has(rel)) contents.push('a tracked change-set path');
+      if (trackedChange) contents.push('a tracked change-set path');
       if (hasCandidateUnder(rel)) contents.push('a conflict candidate');
+      if (hasPreservedDeletionUnder(rel) && !trackedChange) contents.push('a preserved host entry');
       return `structural conflict — the ignored directory ${rel} contains ${contents.join(' and ')} from this apply; kept the live directory intact`;
     };
     /** Ignore-rule answers for walk entries that are not part of the change set. */
@@ -6570,13 +6990,21 @@ export class OverlayWorkspace {
           }
           const targetStat = await lstatOrUndefined(dest);
           if (await isIgnoredWalkPath(rel, targetStat?.isDirectory() === true)) {
-            if (targetStat?.isDirectory() === true
-              && (changeAncestors.has(rel) || hasCandidateUnder(rel))) {
+            if (targetStat?.isDirectory() === true && await ignoredPathIsProtected(rel)) {
               walkUnpreserved = true;
               conflicts.push({
                 rel,
                 kind: 'structural',
-                reason: ignoredDirectoryConflictReason(rel),
+                reason: await ignoredDirectoryConflictReason(rel),
+                candidates: [],
+              });
+              continue;
+            }
+            if (targetStat?.isDirectory() !== true && await ignoredPathIsProtected(rel)) {
+              conflicts.push({
+                rel,
+                kind: 'structural',
+                reason: `structural conflict — the ignored path ${rel} is preserved by this apply; kept it`,
                 candidates: [],
               });
               continue;
@@ -6584,7 +7012,15 @@ export class OverlayWorkspace {
             await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
             continue;
           }
-          if (await this.removeScopedEntry(rel, rel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
+          if (await this.removeScopedEntry(rel, rel, conflicts, {
+            reportConflicts: false,
+            isProtected: async relPath => changeRels.has(relPath)
+              || changeAncestors.has(relPath)
+              || candidatePaths.has(relPath)
+              || hasCandidateUnder(relPath)
+              || hasPreservedDeletionUnder(relPath),
+            block,
+          })) walkUnpreserved = true;
           continue;
         }
         if (entry.name.startsWith('.wh.')) {
@@ -6605,13 +7041,21 @@ export class OverlayWorkspace {
           const targetDest = path.join(this.repoRoot, targetRel);
           const targetStat = await lstatOrUndefined(targetDest);
           if (await isIgnoredWalkPath(targetRel, targetStat?.isDirectory() === true)) {
-            if (targetStat?.isDirectory() === true
-              && (changeAncestors.has(targetRel) || hasCandidateUnder(targetRel))) {
+            if (targetStat?.isDirectory() === true && await ignoredPathIsProtected(targetRel)) {
               walkUnpreserved = true;
               conflicts.push({
                 rel: targetRel,
                 kind: 'structural',
-                reason: ignoredDirectoryConflictReason(targetRel),
+                reason: await ignoredDirectoryConflictReason(targetRel),
+                candidates: [],
+              });
+              continue;
+            }
+            if (targetStat?.isDirectory() !== true && await ignoredPathIsProtected(targetRel)) {
+              conflicts.push({
+                rel: targetRel,
+                kind: 'structural',
+                reason: `structural conflict — the ignored path ${targetRel} is preserved by this apply; kept it`,
                 candidates: [],
               });
               continue;
@@ -6619,7 +7063,15 @@ export class OverlayWorkspace {
             await fsp.rm(targetDest, { recursive: true, force: true }).catch(() => {});
             continue;
           }
-          if (await this.removeScopedEntry(targetRel, targetRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
+          if (await this.removeScopedEntry(targetRel, targetRel, conflicts, {
+            reportConflicts: false,
+            isProtected: async relPath => changeRels.has(relPath)
+              || changeAncestors.has(relPath)
+              || candidatePaths.has(relPath)
+              || hasCandidateUnder(relPath)
+              || hasPreservedDeletionUnder(relPath),
+            block,
+          })) walkUnpreserved = true;
           continue;
         }
         if (stat.isDirectory()) {
@@ -6777,12 +7229,13 @@ export class OverlayWorkspace {
             || ignoredHidden.has(hiddenRel)
             || (hidden.isDir && ignoredHidden.has(`${hiddenRel}/`));
           if (ignored) {
-            if (hidden.isDir && (changeAncestors.has(hiddenRel) || hasCandidateUnder(hiddenRel))) {
+            const protectedHidden = await ignoredPathIsProtected(hiddenRel);
+            if (hidden.isDir && protectedHidden) {
               walkUnpreserved = true;
               conflicts.push({
                 rel: hiddenRel,
                 kind: 'structural',
-                reason: ignoredDirectoryConflictReason(hiddenRel),
+                reason: await ignoredDirectoryConflictReason(hiddenRel),
                 candidates: [],
               });
               continue;
@@ -6796,11 +7249,28 @@ export class OverlayWorkspace {
               });
               continue;
             }
+            if (protectedHidden) {
+              conflicts.push({
+                rel: hiddenRel,
+                kind: 'structural',
+                reason: `structural conflict — the ignored path ${hiddenRel} is preserved by this apply; kept it`,
+                candidates: [],
+              });
+              continue;
+            }
             await fsp.rm(hidden.lowerPath, { recursive: true, force: true }).catch(() => {});
             continue;
           }
           if (group.scoped) {
-            if (await this.removeScopedEntry(group.rel, hiddenRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
+            if (await this.removeScopedEntry(group.rel, hiddenRel, conflicts, {
+              reportConflicts: false,
+              isProtected: async relPath => changeRels.has(relPath)
+                || changeAncestors.has(relPath)
+                || candidatePaths.has(relPath)
+                || hasCandidateUnder(relPath)
+                || hasPreservedDeletionUnder(relPath),
+              block,
+            })) walkUnpreserved = true;
             continue;
           }
           // Without a verified deletion scope the hidden live entry cannot be proven to
