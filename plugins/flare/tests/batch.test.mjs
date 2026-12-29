@@ -1073,11 +1073,10 @@ test('a thrown settlement leaves the real overlay upper layer on disk (U15)', as
   }
 });
 
-test('a skipped staged ignored directory keeps the batch overlay alive (v0.6.5 N24)', async () => {
+test('a staged ignored directory replaces a live file raw and the batch disposes the overlay (v0.6.5 N24)', async () => {
   // The worker staged a directory `d/a/x` over the ignored file `d/a` while the editor edited
-  // the live file. The single apply cannot land the subtree, so it reports `unpreserved` and
-  // the batch must retain the overlay — the only remaining copy of `d/a/x` — instead of
-  // disposing it.
+  // the live file. Raw apply replaces the live file with the worker's directory and lands
+  // `d/a/x`; nothing is unpreserved, so the batch disposes the overlay after settling.
   const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'flare-batch-n24-')));
   const workspace = makeWorkspace(repo);
   try {
@@ -1098,11 +1097,12 @@ test('a skipped staged ignored directory keeps the batch overlay alive (v0.6.5 N
     });
     const context = { repoRoot: repo, sessionId: 's-n24' };
     const applied = await batcher.join({ key: 's-n24:c', expected: 1, workspace, context });
-    assert.equal(applied.unpreserved, true);
-    assert.deepEqual(applied.retained_overlays, [workspace.root]);
-    assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'user\n', 'the live file stays');
-    assert.equal(await fs.readFile(path.join(workspace.upper, 'd', 'a', 'x'), 'utf8'), 'X\n',
-      'the worker subtree survives in the retained overlay');
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.notEqual(applied.unpreserved, true);
+    assert.equal(applied.retained_overlays, undefined);
+    assert.equal((await fs.lstat(path.join(repo, 'd', 'a'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'a', 'x'), 'utf8'), 'X\n');
+    await assert.rejects(fs.lstat(workspace.root), { code: 'ENOENT' }, 'the batch disposed the overlay');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

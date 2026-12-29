@@ -1098,8 +1098,8 @@ test('applying a workspace leaves existing git objects alone and tolerates read-
     };
     await workspace.applyToRepo();
 
-    // Identical-content ignored leaves are no longer re-copied (v0.6.5 Piece 5 review), so
-    // stage one that genuinely needs the copy: its failure must still propagate loudly.
+    // Stage an ignored leaf whose copy must fail: a working-tree write failure still
+    // propagates loudly.
     await workspace.write('node_modules/fresh.js', 'new\n');
     fs.copyFile = async () => {
       const error = new Error('permission denied');

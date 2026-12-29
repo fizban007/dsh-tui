@@ -82,7 +82,8 @@ test('recordUpperAncestors skips always-ignored trees and still records opaque d
     const elapsed = performance.now() - started;
 
     assert.ok(elapsed < 500, `recordUpperAncestors took ${elapsed.toFixed(1)}ms over a 220-dir .venv`);
-    // No base snapshots were recorded inside the always-ignored dependency trees.
+    // No base snapshots were recorded inside the always-ignored dependency trees: the raw
+    // ignored-output apply does not consult bases there either.
     const ignoredSnapshots = [...workspace.baseSnapshots.keys()]
       .filter(rel => rel.startsWith('.venv/') || rel.startsWith('node_modules/'));
     assert.deepEqual(ignoredSnapshots, []);

@@ -1908,11 +1908,10 @@ test('a 250-character leaf with a hardlinked backup lands through a short siblin
   );
 });
 
-test('an ignored output over a live edited file keeps the editor bytes and preserves the worker output (v0.6.4 H12)', async () => {
-  // The raw walk copies ignored outputs straight over the repository: a live edit to the
-  // ignored file the worker had staged used to be overwritten with no conflict. Both apply
-  // paths must keep the editor's bytes; the single-apply walk reports the conflict and
-  // preserves the worker output as a candidate.
+test('an ignored output over a live edited file overwrites it raw on single apply and is discarded on parallel merge (v0.6.4 H12)', async () => {
+  // Single apply copies ignored outputs raw like upstream `apply_accepted_overlay`, so the
+  // worker output overwrites the editor's file with no conflict; the parallel merge drops
+  // ignored outputs and leaves the editor's bytes untouched.
   for (const mode of ['single', 'parallel']) {
     const repo = await makeRepo('flare-h12-edit-');
     try {
@@ -1925,15 +1924,14 @@ test('an ignored output over a live edited file keeps the editor bytes and prese
       const applied = mode === 'single'
         ? await workspace.applyToRepo()
         : await mergeModifyWorkspaces(repo, [workspace]);
-      assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', `${mode}: the editor file is kept`);
       if (mode === 'single') {
-        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
-        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-        assert.equal(conflict.kind, 'structural');
-        assert.deepEqual(conflict.candidates, ['f.conflict']);
-        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
-          'the worker output is preserved as a candidate');
+        assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n', 'raw apply overwrites the editor file');
+        assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+        await assert.rejects(fs.stat(path.join(repo, 'f.conflict')), { code: 'ENOENT' });
         assert.equal(applied.modified_paths.includes('f'), false, 'ignored outputs stay out of the change list');
+      } else {
+        assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', 'parallel merge keeps the editor file');
+        assert.equal(applied.modified_paths.includes('f'), false);
       }
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -1941,10 +1939,10 @@ test('an ignored output over a live edited file keeps the editor bytes and prese
   }
 });
 
-test('an ignored output never replaces a live directory the editor created after it was staged (v0.6.4 H12)', async () => {
+test('an ignored output replaces a live directory raw on single apply and is discarded on parallel merge (v0.6.4 H12)', async () => {
   // The worker staged ignored `f` over an absent path; the editor created a directory
-  // `f/new` meanwhile. The single-apply walk used to `rm -rf` the directory to write its
-  // file, silently destroying `f/new`.
+  // `f/new` meanwhile. Single apply replaces the live directory with the worker's file raw
+  // like upstream `apply_accepted_overlay`; the parallel merge discards it and keeps `f/new`.
   for (const mode of ['single', 'parallel']) {
     const repo = await makeRepo('flare-h12-absent-');
     try {
@@ -1957,15 +1955,17 @@ test('an ignored output never replaces a live directory the editor created after
       const applied = mode === 'single'
         ? await workspace.applyToRepo()
         : await mergeModifyWorkspaces(repo, [workspace]);
-      assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, `${mode}: the editor directory is kept`);
-      assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'user\n', `${mode}: the editor file survives`);
       if (mode === 'single') {
-        const conflict = applied.conflicts.find(entry => entry.rel === 'f');
-        assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-        assert.equal(conflict.kind, 'structural');
-        assert.deepEqual(conflict.candidates, ['f.conflict']);
-        assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
-          'the worker output is preserved as a candidate');
+        assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, 'the worker file replaces the live directory');
+        assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
+        await assert.rejects(fs.stat(path.join(repo, 'f', 'new')),
+          error => error.code === 'ENOENT' || error.code === 'ENOTDIR');
+        assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+        await assert.rejects(fs.stat(path.join(repo, 'f.conflict')), { code: 'ENOENT' });
+        assert.equal(applied.modified_paths.includes('f'), false);
+      } else {
+        assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'parallel merge keeps the editor directory');
+        assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'user\n');
       }
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -1973,7 +1973,7 @@ test('an ignored output never replaces a live directory the editor created after
   }
 });
 
-test('an ignored output detects a live change through the recorded digest when bytes were omitted (v0.6.4 H12)', async () => {
+test('an ignored output is applied raw even when its base record carries only a digest (v0.6.4 H12)', async () => {
   const repo = await makeRepo('flare-h12-digest-');
   try {
     execFileSync('git', ['init', '-q'], { cwd: repo });
@@ -1987,8 +1987,10 @@ test('an ignored output detects a live change through the recorded digest when b
     workspace.baseSnapshots.set('f', { bytes: undefined, mode: record.mode, kind: 'file', digest: record.digest });
     await fs.writeFile(path.join(repo, 'f'), 'user\n');
     const applied = await workspace.applyToRepo();
-    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', 'the live edit is detected by digest');
-    assert.ok(applied.conflicts.some(conflict => conflict.rel === 'f'), JSON.stringify(applied.conflicts));
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n',
+      'raw ignored apply does not consult the base digest');
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(applied.modified_paths.includes('f'), false);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

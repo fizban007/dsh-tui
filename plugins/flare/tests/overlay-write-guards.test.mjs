@@ -1319,9 +1319,9 @@ test('an ignored output copied by the raw walk detaches a hardlinked destination
   }
 });
 
-test('an ignored output over a live unchanged file lands while a live edit is a conflict (v0.6.4 H12)', async () => {
-  // The walk copied ignored regular files straight over the repository: an editor save to
-  // an ignored file the worker had staged used to be overwritten with no conflict.
+test('an ignored output overwrites a live edited file raw like upstream (v0.6.4 H12)', async () => {
+  // A live edit to an ignored file the worker staged is overwritten raw by the single
+  // apply, matching upstream `apply_accepted_overlay`; no conflict candidate is written.
   const repo = await makeRepo();
   try {
     execFileSync('git', ['init', '-q'], { cwd: repo });
@@ -1336,18 +1336,15 @@ test('an ignored output over a live unchanged file lands while a live edit is a 
     assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
     assert.equal(first.modified_paths.includes('f'), false, 'ignored outputs stay out of the change list');
 
-    // Now the editor edits the ignored file after a fresh worker overwrite.
+    // Now the editor edits the ignored file after a fresh worker overwrite: raw apply wins.
     const second = makeWorkspace(repo);
     assert.equal((await second.write('f', 'worker two\n')).isError, false);
     await fs.writeFile(path.join(repo, 'f'), 'user\n');
     const applied = await second.applyToRepo();
-    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'user\n', 'the editor file is kept');
-    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
-    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.equal(conflict.kind, 'structural');
-    assert.deepEqual(conflict.candidates, ['f.conflict']);
-    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker two\n',
-      'the worker output is preserved as a candidate');
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker two\n',
+      'the worker output replaces the editor file raw');
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal(await exists(path.join(repo, 'f.conflict')), false);
     assert.equal(applied.modified_paths.includes('f'), false);
     assert.equal(applied.modified_paths.includes('f.conflict'), false);
   } finally {
@@ -1355,10 +1352,10 @@ test('an ignored output over a live unchanged file lands while a live edit is a 
   }
 });
 
-test('an ignored output over an absent path keeps a live directory the editor created (v0.6.4 H12)', async () => {
+test('an ignored output replacing a live directory lands raw like upstream (v0.6.4 H12)', async () => {
   // The worker staged an ignored file `f` where the repository held nothing; the editor
-  // created a directory `f/new` meanwhile. The walk `rm -rf`'d the directory to write its
-  // file, silently destroying `f/new`.
+  // created a directory `f/new` meanwhile. The raw walk removes the live directory and
+  // writes the worker's file, matching upstream `apply_accepted_overlay`.
   const repo = await makeRepo();
   try {
     execFileSync('git', ['init', '-q'], { cwd: repo });
@@ -1370,14 +1367,12 @@ test('an ignored output over an absent path keeps a live directory the editor cr
     await fs.writeFile(path.join(repo, 'f', 'new'), 'user\n');
 
     const applied = await workspace.applyToRepo();
-    assert.equal((await fs.lstat(path.join(repo, 'f'))).isDirectory(), true, 'the editor directory is kept');
-    assert.equal(await fs.readFile(path.join(repo, 'f', 'new'), 'utf8'), 'user\n', 'the editor file survives');
-    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
-    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.equal(conflict.kind, 'structural');
-    assert.deepEqual(conflict.candidates, ['f.conflict']);
-    assert.equal(await fs.readFile(path.join(repo, 'f.conflict'), 'utf8'), 'worker\n',
-      'the worker output is preserved as a candidate');
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.equal((await fs.lstat(path.join(repo, 'f'))).isFile(), true, 'the worker file replaces the directory');
+    assert.equal(await fs.readFile(path.join(repo, 'f'), 'utf8'), 'worker\n');
+    await assert.rejects(fs.stat(path.join(repo, 'f', 'new')),
+      error => error.code === 'ENOENT' || error.code === 'ENOTDIR');
+    assert.equal(await exists(path.join(repo, 'f.conflict')), false);
     assert.equal(applied.modified_paths.includes('f'), false);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
@@ -1425,27 +1420,28 @@ test('a worker chmod on an ignored output still lands (v0.6.5 N21 control)', asy
   }
 });
 
-test('ignored-file conflict candidates are created 0600 under umask 022 (v0.6.5 N22)', async () => {
-  // A candidate copy of a private ignored file used to be created with the umask default
-  // (`0644`), publishing its bytes world-readable beside the original.
+test('change-set structural conflict candidates are created 0600 under umask 022 (v0.6.5 N22)', async () => {
+  // A conflict candidate used to be created with the umask default (`0644`), publishing
+  // its bytes world-readable beside the original. Ignored outputs now apply raw, so this
+  // exercises a change-set structural conflict instead.
   const repo = await makeRepo();
   const previousUmask = process.umask(0o022);
   try {
-    execFileSync('git', ['init', '-q'], { cwd: repo });
-    await writeFiles(repo, { '.gitignore': 'secret.env\n', 'secret.env': 'base\n' });
-    await fs.chmod(path.join(repo, 'secret.env'), 0o600);
+    await writeFiles(repo, { 'g.txt': 'keep\n' });
     const workspace = makeWorkspace(repo);
-    assert.equal((await workspace.write('secret.env', 'worker\n')).isError, false);
-    await fs.writeFile(path.join(repo, 'secret.env'), 'user\n');
+    assert.equal((await workspace.write('f', 'worker private bytes\n')).isError, false);
+    await fs.mkdir(path.join(repo, 'f'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'f', 'saved.txt'), 'user\n');
 
     const applied = await workspace.applyToRepo();
-    const conflict = applied.conflicts.find(entry => entry.rel === 'secret.env');
+    const conflict = applied.conflicts.find(entry => entry.rel === 'f');
     assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.deepEqual(conflict.candidates, ['secret.env.conflict']);
-    const candidate = path.join(repo, 'secret.env.conflict');
+    assert.equal(conflict.kind, 'structural');
+    assert.deepEqual(conflict.candidates, ['f.conflict']);
+    const candidate = path.join(repo, 'f.conflict');
     assert.equal((await fs.lstat(candidate)).mode & 0o777, 0o600, 'the candidate is born private');
-    assert.equal(await fs.readFile(candidate, 'utf8'), 'worker\n');
-    assert.equal(await fs.readFile(path.join(repo, 'secret.env'), 'utf8'), 'user\n');
+    assert.equal(await fs.readFile(candidate, 'utf8'), 'worker private bytes\n');
+    assert.equal(await fs.readFile(path.join(repo, 'f', 'saved.txt'), 'utf8'), 'user\n');
   } finally {
     process.umask(previousUmask);
     await fs.rm(repo, { recursive: true, force: true });
@@ -1515,10 +1511,10 @@ test('a staged ignored symlink over an unchanged live file lands and verifies (v
   }
 });
 
-test('a staged ignored directory skipped over a changed live file retains the workspace (v0.6.5 N24)', async () => {
+test('a staged ignored directory replaces a live file raw like upstream (v0.6.5 N24)', async () => {
   // The worker replaced the ignored file `d/a` with a directory `d/a/x`; the editor edited
-  // the live file meanwhile. The walk kept the live file but left `unpreserved` false, so
-  // the batch disposed the overlay — the only remaining copy of `d/a/x`.
+  // the live file meanwhile. Raw apply replaces the live file with the directory and lands
+  // the worker's subtree, with no conflict and no unpreserved workspace.
   const repo = await makeRepo();
   try {
     execFileSync('git', ['init', '-q'], { cwd: repo });
@@ -1532,14 +1528,13 @@ test('a staged ignored directory skipped over a changed live file retains the wo
     await fs.writeFile(path.join(repo, 'd', 'a'), 'user\n');
 
     const applied = await workspace.applyToRepo();
-    const conflict = applied.conflicts.find(entry => entry.rel === 'd/a');
-    assert.ok(conflict !== undefined, JSON.stringify(applied.conflicts));
-    assert.equal(conflict.kind, 'structural');
-    assert.match(conflict.reason, /retained the workspace for recovery/);
-    assert.equal(applied.unpreserved, true, 'the skipped staged directory keeps the overlay alive');
-    assert.equal(await fs.readFile(path.join(repo, 'd', 'a'), 'utf8'), 'user\n', 'the live file stays');
+    assert.deepEqual(applied.conflicts, [], JSON.stringify(applied.conflicts));
+    assert.notEqual(applied.unpreserved, true, 'the landed ignored directory needs no recovery overlay');
+    assert.equal((await fs.lstat(path.join(repo, 'd', 'a'))).isDirectory(), true);
+    assert.equal(await fs.readFile(path.join(repo, 'd', 'a', 'x'), 'utf8'), 'X\n');
     assert.equal(await fs.readFile(path.join(workspace.upper, 'd', 'a', 'x'), 'utf8'), 'X\n',
       'the worker subtree is still in the overlay upper layer');
+    assert.equal(applied.modified_paths.includes('d/a/x'), false, 'ignored outputs stay out of the change list');
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

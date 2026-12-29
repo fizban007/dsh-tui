@@ -344,20 +344,6 @@ function isGitObject(rel) {
 
 /** Directory names that are never part of a worker's change set (flare-code's is_always_ignored_dir_name). */
 const ALWAYS_IGNORED_DIRS = new Set(['node_modules', 'target', '.venv', '__pycache__']);
-/** Compiled Python bytecode suffixes; the raw ignored-output walk skips these anywhere. */
-const ALWAYS_IGNORED_BYTECODE_SUFFIXES = ['.pyc', '.pyo'];
-/** Whether a leaf name is compiled Python bytecode (`.pyc`/`.pyo`). */
-function isBytecodeFileName(name) {
-  const leaf = String(name ?? '');
-  return ALWAYS_IGNORED_BYTECODE_SUFFIXES.some(suffix => leaf.endsWith(suffix));
-}
-/**
- * Bytecode cache directories the raw ignored-output apply walk leaves alone: Python
- * bytecode is volatile (it embeds source mtime/size and the interpreter version), so
- * copying it into the live repository churns binaries and collides across workers. Tracked
- * files inside still land through the change-set engine.
- */
-const APPLY_WALK_IGNORED_DIRS = new Set(['__pycache__']);
 /** Whether a directory name is always ignored, including every `.git` alias form. */
 function isAlwaysIgnoredDirName(name) {
   return isGitSegment(name) || ALWAYS_IGNORED_DIRS.has(name);
@@ -2961,6 +2947,9 @@ async function branchOccupiedByOtherWorktree(repoRoot, refName) {
  * (`0600` and tighter) go through {@link atomicReplaceFile}, so other hard links keep their
  * bytes and private content never has a world-readable window; every other file takes a
  * plain copy plus `chmod`.
+ * The upper-layer file's mode and timestamps are preserved, so incremental build systems
+ * (`cargo`, `make`, `ninja`) keep relative mtime ordering between promoted sources and
+ * build artifacts (matching upstream `atomic_copy_file_preserving_mode`).
  *
  * @param {string} upperPath
  * @param {string} dest
@@ -2972,17 +2961,26 @@ async function copyAppliedFile(upperPath, dest, rel, stat) {
   const existing = await lstatOrUndefined(dest);
   if (isGitObject(rel) && existing !== undefined) return;
   const mode = stat.mode & 0o777;
+  const preserveTimes = async () => {
+    await fsp.utimes(dest, stat.atime, stat.mtime).catch(() => {});
+  };
   try {
     if ((existing?.isFile() === true && (existing.nlink ?? 1) > 1)
       // Replacing a symlink with a regular file must replace the link itself: a plain
       // `copyFile` follows the link and overwrites its target (v0.7.0 Pass 4B review).
       || existing?.isSymbolicLink() === true
+      // A non-regular destination (or a read-only regular file) is replaced through a
+      // sibling temp + rename, as upstream `atomic_copy_file_preserving_mode` does.
+      || (existing !== undefined && existing.isFile() !== true)
+      || (existing?.isFile() === true && (existing.mode & 0o200) === 0)
       || (existing === undefined && (mode & 0o077) === 0)) {
       await atomicReplaceFile(dest, await fsp.readFile(upperPath), mode);
+      await preserveTimes();
       return;
     }
     await fsp.copyFile(upperPath, dest);
     await fsp.chmod(dest, mode);
+    await preserveTimes();
   } catch (error) {
     // `.git` internals are best-effort: a read-only object or index must not abort an apply.
     const code = error?.code;
@@ -5007,8 +5005,9 @@ export class OverlayWorkspace {
             ...process.env,
             GIT_OPTIONAL_LOCKS: '0',
             // Python imports otherwise write `__pycache__/*.pyc` into the overlay on every
-            // worker shell run; those volatile bytecode files collided with the live
-            // repository's copies on apply. A command can still override this itself.
+            // worker shell run. Keep ordinary import churn quiet; an explicit command-level
+            // override (`PYTHONDONTWRITEBYTECODE=0` / `py_compile`) still lands raw on single
+            // apply like upstream `apply_accepted_overlay`.
             PYTHONDONTWRITEBYTECODE: '1',
           },
           signal,
@@ -6235,25 +6234,69 @@ export class OverlayWorkspace {
     const block = (rel) => {
       conflicts.push({ rel, kind: 'symlink', reason: BLOCKED_WRITE_REASON, candidates: [] });
     };
-    /** Whether live bytes are exactly the file base this workspace recorded for `rel`. */
-    const liveMatchesBase = (record, liveBytes) => {
-      if (liveBytes === undefined || record?.kind !== 'file') return false;
-      if (record.bytes !== undefined) return liveBytes.equals(record.bytes);
-      return record.digest !== undefined && sha256Hex(liveBytes) === record.digest;
+    /** Whether a conflict candidate written by the merge engine lies beneath `rel`. */
+    const hasCandidateUnder = (rel) => {
+      const prefix = `${rel}/`;
+      for (const candidate of candidatePaths) {
+        if (candidate.startsWith(prefix)) return true;
+      }
+      return false;
+    };
+    /** Explain why an ignored raw directory removal must keep the live directory intact. */
+    const ignoredDirectoryConflictReason = (rel) => {
+      const contents = [];
+      if (changeAncestors.has(rel)) contents.push('a tracked change-set path');
+      if (hasCandidateUnder(rel)) contents.push('a conflict candidate');
+      return `structural conflict — the ignored directory ${rel} contains ${contents.join(' and ')} from this apply; kept the live directory intact`;
+    };
+    /** Ignore-rule answers for walk entries that are not part of the change set. */
+    const ignoredWalkCache = new Map();
+    /**
+     * Whether `rel` is ignored by the repository's rules (or lies in an always-ignored tree).
+     * Used by whiteout and opaque-directory removal to tell ignored raw deletions apart from
+     * host entries the tracked/change-set protection must keep.
+     *
+     * @param {string} rel
+     * @param {boolean} isDir
+     * @returns {Promise<boolean>}
+     */
+    const isIgnoredWalkPath = async (rel, isDir) => {
+      const key = `${isDir ? 'd' : 'f'}\u0000${rel}`;
+      const cached = ignoredWalkCache.get(key);
+      if (cached !== undefined) return cached;
+      let ignored = hasAlwaysIgnoredAncestor(rel);
+      if (!ignored && isDir) {
+        const leaf = rel.split('/').pop() ?? '';
+        if (isAlwaysIgnoredDirName(leaf)) ignored = true;
+      }
+      if (!ignored) {
+        // A directory-only ignore pattern (`build/`) does not match `build` while the live
+        // entry is still a non-directory; ask about the directory spelling too.
+        const queries = isDir ? [rel, `${rel}/`] : [rel];
+        const ignoredPaths = await ignoredRelPathsAtRoot(this.repoRoot, this.upper, queries, {
+          isDir: async () => isDir,
+        });
+        ignored = ignoredPaths.has(rel) || (isDir && ignoredPaths.has(`${rel}/`));
+      }
+      ignoredWalkCache.set(key, ignored);
+      return ignored;
     };
     /**
-     * Land one ignored output — a regular file or a symlink the change set leaves out — with
-     * the destination checks the merge engine applies to change-set paths (v0.6.4 H12): the
-     * live entry is replaced only when it is absent, already identical, or unchanged from the
-     * base this workspace recorded. Otherwise the live entry stays and the worker's version is
-     * preserved as a conflict candidate.
+     * Land one ignored output — a regular file or a symlink the change set leaves out — raw,
+     * like flare-code's `apply_accepted_overlay`: the live destination (file, symlink or
+     * directory) is replaced without consulting a recorded base. Escape checks run in the
+     * caller, a live symlink is replaced itself rather than written through, and upper mode
+     * and mtime are preserved by {@link copyAppliedFile}.
      */
     const applyIgnoredLeaf = async (rel, upperPath, stat, dest) => {
       const isLink = stat.isSymbolicLink();
-      const record = this.baseSnapshots.get(rel);
-      const destStat = await lstatOrUndefined(dest);
-      const workerLink = isLink ? await fsp.readlink(upperPath).catch(() => undefined) : undefined;
-      const writeSymlink = async () => {
+      if (isLink) {
+        const destStat = await lstatOrUndefined(dest);
+        if (destStat?.isDirectory() === true && (changeAncestors.has(rel) || changeRels.has(rel))) {
+          await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a directory at ${rel} that this worker's change cannot replace; kept the repository's directory`);
+          return;
+        }
+        const workerLink = await fsp.readlink(upperPath).catch(() => undefined);
         if (workerLink === undefined) {
           await keepWalkConflict(rel, upperPath, stat, `structural conflict — this worker's symlink at ${rel} has no readable target; kept the repository's entry`);
           return;
@@ -6264,63 +6307,22 @@ export class OverlayWorkspace {
           const message = error instanceof Error ? error.message : String(error);
           await keepWalkConflict(rel, upperPath, stat, `structural conflict — the worker's symlink at ${rel} could not be written (${message}); kept the repository's entry`);
         }
-      };
-      const writeFile = async () => {
-        // A file write failure (a refusal or a full disk on a working-tree path) propagates
-        // loudly instead of being reported as a clean apply.
-        await fsp.mkdir(path.dirname(dest), { recursive: true });
-        await copyAppliedFile(upperPath, dest, rel, stat);
-      };
-      if (destStat === undefined) {
-        if (isLink) await writeSymlink();
-        else await writeFile();
         return;
       }
-      if (destStat.isFile() === true) {
-        const workerBytes = isLink ? undefined : await fsp.readFile(upperPath).catch(() => undefined);
-        const liveBytes = await fsp.readFile(dest).catch(() => undefined);
-        if (!isLink && workerBytes !== undefined && liveBytes !== undefined && liveBytes.equals(workerBytes)) return;
-        if (liveMatchesBase(record, liveBytes)) {
-          if (isLink) await writeSymlink();
-          else await writeFile();
-          return;
-        }
-        await keepWalkConflict(
-          rel, upperPath, stat,
-          record?.kind === 'file'
-            ? `structural conflict — the repository file ${rel} changed after this worker staged its ignored output; kept the repository's file`
-            : `structural conflict — the repository holds a regular file at ${rel} that this worker's change cannot replace; kept the repository's file`,
-        );
-        return;
-      }
-      if (destStat.isSymbolicLink() === true) {
-        const liveLink = await fsp.readlink(dest).catch(() => undefined);
-        if (isLink && workerLink !== undefined && liveLink === workerLink) return;
-        if (record?.kind === 'symlink' && record.linkTarget !== undefined && liveLink === record.linkTarget) {
-          if (isLink) await writeSymlink();
-          else await writeFile();
-          return;
-        }
-        await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds the symlink ${rel} that this worker's change cannot replace; kept the repository's symlink`);
-        return;
-      }
-      if (destStat.isDirectory() === true) {
-        // A live directory is replaced only when the worker replaced that directory and its
-        // deletion scope is captured and untouched since (v0.6.4 H09/H12).
-        const state = record?.kind === 'dir' ? await this.replacedDirectoryState(rel) : undefined;
-        if (state === undefined || (state.preserved ?? []).length > 0) {
+      const destStat = await lstatOrUndefined(dest);
+      if (destStat?.isDirectory() === true) {
+        // A directory owned by a tracked change ancestor stays protected; a pure ignored
+        // output replaces the live directory unconditionally, as upstream does.
+        if (changeAncestors.has(rel) || changeRels.has(rel)) {
           await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a directory at ${rel} that this worker's change cannot replace; kept the repository's directory`);
           return;
         }
-        if (isLink) {
-          await writeSymlink();
-          return;
-        }
         await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-        await writeFile();
-        return;
       }
-      await keepWalkConflict(rel, upperPath, stat, `structural conflict — the repository holds a special file at ${rel} that this worker's change cannot replace; kept it`);
+      // A file write failure (a refusal or a full disk on a working-tree path) propagates
+      // loudly instead of being reported as a clean apply.
+      await fsp.mkdir(path.dirname(dest), { recursive: true });
+      await copyAppliedFile(upperPath, dest, rel, stat);
     };
     /**
      * Walk the raw upper layer for what the change set leaves out: ignored outputs and build
@@ -6400,11 +6402,10 @@ export class OverlayWorkspace {
         if (stat === undefined) continue;
         if (stat.isCharacterDevice()) {
           // A whiteout deletes `rel`: the engine owns it when it is a change of the set,
-          // otherwise the removal is bounded by the deletion scope captured at mutation time.
+          // an ignored target is removed raw like upstream `apply_accepted_overlay`, and a
+          // tracked/change-set target stays bounded by the deletion scope captured at
+          // mutation time.
           if (changeRels.has(rel)) continue;
-          // Untracked bytecode caches are never applied to the live repository, deletions
-          // included; a tracked deletion beneath __pycache__ lands through the engine.
-          if (APPLY_WALK_IGNORED_DIRS.has(entry.name) || isBytecodeFileName(entry.name)) continue;
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
           if (candidatePaths.has(rel)) {
             conflicts.push({
@@ -6415,6 +6416,22 @@ export class OverlayWorkspace {
             });
             continue;
           }
+          const targetStat = await lstatOrUndefined(dest);
+          if (await isIgnoredWalkPath(rel, targetStat?.isDirectory() === true)) {
+            if (targetStat?.isDirectory() === true
+              && (changeAncestors.has(rel) || hasCandidateUnder(rel))) {
+              walkUnpreserved = true;
+              conflicts.push({
+                rel,
+                kind: 'structural',
+                reason: ignoredDirectoryConflictReason(rel),
+                candidates: [],
+              });
+              continue;
+            }
+            await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+            continue;
+          }
           if (await this.removeScopedEntry(rel, rel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
           continue;
         }
@@ -6423,7 +6440,6 @@ export class OverlayWorkspace {
           const targetRel = relDir.length > 0 ? `${relDir}/${whiteoutName}` : whiteoutName;
           if (targetRel.length === 0 || containsGitComponent(targetRel)) continue;
           if (changeRels.has(targetRel)) continue;
-          if (APPLY_WALK_IGNORED_DIRS.has(whiteoutName) || isBytecodeFileName(whiteoutName)) continue;
           if (this.writeEscapesRepo(targetRel, false)) { block(targetRel); continue; }
           if (candidatePaths.has(targetRel)) {
             conflicts.push({
@@ -6434,13 +6450,27 @@ export class OverlayWorkspace {
             });
             continue;
           }
+          const targetDest = path.join(this.repoRoot, targetRel);
+          const targetStat = await lstatOrUndefined(targetDest);
+          if (await isIgnoredWalkPath(targetRel, targetStat?.isDirectory() === true)) {
+            if (targetStat?.isDirectory() === true
+              && (changeAncestors.has(targetRel) || hasCandidateUnder(targetRel))) {
+              walkUnpreserved = true;
+              conflicts.push({
+                rel: targetRel,
+                kind: 'structural',
+                reason: ignoredDirectoryConflictReason(targetRel),
+                candidates: [],
+              });
+              continue;
+            }
+            await fsp.rm(targetDest, { recursive: true, force: true }).catch(() => {});
+            continue;
+          }
           if (await this.removeScopedEntry(targetRel, targetRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
           continue;
         }
         if (stat.isDirectory()) {
-          // Bytecode cache trees are skipped whole: their untracked artifacts are never
-          // applied or conflicted (tracked files inside land through the engine above).
-          if (APPLY_WALK_IGNORED_DIRS.has(entry.name)) continue;
           if (this.writeEscapesRepo(rel)) { block(rel); continue; }
           if (candidatePaths.has(rel)) {
             // A conflict candidate already stands at this name as a file: the staged
@@ -6480,36 +6510,44 @@ export class OverlayWorkspace {
               }
               continue;
             }
-            // The staged directory may replace the live entry only when that entry is still
-            // what this worker started from (`rm f && mkdir f`, recorded as that same file).
-            const record = this.baseSnapshots.get(rel);
-            if (record !== undefined) {
-              const live = destStat.isSymbolicLink()
-                ? { kind: 'symlink', link: await fsp.readlink(dest).catch(() => undefined) }
-                : destStat.isFile()
-                  ? { kind: 'file', bytes: await fsp.readFile(dest).catch(() => undefined) }
-                  : { kind: 'other' };
-              if (liveEntryChangedFromBase(record, live)) {
-                const label = (kind) => kind === 'file' ? 'a regular file'
-                  : kind === 'symlink' ? 'a symlink'
-                    : kind === 'dir' ? 'a directory'
-                      : kind === 'other' ? 'a special file' : 'absent';
-                // The staged directory is skipped, so the worker's proposed subtree never
-                // lands: keep the workspace so its upper layer remains for recovery (N24).
-                walkUnpreserved = true;
-                conflicts.push({
-                  rel,
-                  kind: 'structural',
-                  reason: record.kind === live.kind
-                    ? `structural conflict — the repository entry ${rel} changed after this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`
-                    : `structural conflict — the repository entry ${rel} is ${label(live.kind)} now but was ${label(record.kind)} when this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`,
-                  candidates: [],
-                });
-                continue;
+            if (await isIgnoredWalkPath(rel, true)) {
+              // A pure ignored directory replaces a live non-directory raw, like upstream
+              // `apply_accepted_overlay`; a tracked ancestor keeps the conflict logic above.
+              await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+              await fsp.mkdir(dest, { recursive: true }).catch(() => {});
+            } else {
+              // A non-ignored staged directory omitted from the change set (an empty
+              // `mkdir f`, say) keeps the host-concurrent-edit protection: replace the live
+              // entry only when it is still what this workspace started from.
+              const record = this.baseSnapshots.get(rel);
+              if (record !== undefined) {
+                const live = destStat.isSymbolicLink()
+                  ? { kind: 'symlink', link: await fsp.readlink(dest).catch(() => undefined) }
+                  : destStat.isFile()
+                    ? { kind: 'file', bytes: await fsp.readFile(dest).catch(() => undefined) }
+                    : { kind: 'other' };
+                if (liveEntryChangedFromBase(record, live)) {
+                  const label = (kind) => kind === 'file' ? 'a regular file'
+                    : kind === 'symlink' ? 'a symlink'
+                      : kind === 'dir' ? 'a directory'
+                        : kind === 'other' ? 'a special file' : 'absent';
+                  // The staged directory is skipped, so the worker's proposed subtree never
+                  // lands: keep the workspace so its upper layer remains for recovery.
+                  walkUnpreserved = true;
+                  conflicts.push({
+                    rel,
+                    kind: 'structural',
+                    reason: record.kind === live.kind
+                      ? `structural conflict — the repository entry ${rel} changed after this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`
+                      : `structural conflict — the repository entry ${rel} is ${label(live.kind)} now but was ${label(record.kind)} when this worker staged a directory there; kept the repository's entry and retained the workspace for recovery`,
+                    candidates: [],
+                  });
+                  continue;
+                }
               }
+              await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+              await fsp.mkdir(dest, { recursive: true }).catch(() => {});
             }
-            await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-            await fsp.mkdir(dest, { recursive: true }).catch(() => {});
           }
           // Only a directory that shadowed an existing repository directory can hide lower
           // entries when opaque (`rm -rf d && mkdir d`); opacity on a directory created where
@@ -6519,7 +6557,6 @@ export class OverlayWorkspace {
           continue;
         }
         if (changeRels.has(rel)) continue;
-        if (isBytecodeFileName(entry.name)) continue;
         if (stat.isSymbolicLink()) {
           // The link replaces its destination, so only the destination's parent matters.
           if (this.writeEscapesRepo(rel, false)) { block(rel); continue; }
@@ -6544,17 +6581,75 @@ export class OverlayWorkspace {
       const xattrOpaque = xattrCandidates.length === 0
         ? new Set()
         : await batchOverlayOpaqueDirectories(xattrCandidates);
-      for (const [rel, candidate] of opaqueUpperDirs) {
-        if (!opaqueMarkerDirs.has(rel) && !xattrOpaque.has(candidate.upperPath)) continue;
-        const { upperPath, dest } = candidate;
-        const scoped = this.deletionScopes.has(rel);
-        await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel }) => {
+      const hiddenGroups = [];
+      for (const [rel, { upperPath, dest }] of opaqueUpperDirs) {
+        if (!opaqueMarkerDirs.has(rel) && !xattrOpaque.has(upperPath)) continue;
+        const hiddenEntries = [];
+        await forEachOpaqueHiddenEntry(upperPath, dest, rel, async ({ rel: hiddenRel, lowerPath, lowerStat }) => {
+          hiddenEntries.push({
+            rel: hiddenRel,
+            lowerPath,
+            isDir: lowerStat.isDirectory() === true,
+          });
+        });
+        if (hiddenEntries.length === 0) continue;
+        hiddenGroups.push({ rel, scoped: this.deletionScopes.has(rel), hiddenEntries });
+      }
+      const hiddenDirs = new Map();
+      const hiddenToClassify = [];
+      for (const group of hiddenGroups) {
+        for (const hidden of group.hiddenEntries) {
+          hiddenDirs.set(hidden.rel, hidden.isDir);
+          if (changeRels.has(hidden.rel)) continue;
+          if (hasAlwaysIgnoredAncestor(hidden.rel)) continue;
+          const leaf = hidden.rel.split('/').pop() ?? '';
+          if (hidden.isDir && isAlwaysIgnoredDirName(leaf)) continue;
+          hiddenToClassify.push(hidden.rel);
+          if (hidden.isDir) hiddenToClassify.push(`${hidden.rel}/`);
+        }
+      }
+      const ignoredHidden = hiddenToClassify.length === 0
+        ? new Set()
+        : await ignoredRelPathsAtRoot(this.repoRoot, this.upper, hiddenToClassify, {
+          isDir: async (rel) => hiddenDirs.get(String(rel).replace(/\/+$/, '')) === true,
+        });
+      for (const group of hiddenGroups) {
+        for (const hidden of group.hiddenEntries) {
+          const hiddenRel = hidden.rel;
           // The engine already removed (or kept) every hidden entry of the change set.
-          if (changeRels.has(hiddenRel)) return;
-          if (this.writeEscapesRepo(hiddenRel, false)) { block(hiddenRel); return; }
-          if (scoped) {
-            if (await this.removeScopedEntry(rel, hiddenRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
-            return;
+          if (changeRels.has(hiddenRel) || hiddenRel === '.git') continue;
+          if (this.writeEscapesRepo(hiddenRel, false)) { block(hiddenRel); continue; }
+          const leaf = hiddenRel.split('/').pop() ?? '';
+          const ignored = hasAlwaysIgnoredAncestor(hiddenRel)
+            || (hidden.isDir && isAlwaysIgnoredDirName(leaf))
+            || ignoredHidden.has(hiddenRel)
+            || (hidden.isDir && ignoredHidden.has(`${hiddenRel}/`));
+          if (ignored) {
+            if (hidden.isDir && (changeAncestors.has(hiddenRel) || hasCandidateUnder(hiddenRel))) {
+              walkUnpreserved = true;
+              conflicts.push({
+                rel: hiddenRel,
+                kind: 'structural',
+                reason: ignoredDirectoryConflictReason(hiddenRel),
+                candidates: [],
+              });
+              continue;
+            }
+            if (candidatePaths.has(hiddenRel)) {
+              conflicts.push({
+                rel: hiddenRel,
+                kind: 'structural',
+                reason: `structural conflict — the opaque directory hid ${hiddenRel} but a conflict candidate is already written there; kept the candidate`,
+                candidates: [],
+              });
+              continue;
+            }
+            await fsp.rm(hidden.lowerPath, { recursive: true, force: true }).catch(() => {});
+            continue;
+          }
+          if (group.scoped) {
+            if (await this.removeScopedEntry(group.rel, hiddenRel, conflicts, { reportConflicts: false })) walkUnpreserved = true;
+            continue;
           }
           // Without a verified deletion scope the hidden live entry cannot be proven to
           // be the one the worker removed: keep it and report a structural conflict
@@ -6566,7 +6661,7 @@ export class OverlayWorkspace {
             reason: `structural conflict — the repository entry ${hiddenRel} was hidden by an opaque directory with no verified deletion scope; kept the repository's entry`,
             candidates: [],
           });
-        });
+        }
       }
     }
     // Nested `<subrepo>/.git` mutations were skipped above so the live nested repository's
