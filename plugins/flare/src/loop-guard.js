@@ -456,13 +456,25 @@ export class LoopGuard {
   pushReasoning(delta) {
     if (!delta) return undefined;
     const { runSubstringScan, runWordScans } = this.reasoningTracker.push(delta);
-    return detectLoop(this.reasoningTracker, true, runSubstringScan, runWordScans);
+    const detection = detectLoop(this.reasoningTracker, true, runSubstringScan, runWordScans);
+    if (detection !== undefined) {
+      // A reasoning loop keeps only the clean prefix before the repeated run, matching
+      // upstream flare-code (`detection.pre_loop_prefix`).
+      detection.cleanReasoning = detection.preLoopPrefix;
+    }
+    return detection;
   }
 
   pushText(delta) {
     if (!delta) return undefined;
     const { runSubstringScan, runWordScans } = this.textTracker.push(delta);
-    return detectLoop(this.textTracker, false, runSubstringScan, runWordScans);
+    const detection = detectLoop(this.textTracker, false, runSubstringScan, runWordScans);
+    if (detection !== undefined) {
+      // A text loop reraised as `continue_final_message` carries all reasoning emitted
+      // before the loop, not just a reasoning-local prefix (upstream lib.rs).
+      detection.cleanReasoning = this.reasoning();
+    }
+    return detection;
   }
 
   pushToolArgs(callIndex, toolName, delta) {
@@ -495,6 +507,7 @@ export class LoopGuard {
       inReasoning: false,
       reason: `consecutive ${period}-char substring repeated ${repeats} times in ${toolLabel}tool arguments`,
       preLoopPrefix: tracker.buf.slice(0, prefixIdx).trimEnd(),
+      cleanReasoning: this.reasoning(),
     };
   }
 }

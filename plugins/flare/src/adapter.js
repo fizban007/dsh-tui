@@ -6,12 +6,28 @@ import { FlareClient } from './client.js';
 const { BlockAssembler, LlmAdapter, LlmError } = await importHostDsh('@deepseek-ai/dsh-llm');
 import {
   MAIN_ALLOWED_TOOLS,
+  MIN_KEPT_REASONING_CHARS,
   allowedToolChoice,
   buildFlareWireTools,
   strictToolsEnabled,
+  supportsContinueFinalMessage,
 } from './catalog.js';
+export { MIN_KEPT_REASONING_CHARS, supportsContinueFinalMessage };
 import { LoopGuard } from './loop-guard.js';
 import { normalizeServerUrl } from './discovery.js';
+import {
+  TRUNK_REPEAT_NUDGE,
+  TRUNK_REPEAT_WARNING,
+  TrunkRepeatGuard,
+  toolCallSignatureFromBlocks,
+} from './trunk-repeat-guard.js';
+export {
+  TRUNK_REPEAT_ERROR_INFO,
+  TRUNK_REPEAT_NUDGE,
+  TRUNK_REPEAT_WARNING,
+  TrunkRepeatGuard,
+  toolCallSignatureFromBlocks,
+} from './trunk-repeat-guard.js';
 import {
   hasActiveContinuationPins,
   recordPromptTokens,
@@ -275,6 +291,20 @@ function requestInput(options) {
   ];
 }
 
+/** Stable identity of the latest user turn, so repeat state resets on a new prompt. */
+function trunkRepeatUserKey(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i];
+    if (message?.role !== 'user') continue;
+    const content = Array.isArray(message.content)
+      ? message.content
+      : [{ type: 'text', text: String(message.content ?? '') }];
+    return `${i}:${hashBlocks(content)}`;
+  }
+  return 'no-user';
+}
+
 /**
  * Validate and normalize one native answer format (`flare/set-answer-format` payload).
  *
@@ -425,6 +455,7 @@ export class FlareAdapter extends LlmAdapter {
      */
     this.capabilitiesShare = undefined;
     this.trunkSeq = 0;
+    this.trunkRepeatGuard = new TrunkRepeatGuard();
     this.trunkProgressListeners = new Set();
     this.capabilityListeners = new Set();
     /**
@@ -585,6 +616,7 @@ export class FlareAdapter extends LlmAdapter {
     const previous = this.client;
     this.client = nextClient;
     this.config = { ...this.config, baseURL };
+    this.trunkRepeatGuard?.resetAll();
     // A new generation: any capability read still in flight against the old client is
     // stale and must not repopulate the cache or re-emit for this server.
     this.endpointGen += 1;
@@ -819,6 +851,28 @@ export class FlareAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * Consume a pending repeated-tool-call denial nudge for a DSH `tools/pre-execute`
+   * execution. Returns the nudge reason when this call was part of a third consecutive
+   * identical trunk round, otherwise undefined.
+   */
+  consumeTrunkRepeatNudge(exec) {
+    try {
+      return this.trunkRepeatGuard?.consumeNudge(exec);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Clear cross-round repeat state for one session (or the stateless key). */
+  resetTrunkRepeatState(sessionId) {
+    try {
+      this.trunkRepeatGuard?.reset(typeof sessionId === 'string' ? sessionId : '');
+    } catch {
+      /* resetting repeat state is best effort */
+    }
+  }
+
   async *generate(options) {
     // Count the streaming turn for the whole generator lifetime (including when the
     // consumer closes early): `setBaseURL` refuses while a turn is active.
@@ -915,21 +969,52 @@ export class FlareAdapter extends LlmAdapter {
             );
           }
           loopBreaks += 1;
-          turn = {
-            ...baseTurn,
-            delta: [
-              ...baseTurn.delta,
-              {
-                role: ROLE.user,
-                parts: [{ text: 'You entered a repetition loop. Stop repeating and give a concise direct action or final answer.' }],
-              },
-            ],
-            requireExactPrefix: false,
-            // `continue_final_message` recovery resumes a previous final message, which a
-            // constrained answer cannot do (flare-code suppresses it whenever an answer
-            // format is active): the recovery delta above is the only nudge.
-            ...(activeFormat === undefined ? {} : { continueFinalMessage: '' }),
-          };
+          const cleanReasoning = typeof error.detection?.cleanReasoning === 'string'
+            ? error.detection.cleanReasoning
+            : (typeof error.detection?.preLoopPrefix === 'string' ? error.detection.preLoopPrefix : '');
+          const keptChars = Array.from(cleanReasoning).length;
+          const useContinue = activeFormat === undefined
+            && supportsContinueFinalMessage(capabilities, {
+              strictTools: strictToolsEnabled(capabilities),
+            })
+            && keptChars >= MIN_KEPT_REASONING_CHARS;
+          this.emitTrunkProgress({
+            ...(progressSessionId === undefined ? {} : { sessionId: progressSessionId }),
+            ...(attemptId === undefined ? {} : { attemptId }),
+            type: 'loop-broken',
+            reason: typeof error.detection?.reason === 'string' ? error.detection.reason : '',
+            keptReasoningChars: useContinue ? keptChars : 0,
+          });
+          if (useContinue) {
+            // Carry the clean pre-loop reasoning as an assistant delta and resume the
+            // server's final message with `continue_final_message = "content"`.
+            turn = {
+              ...baseTurn,
+              delta: [
+                ...baseTurn.delta,
+                { role: ROLE.assistant, parts: [{ reasoning: cleanReasoning }] },
+              ],
+              requireExactPrefix: false,
+              continueFinalMessage: 'content',
+              keptBreakReasoning: cleanReasoning,
+            };
+          } else {
+            turn = {
+              ...baseTurn,
+              delta: [
+                ...baseTurn.delta,
+                {
+                  role: ROLE.user,
+                  parts: [{ text: 'You entered a repetition loop. Stop repeating and give a concise direct action or final answer.' }],
+                },
+              ],
+              requireExactPrefix: false,
+              // `continue_final_message` recovery resumes a previous final message, which a
+              // constrained answer cannot do (flare-code suppresses it whenever an answer
+              // format is active): the recovery delta above is the only nudge.
+              ...(activeFormat === undefined ? {} : { continueFinalMessage: '' }),
+            };
+          }
           continue;
         }
         const rebuildable = error?.rebuildable === true
@@ -1112,6 +1197,9 @@ export class FlareAdapter extends LlmAdapter {
       parallel_tool_calls: true,
       require_exact_prefix: turn.requireExactPrefix,
     };
+    if (typeof turn.continueFinalMessage === 'string') {
+      start.continue_final_message = turn.continueFinalMessage;
+    }
     if (this.fixedCatalog) {
       const catalogNames = new Set(mappedTools.map(tool => tool.name));
       const offered = options.tools === undefined
@@ -1148,7 +1236,7 @@ export class FlareAdapter extends LlmAdapter {
     const clientBaseURL = this.client.baseURL;
 
     /** Stream one StartTurn into chunks plus its assembled blocks (usage/finish come later). */
-    const collectTurn = async (turnStart) => {
+    const collectTurn = async (turnStart, keptReasoning = undefined) => {
       const assembler = new BlockAssembler();
       const out = [];
       const emit = (chunk) => {
@@ -1156,6 +1244,9 @@ export class FlareAdapter extends LlmAdapter {
         out.push(chunk);
         return chunk;
       };
+      const kept = typeof keptReasoning === 'string' && keptReasoning.length > 0
+        ? keptReasoning
+        : undefined;
       let nextIndex = 0;
       let text;
       let reasoning;
@@ -1165,8 +1256,12 @@ export class FlareAdapter extends LlmAdapter {
         if (event.reasoning_delta) {
           if (reasoning === undefined) {
             const index = nextIndex++;
-            reasoning = { index, text: '' };
+            const prefix = kept !== undefined ? `${kept}\n` : '';
+            reasoning = { index, text: prefix };
             emit({ type: 'block-start', index, blockType: 'reasoning' });
+            if (prefix.length > 0) {
+              emit({ type: 'reasoning-delta', index, text: prefix });
+            }
           }
           reasoning.text += event.reasoning_delta.text;
           const detection = loopGuard.pushReasoning(event.reasoning_delta.text);
@@ -1212,6 +1307,12 @@ export class FlareAdapter extends LlmAdapter {
         }
       }
       if (completed === undefined) throw new LlmError('Flare turn ended without completion', 'STREAM_CLOSED');
+      if (reasoning === undefined && kept !== undefined) {
+        const index = nextIndex++;
+        reasoning = { index, text: kept };
+        emit({ type: 'block-start', index, blockType: 'reasoning' });
+        emit({ type: 'reasoning-delta', index, text: kept });
+      }
       if (reasoning !== undefined) {
         emit({
           type: 'block-end',
@@ -1238,7 +1339,7 @@ export class FlareAdapter extends LlmAdapter {
     };
 
     /** The usage and finish chunks for one completed turn, with its persisted replay state. */
-    const finalChunks = (collected, outputTokensOverride) => {
+    const finalChunks = (collected, outputTokensOverride, { allowReplay = true } = {}) => {
       const { out, blocks, completed } = collected;
       const promptTokens = Number(completed.prompt_tokens ?? 0);
       const reusedTokens = Number(completed.reused_tokens ?? 0);
@@ -1254,7 +1355,7 @@ export class FlareAdapter extends LlmAdapter {
       // A failed or aborted turn never becomes the session's trunk leaf or replay anchor: the
       // next turn must not fork from a continuation whose answer was cut off by an error
       // (v0.6.4 M12).
-      const reusable = persistent && reason.kind !== 'error' && reason.kind !== 'aborted';
+      const reusable = allowReplay && persistent && reason.kind !== 'error' && reason.kind !== 'aborted';
       if (reusable && continuationId.length > 0 && typeof options.sessionId === 'string') {
         recordTrunkLeaf(options.sessionId, continuationId);
       }
@@ -1282,7 +1383,52 @@ export class FlareAdapter extends LlmAdapter {
       ];
     };
 
-    const first = await collectTurn(start);
+    const keptBreakReasoning = typeof turn.keptBreakReasoning === 'string' && turn.keptBreakReasoning.length > 0
+      ? turn.keptBreakReasoning
+      : undefined;
+    const first = await collectTurn(start, keptBreakReasoning);
+    if (options?.purpose === undefined) {
+      const repeatCalls = first.blocks
+        .filter(block => block.type === 'tool-call')
+        .map(block => ({ id: block.id, name: block.name, arguments: block.arguments }));
+      const repeatSessionKey = typeof options?.sessionId === 'string' ? options.sessionId : '';
+      const verdict = this.trunkRepeatGuard.observe({
+        sessionKey: repeatSessionKey,
+        userKey: trunkRepeatUserKey(options?.messages),
+        signature: toolCallSignatureFromBlocks(first.blocks),
+        historyMessages: Array.isArray(options?.messages) ? options.messages : [],
+      });
+      if (verdict.action === 'nudge') {
+        const instruction = activeFormat === undefined ? undefined : answerFormatInstruction(activeFormat);
+        const nudge = typeof instruction === 'string' && instruction.length > 0
+          ? `${TRUNK_REPEAT_NUDGE}\n${instruction}`
+          : TRUNK_REPEAT_NUDGE;
+        this.trunkRepeatGuard.setNudge(repeatSessionKey, repeatCalls, nudge);
+      } else if (verdict.action === 'terminate') {
+        try {
+          this.ctx?.logger?.warn?.(TRUNK_REPEAT_WARNING);
+        } catch {
+          /* a logging failure never changes the stop outcome */
+        }
+        this.emitTrunkProgress({
+          ...(previewSessionId === undefined ? {} : { sessionId: previewSessionId }),
+          ...(attemptId === undefined ? {} : { attemptId }),
+          type: 'warning',
+          message: TRUNK_REPEAT_WARNING,
+        });
+        const synthetic = {
+          out: [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text: TRUNK_REPEAT_WARNING },
+            { type: 'block-end', index: 0, block: { type: 'text', text: TRUNK_REPEAT_WARNING } },
+          ],
+          blocks: [{ type: 'text', text: TRUNK_REPEAT_WARNING }],
+          completed: { ...first.completed, finish_reason: 'stop' },
+        };
+        for (const chunk of finalChunks(synthetic, undefined, { allowReplay: false })) yield chunk;
+        return;
+      }
+    }
     const firstHasCalls = first.blocks.some(block => block.type === 'tool-call');
     const firstReason = finishReason(first.completed.finish_reason, firstHasCalls);
     // Only a clean `stop` draft is an answer to constrain (v0.6.4 M10): a draft the token
@@ -1488,6 +1634,7 @@ export class FlareAdapter extends LlmAdapter {
     this.capabilitiesPromise = undefined;
     this.capabilitiesShare = undefined;
     share?.controller.abort();
+    this.trunkRepeatGuard?.resetAll();
     this.client.close();
   }
 }

@@ -15,6 +15,11 @@ const PROTO_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..',
  * `GetCapabilities`/tool-call payloads a Flare server may legally send.
  */
 export const MAX_GRPC_MESSAGE_BYTES = 32 * 1024 * 1024;
+/**
+ * Upper bound on how long a graceful `CancelTurn` write/drain may delay closing a
+ * turn stream before `call.cancel()` forces the RPC closed (upstream waits 50 ms).
+ */
+export const CANCEL_TURN_DRAIN_MS = 50;
 
 /**
  * The generated `ContinuationService` constructor, built on first use.
@@ -397,7 +402,10 @@ export class FlareClient {
   /**
    * Start one turn on a new bidirectional stream. The stream stays open after
    * `TurnCompleted`, so the consumer must stop at the terminal event; this
-   * generator cancels the RPC on exit.
+   * generator cancels the RPC on exit. When the turn aborts or stops early
+   * before a terminal server event (including a consumer-side loop-break throw),
+   * it first sends `SessionClientEvent.cancel` (`{ cancel: {} }`) over the stream
+   * and drains boundedly before forcing `call.cancel()`.
    */
   async *sessionTurn(start, signal) {
     if (signal?.aborted) throw new LlmError('Flare turn was aborted', 'ABORTED');
@@ -408,6 +416,77 @@ export class FlareClient {
     const waiters = [];
     let settled = false;
     let failure;
+    let terminalEvent = false;
+    let streamClosed = false;
+    let finishSignalResolve;
+    const finishSignal = new Promise((resolve) => { finishSignalResolve = resolve; });
+    let cancelTurnPromise;
+    /**
+     * Send the proto `CancelTurn` event once, then close the request side and wait a
+     * short bounded interval for the server to finish before forcing the RPC closed.
+     * Guarded against ended/destroyed/errored streams and non-callback fake stubs.
+     */
+    const requestCancelTurn = () => {
+      if (cancelTurnPromise !== undefined) return cancelTurnPromise;
+      cancelTurnPromise = new Promise((resolve) => {
+        const deadline = Date.now() + CANCEL_TURN_DRAIN_MS;
+        const remaining = () => Math.max(0, deadline - Date.now());
+        const afterWrite = () => {
+          if (!streamClosed && call.writableEnded !== true && call.destroyed !== true
+            && typeof call.end === 'function') {
+            try { call.end(); } catch { /* stream already closing */ }
+          }
+          let finished = false;
+          let timer;
+          const finishDrain = () => {
+            if (finished) return;
+            finished = true;
+            if (timer !== undefined) clearTimeout(timer);
+            if (typeof call.removeListener === 'function') {
+              call.removeListener('end', finishDrain);
+              call.removeListener('error', finishDrain);
+              call.removeListener('status', finishDrain);
+            }
+            resolve(undefined);
+          };
+          timer = setTimeout(finishDrain, remaining());
+          if (typeof call.once === 'function') {
+            call.once('end', finishDrain);
+            call.once('error', finishDrain);
+            call.once('status', finishDrain);
+          }
+          if (streamClosed) finishDrain();
+        };
+        try {
+          if (streamClosed || call.writableEnded === true || call.destroyed === true
+            || typeof call.write !== 'function') {
+            afterWrite();
+            return;
+          }
+          let writeDone = false;
+          let writeTimer;
+          const afterWriteOnce = () => {
+            if (writeDone) return;
+            writeDone = true;
+            if (writeTimer !== undefined) clearTimeout(writeTimer);
+            afterWrite();
+          };
+          writeTimer = setTimeout(afterWriteOnce, remaining());
+          try {
+            call.write({ cancel: {} }, afterWriteOnce);
+          } catch {
+            afterWriteOnce();
+          }
+        } catch {
+          afterWrite();
+        }
+      }).then(() => {
+        // Forced close fallback: releases an unresponsive stream and settles any
+        // pending StartTurn write callback.
+        try { call.cancel(); } catch {}
+      });
+      return cancelTurnPromise;
+    };
     const offer = (event) => {
       if (settled) return;
       if (waiters.length > 0) waiters.shift().resolve({ value: event, done: false });
@@ -417,10 +496,12 @@ export class FlareClient {
       if (settled) return;
       settled = true;
       if (error !== undefined) failure = error;
+      finishSignalResolve?.(undefined);
       while (waiters.length > 0) waiters.shift().resolve({ done: true });
     };
     const onData = (event) => {
       if (event.completed || event.error) {
+        terminalEvent = true;
         offer(event);
         finish();
       } else {
@@ -428,13 +509,17 @@ export class FlareClient {
       }
     };
     const onError = (error) => {
+      streamClosed = true;
       if (!settled) finish(transportError(error, 'Flare session'));
     };
-    const onEnd = () => finish();
+    const onEnd = () => {
+      streamClosed = true;
+      finish();
+    };
     const onAbort = () => {
       if (settled) return;
       finish(new LlmError('Flare turn was aborted', 'ABORTED'));
-      try { call.cancel(); } catch {}
+      void requestCancelTurn();
     };
     call.on('data', onData);
     call.on('error', onError);
@@ -446,12 +531,19 @@ export class FlareClient {
       return new Promise((resolve) => waiters.push({ resolve }));
     };
     try {
-      await new Promise((resolve, reject) => {
+      const startWrite = new Promise((resolve, reject) => {
         call.write({ start }, (error) => {
           if (error) reject(transportError(error, 'Flare StartTurn'));
           else resolve(undefined);
         });
       });
+      startWrite.catch(() => {});
+      await Promise.race([
+        startWrite,
+        finishSignal.then(() => {
+          if (failure !== undefined) throw failure;
+        }),
+      ]);
       while (true) {
         const item = await next();
         if (item.done) {
@@ -471,7 +563,11 @@ export class FlareClient {
       // Keep a listener attached until the call is discarded so the terminal
       // error cannot become an uncaught EventEmitter 'error'.
       call.on('error', () => {});
-      try { call.cancel(); } catch {}
+      if (!terminalEvent) {
+        await requestCancelTurn();
+      } else {
+        try { call.cancel(); } catch {}
+      }
     }
   }
 

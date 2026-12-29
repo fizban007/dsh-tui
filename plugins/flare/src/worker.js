@@ -3,12 +3,15 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   MAX_FORK_PROMPT_CHARS,
+  MIN_KEPT_REASONING_CHARS,
   allowedToolChoice,
   modifyAllowedTools,
   parseWorkerReturnJson,
   scoutAllowedTools,
   strictToolsEnabled,
+  supportsContinueFinalMessage,
 } from './catalog.js';
+export { MIN_KEPT_REASONING_CHARS, supportsContinueFinalMessage };
 import {
   OverlayWorkspace,
   SHELL_FLUSH_CHUNK_BYTES,
@@ -1296,6 +1299,8 @@ export async function runWorker({
   let loopBreaksUsed = 0;
   let roundLimitNudgeSent = false;
   let loopBreakBaseLen;
+  /** Set after a loop break that carries clean reasoning into the next round only. */
+  let continueFinalMessage = '';
   let currentContIsAppend = false;
   /**
    * Per-round tool cancellation, separate from the outer full-worker `signal`. A staged Esc
@@ -1556,6 +1561,7 @@ export async function runWorker({
       currentRound = round + 1;
       const requireExactPrefix = loopBreaksUsed === 0
         && emptyToolRetries === 0
+        && continueFinalMessage.length === 0
         && (!currentContIsAppend || deltaMessages.length === 0)
         && (!isFirstRound || allTurnCalls.length > 0);
       const start = {
@@ -1572,10 +1578,19 @@ export async function runWorker({
       if (strictToolsEnabled(capabilities)) {
         start.tool_choice = allowedToolChoice(allowedTools, true);
       }
+      if (continueFinalMessage.length > 0) {
+        start.continue_final_message = continueFinalMessage;
+      }
       const loopGuard = new LoopGuard();
       let done;
       try {
-        done = await streamWorkerTurn(client, start, signal, loopGuard, emitReasoning);
+        try {
+          done = await streamWorkerTurn(client, start, signal, loopGuard, emitReasoning);
+        } finally {
+          // `continue_final_message` applies to exactly one stream attempt; a later
+          // loop break or retry must set it again explicitly.
+          continueFinalMessage = '';
+        }
       } catch (error) {
         if (error instanceof WorkerLoopDetected) {
           // `detection.reason` says what looped (a `finish` JSON summary, a `shell`
@@ -1584,19 +1599,35 @@ export async function runWorker({
           const detectionReason = typeof error.detection?.reason === 'string' ? error.detection.reason.trim() : '';
           if (loopBreaksUsed < MAX_LOOP_BREAKS_PER_WORKER) {
             loopBreaksUsed += 1;
+            const cleanReasoning = typeof error.detection?.cleanReasoning === 'string'
+              ? error.detection.cleanReasoning
+              : (typeof error.detection?.preLoopPrefix === 'string' ? error.detection.preLoopPrefix : '');
+            const keptChars = Array.from(cleanReasoning).length;
+            const useContinue = supportsContinueFinalMessage(capabilities, {
+              strictTools: strictToolsEnabled(capabilities),
+            }) && keptChars >= MIN_KEPT_REASONING_CHARS;
             emitProgress({
               phase: 'nudge',
               round: round + 1,
               message: nudgeText(detectionReason.length > 0
                 ? `repetition loop (${detectionReason}) — restarting worker`
                 : 'repetition loop — restarting worker'),
+              keptReasoningChars: useContinue ? keptChars : 0,
             });
             if (loopBreakBaseLen === undefined) loopBreakBaseLen = deltaMessages.length;
             else deltaMessages = deltaMessages.slice(0, loopBreakBaseLen);
-            deltaMessages.push(textMessage(
-              'user',
-              'You entered a repetition loop. Stop repeating and invoke the next workspace tool or call `finish(success, summary, pins)`.',
-            ));
+            if (useContinue) {
+              deltaMessages.push({
+                role: ROLE.assistant,
+                parts: [{ reasoning: cleanReasoning }],
+              });
+              continueFinalMessage = 'content';
+            } else {
+              deltaMessages.push(textMessage(
+                'user',
+                'You entered a repetition loop. Stop repeating and invoke the next workspace tool or call `finish(success, summary, pins)`.',
+              ));
+            }
             continue;
           }
           loopDetected = true;

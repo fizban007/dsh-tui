@@ -35,6 +35,36 @@ export function strictToolsEnabled(capabilities) {
 }
 
 /**
+ * Minimum kept clean-reasoning length (Unicode code points) before a loop break uses
+ * `continue_final_message` instead of the fallback user nudge. Matches upstream
+ * flare-code's `MIN_KEPT_REASONING_CHARS`.
+ */
+export const MIN_KEPT_REASONING_CHARS = 64;
+
+/**
+ * Whether a loop break may resume the final assistant reasoning with
+ * `continue_final_message = "content"`. Mirrors upstream flare-code's
+ * `supports_continue_final_message`: disabled under strict tools (which use a grammar),
+ * for the DeepSeek `dsml` tool parser, or when capabilities explicitly say no.
+ *
+ * @param {any} capabilities wire capabilities (or a host-side capability snapshot)
+ * @param {{ strictTools?: boolean }} [options]
+ * @returns {boolean}
+ */
+export function supportsContinueFinalMessage(capabilities, options = undefined) {
+  if (capabilities?.supportsContinueFinalMessage === false
+    || capabilities?.supports_continue_final_message === false) {
+    return false;
+  }
+  const strictTools = options?.strictTools ?? strictToolsEnabled(capabilities);
+  if (strictTools) return false;
+  if (capabilities?.tool_parser_kind === 'dsml' || capabilities?.toolParserKind === 'dsml') {
+    return false;
+  }
+  return true;
+}
+
+/**
  * The per-turn tool restriction under strict tools. `allowedTools` may be empty: the field
  * is a possibly-empty subset of the continuation's declared tools, and an empty subset is
  * what stops a turn from calling anything in the shared wire catalog (review F14).

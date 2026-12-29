@@ -745,3 +745,209 @@ test('noAuth suppresses both a literal key and the apiKeyEnv environment fallbac
     else process.env.FLARE_API_KEY = previous;
   }
 });
+
+/** Fake bidirectional session stream used by the CancelTurn tests. */
+class FakeSessionCall extends EventEmitter {
+  constructor({ cancelWriteCallback = true, autoEndOnCancel = true } = {}) {
+    super();
+    this.cancelWriteCallback = cancelWriteCallback;
+    this.autoEndOnCancel = autoEndOnCancel;
+    this.writes = [];
+    this.ended = false;
+    this.cancelled = false;
+    this.destroyed = false;
+    this.writableEnded = false;
+  }
+
+  write(payload, callback) {
+    this.writes.push(payload);
+    if (payload?.start !== undefined) {
+      setImmediate(() => { callback?.(null); });
+      return true;
+    }
+    if (payload?.cancel !== undefined) {
+      if (this.cancelWriteCallback) {
+        setImmediate(() => {
+          callback?.(null);
+          if (this.autoEndOnCancel) this.end();
+        });
+      } else if (this.autoEndOnCancel) {
+        setImmediate(() => { this.end(); });
+      }
+      return true;
+    }
+    setImmediate(() => { callback?.(null); });
+    return true;
+  }
+
+  end() {
+    if (this.writableEnded) return;
+    this.writableEnded = true;
+    this.ended = true;
+    setImmediate(() => { this.emit('end'); });
+  }
+
+  cancel() {
+    if (this.cancelled) return;
+    this.cancelled = true;
+    const error = Object.assign(new Error('Cancelled'), { code: 1 });
+    setImmediate(() => { this.emit('error', error); });
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for condition');
+    await new Promise(resolve => { setTimeout(resolve, 5); });
+  }
+}
+
+test('sessionTurn sends CancelTurn when aborted while awaiting the server', async () => {
+  const call = new FakeSessionCall();
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = { session() { return call; }, close() {} };
+  const controller = new AbortController();
+  const turn = client.sessionTurn({ parent_continuation_id: 'cont-1' }, controller.signal);
+  const pending = turn.next();
+  await waitFor(() => call.writes.length === 1);
+  controller.abort();
+  const rejection = await pending.then(() => undefined, error => error);
+  assert.ok(rejection instanceof Error);
+  assert.equal(rejection.code, 'ABORTED');
+  assert.deepEqual(call.writes, [
+    { start: { parent_continuation_id: 'cont-1' } },
+    { cancel: {} },
+  ]);
+  assert.equal(call.ended, true, 'the request side was half-closed after CancelTurn');
+  assert.equal(call.cancelled, true, 'the RPC was forced closed after the bounded drain');
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
+
+test('sessionTurn sends CancelTurn when the consumer stops early (loop break)', async () => {
+  const call = new FakeSessionCall();
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = { session() { return call; }, close() {} };
+  const turn = client.sessionTurn({ parent_continuation_id: 'cont-early' });
+  setImmediate(() => { call.emit('data', { text_delta: { text: 'first' } }); });
+  const first = await turn.next();
+  assert.deepEqual(first.value, { text_delta: { text: 'first' } });
+  await turn.return();
+  assert.deepEqual(call.writes, [
+    { start: { parent_continuation_id: 'cont-early' } },
+    { cancel: {} },
+  ]);
+  assert.equal(call.ended, true);
+  assert.equal(call.cancelled, true);
+});
+
+test('sessionTurn completes normally without sending CancelTurn after TurnCompleted', async () => {
+  const call = new FakeSessionCall();
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = { session() { return call; }, close() {} };
+  const turn = client.sessionTurn({ parent_continuation_id: 'cont-done' });
+  const completed = {
+    completed: { continuation: { continuation_id: 'cont-2' }, finish_reason: 'stop' },
+  };
+  setImmediate(() => {
+    call.emit('data', { text_delta: { text: 'answer' } });
+    call.emit('data', completed);
+  });
+  const seen = [];
+  for await (const event of turn) seen.push(event);
+  assert.deepEqual(seen, [{ text_delta: { text: 'answer' } }, completed]);
+  assert.equal(call.writes.some(payload => payload?.cancel !== undefined), false,
+    'a normal completed turn must not send a CancelTurn frame');
+  assert.equal(call.cancelled, true);
+});
+
+test('sessionTurn bounds the CancelTurn drain when the server never answers', { timeout: 5000 }, async () => {
+  const call = new FakeSessionCall({ cancelWriteCallback: false, autoEndOnCancel: false });
+  const client = new FlareClient({ baseURL: 'http://127.0.0.1:8001' });
+  client.client = { session() { return call; }, close() {} };
+  const turn = client.sessionTurn({ parent_continuation_id: 'cont-stuck' });
+  setImmediate(() => { call.emit('data', { text_delta: { text: 'first' } }); });
+  await turn.next();
+  const started = Date.now();
+  await turn.return();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 30 && elapsed < 400, `bounded drain should finish near 50ms, took ${elapsed}ms`);
+  assert.equal(call.writes.at(-1)?.cancel !== undefined, true);
+  assert.equal(call.cancelled, true, 'unresponsive stream was force-cancelled after the deadline');
+});
+
+test('real loopback gRPC session sends CancelTurn on abort and early exit, not on completion', { timeout: 10_000 }, async () => {
+  const frames = [];
+  let mode = 'abort';
+  let cancelSeen;
+  const server = await startContinuationServer({
+    session(call) {
+      call.on('data', (event) => {
+        frames.push(event);
+        if (mode === 'abort' || mode === 'early') {
+          if (mode === 'early' && event.start !== undefined) {
+            call.write({ text_delta: { text: 'first' } });
+          }
+          if (event.cancel !== undefined) {
+            cancelSeen?.resolve();
+            call.end();
+          }
+          return;
+        }
+        if (event.start !== undefined) {
+          call.write({ text_delta: { text: 'answer' } });
+          call.write({
+            completed: {
+              continuation: { continuation_id: 'cont-loopback' },
+              finish_reason: 'stop',
+            },
+          });
+          call.end();
+        }
+      });
+      call.on('error', () => {});
+    },
+  });
+  const client = new FlareClient({ baseURL: server.url, timeoutMs: 5000 });
+  try {
+    // 1. Abort while the server is waiting for more input.
+    cancelSeen = Promise.withResolvers();
+    mode = 'abort';
+    const controller = new AbortController();
+    const aborted = client.sessionTurn({ parent_continuation_id: 'cont-abort' }, controller.signal).next();
+    await waitFor(() => frames.some(frame => frame.start?.parent_continuation_id === 'cont-abort'));
+    controller.abort();
+    const rejection = await aborted.then(() => undefined, error => error);
+    assert.equal(rejection?.code, 'ABORTED');
+    await cancelSeen.promise;
+    assert.ok(frames.some(frame => frame.cancel !== undefined && frame.start === undefined),
+      'server observed a CancelTurn frame after abort');
+
+    // 2. Consumer exits early (loop-break throw path).
+    cancelSeen = Promise.withResolvers();
+    mode = 'early';
+    const turn = client.sessionTurn({ parent_continuation_id: 'cont-early' });
+    const first = await turn.next();
+    assert.equal(first.value.text_delta?.text, 'first');
+    await turn.return();
+    await cancelSeen.promise;
+    assert.ok(frames.some(frame => frame.start?.parent_continuation_id === 'cont-early'));
+    assert.ok(frames.filter(frame => frame.cancel !== undefined).length >= 2);
+
+    // 3. Normal terminal completion: no CancelTurn frame.
+    mode = 'complete';
+    const beforeComplete = frames.length;
+    const seen = [];
+    for await (const event of client.sessionTurn({ parent_continuation_id: 'cont-normal' })) {
+      seen.push(event);
+    }
+    assert.ok(seen.some(event => event.completed !== undefined));
+    const normalFrames = frames.slice(beforeComplete);
+    assert.ok(normalFrames.some(frame => frame.start?.parent_continuation_id === 'cont-normal'));
+    assert.equal(normalFrames.some(frame => frame.cancel !== undefined), false,
+      'normal completion must not send CancelTurn');
+  } finally {
+    client.close();
+    await server.close();
+  }
+});

@@ -30,6 +30,7 @@ import {
   revokeSessionUnsafe,
 } from './src/state.js';
 import { appendWorkerRecord, createWorkerRecorder } from './src/worker-log.js';
+import { TRUNK_REPEAT_ERROR_INFO } from './src/trunk-repeat-guard.js';
 
 export const name = 'flare-agent';
 export const inject = ['flare', 'tools', 'systemPrompt'];
@@ -706,6 +707,13 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.id;
     if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    if (event?.type === 'turn/end' || event?.type === 'user/message') {
+      try {
+        ctx.get('flare')?.adapter?.resetTrunkRepeatState?.(sessionId);
+      } catch {
+        /* repeat-guard reset is best effort */
+      }
+    }
     // Returning the session's approval policy to `ask` revokes an `Allow for session`
     // (`+unsafe`) bypass so flagged worker actions are screened again. Listening to the
     // durable knob event works uniformly for `/permission`, `session/set-permission` and
@@ -830,6 +838,17 @@ export function apply(ctx, config) {
   // sent, so a main-thread model can ask for a worker-only tool: DSH would fail that call
   // as an unknown tool, where flare-code answers with a guiding recoverable error instead.
   ctx.on('tools/pre-execute', async (exec, next) => {
+    // A third consecutive identical trunk round is denied before policy, approval or the
+    // tool body runs: the model receives the repeated-tool-call nudge as an error result.
+    let repeatNudge;
+    try {
+      repeatNudge = ctx.get('flare')?.adapter?.consumeTrunkRepeatNudge?.(exec);
+    } catch {
+      repeatNudge = undefined;
+    }
+    if (typeof repeatNudge === 'string' && repeatNudge.length > 0) {
+      return { kind: 'deny', reason: repeatNudge, info: TRUNK_REPEAT_ERROR_INFO };
+    }
     // A definition DSH resolved (a host tool that happens to share the name, e.g. tool-fs's
     // `read`) dispatches normally; only a name DSH cannot dispatch gets the guiding refusal.
     if (exec?.definition !== undefined) return next();
