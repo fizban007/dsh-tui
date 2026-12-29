@@ -80,6 +80,10 @@ export const MAX_IMAGE_PIN_TOTAL_BYTES = 16 * 1024 * 1024;
 export const MAX_TEXT_PINS = 16;
 export const MAX_TEXT_PIN_FILE_BYTES = 128 * 1024;
 export const MAX_TEXT_PIN_TOTAL_BYTES = 512 * 1024;
+/** Context lines kept on either side of a conflict marker block in auto conflict pins. */
+export const CONFLICT_PIN_CONTEXT_LINES = 5;
+/** Binary probe window matching upstream `BINARY_PROBE_BYTES` (8 KiB). */
+const BINARY_PROBE_BYTES = 8 * 1024;
 
 /**
  * The last `maxChars` Unicode code points of `text` — the trailing window the expanded
@@ -426,19 +430,34 @@ function conflictPathsOf(conflicts) {
  * (a blocked symlink escape, say), and the section says which. Empty when the change
  * applied cleanly (or the worker was not batched).
  */
-export function formatConflictsBlock(conflicts) {
+export function formatConflictsBlock(conflicts, conflictPins = []) {
   if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
   const lines = conflicts.map((conflict) => {
     const candidates = Array.isArray(conflict?.candidates) && conflict.candidates.length > 0
       ? `; candidates: ${conflict.candidates.join(', ')}`
       : '';
-    return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates}`;
+    const spans = formatConflictSpans(conflict);
+    return `- ${conflict?.rel ?? '?'}${spans} — ${conflict?.reason ?? 'conflict'}${candidates}`;
   });
   const merged = conflicts.some(conflict => conflict?.owner !== undefined && conflict?.owner !== null);
   const header = merged
     ? `\n\nConflicts (${conflicts.length}) — this worker's change was merged with sibling modify workers and did not apply cleanly:`
     : `\n\nConflicts (${conflicts.length}) — this worker's change could not be applied to the repository:`;
-  return `${header}\n${lines.join('\n')}`;
+  const pins = formatPinsBlock(Array.isArray(conflictPins) ? conflictPins : [], 0);
+  return `${header}\n${lines.join('\n')}${pins}`;
+}
+
+/** Inline ` (L10-L18, L40-L46)` line spans for a conflict that wrote markers. */
+function formatConflictSpans(conflict) {
+  const spans = Array.isArray(conflict?.conflictSpans) ? conflict.conflictSpans : [];
+  const formatted = [];
+  for (const span of spans) {
+    const start = Number(span?.startLine);
+    const end = Number(span?.endLine);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) continue;
+    formatted.push(`L${start}-L${end}`);
+  }
+  return formatted.length > 0 ? ` (${formatted.join(', ')})` : '';
 }
 
 /**
@@ -446,15 +465,16 @@ export function formatConflictsBlock(conflicts) {
  * merge cleanly. This worker's own change applied, so the result stays
  * `success: true` — the owning worker is named instead of blaming this one.
  */
-export function formatSiblingConflictsBlock(conflicts) {
+export function formatSiblingConflictsBlock(conflicts, conflictPins = []) {
   if (!Array.isArray(conflicts) || conflicts.length === 0) return '';
   const lines = conflicts.map((conflict) => {
     const candidates = Array.isArray(conflict?.candidates) && conflict.candidates.length > 0
       ? `; candidates: ${conflict.candidates.join(', ')}`
       : '';
-    return `- ${conflict?.rel ?? '?'} — ${conflict?.reason ?? 'conflict'}${candidates} (owner: ${ownerLabel(conflict?.owner)})`;
+    return `- ${conflict?.rel ?? '?'}${formatConflictSpans(conflict)} — ${conflict?.reason ?? 'conflict'}${candidates} (owner: ${ownerLabel(conflict?.owner)})`;
   });
-  return `\n\nSibling conflicts (${conflicts.length}) — other modify workers in this batch did not merge cleanly (this worker's own change applied):\n${lines.join('\n')}`;
+  const pins = formatPinsBlock(Array.isArray(conflictPins) ? conflictPins : [], 0);
+  return `\n\nSibling conflicts (${conflicts.length}) — other modify workers in this batch did not merge cleanly (this worker's own change applied):\n${lines.join('\n')}${pins}`;
 }
 
 /**
@@ -602,11 +622,24 @@ export async function hydratePins(repoRoot, requested, options = {}) {
         dropped += 1;
         continue;
       }
+      // Binary/NUL content is rejected cleanly instead of decoding into garbled UTF-8 text
+      // (upstream flare-code probes the first 8 KiB for NUL, then requires valid UTF-8).
+      const probe = read.bytes.subarray(0, Math.min(read.bytes.length, BINARY_PROBE_BYTES));
+      if (probe.includes(0) || !Buffer.from(read.bytes.toString('utf8'), 'utf8').equals(read.bytes)) {
+        dropped += 1;
+        continue;
+      }
       const lines = read.bytes.toString('utf8').split(/\r?\n/);
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
       const start = Math.max(1, Number(pin.start_line));
-      const end = Math.min(lines.length, Number(pin.end_line));
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+      if (lines.length === 0 || !Number.isSafeInteger(start) || start > lines.length) {
+        dropped += 1;
+        continue;
+      }
+      // Clamp the requested end to the file: a pin spanning past EOF lands on the last
+      // line (and an end below start includes at least the start line), matching upstream.
+      const end = Math.min(lines.length, Math.max(start, Number(pin.end_line)));
+      if (!Number.isSafeInteger(end) || end < start) {
         dropped += 1;
         continue;
       }
@@ -615,12 +648,61 @@ export async function hydratePins(repoRoot, requested, options = {}) {
         snippet += `L${lineNo}: ${lines[lineNo - 1]}\n`;
       }
       totalBytes += read.bytes.length;
-      pins.push({ ...pin, path: raw, snippet });
+      pins.push({ ...pin, path: raw, start_line: start, end_line: end, snippet });
     } catch {
       dropped += 1;
     }
   }
   return { pins, dropped };
+}
+
+/**
+ * Auto-hydrate verbatim disk pins spanning `±CONFLICT_PIN_CONTEXT_LINES` around every
+ * conflict marker block reported in `conflicts`, matching upstream flare-code's
+ * `hydrate_conflict_pins`. Overlapping or adjacent expanded spans in the same file are
+ * merged, and binary/structural conflicts without marker spans are skipped.
+ *
+ * @param {string} repoRoot repository the conflict paths are relative to.
+ * @param {any[]} conflicts merge conflict entries (`rel`, `reason`, `conflictSpans`).
+ * @returns {Promise<any[]>} hydrated pins, in conflict/span order.
+ */
+export async function hydrateConflictPins(repoRoot, conflicts) {
+  const requested = [];
+  for (const conflict of Array.isArray(conflicts) ? conflicts : []) {
+    const spans = Array.isArray(conflict?.conflictSpans) ? conflict.conflictSpans : [];
+    if (spans.length === 0) continue;
+    const expanded = [];
+    for (const span of spans) {
+      const start = Number(span?.startLine);
+      const end = Number(span?.endLine);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) continue;
+      expanded.push([
+        Math.max(1, start - CONFLICT_PIN_CONTEXT_LINES),
+        end + CONFLICT_PIN_CONTEXT_LINES,
+      ]);
+    }
+    expanded.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const merged = [];
+    for (const [start, end] of expanded) {
+      const previous = merged[merged.length - 1];
+      if (previous !== undefined && start <= previous[1] + 1) {
+        if (end > previous[1]) previous[1] = end;
+      } else {
+        merged.push([start, end]);
+      }
+    }
+    for (const [start, end] of merged) {
+      requested.push({
+        path: conflict.rel,
+        start_line: start,
+        end_line: end,
+        note: `merge conflict: ${conflict.reason}`,
+      });
+    }
+  }
+  if (requested.length === 0) return [];
+  const hydrated = await hydratePins(repoRoot, requested);
+  return hydrated.pins;
 }
 
 /** The magic-byte signatures of the image formats a worker may pin or view. */
@@ -2242,8 +2324,10 @@ export async function runWorker({
         content += formatPinsBlock(hydrated.pins, hydrated.dropped, queued);
         content += formatImagePinsBlock(imagePins.pins, imagePins.dropped, queued);
         content += formatDiffSection(diff);
-        content += formatConflictsBlock(conflicts);
-        content += formatSiblingConflictsBlock(siblingConflicts);
+        const conflictPins = await hydrateConflictPins(repoRoot, conflicts);
+        const siblingConflictPins = await hydrateConflictPins(repoRoot, siblingConflicts);
+        content += formatConflictsBlock(conflicts, conflictPins);
+        content += formatSiblingConflictsBlock(siblingConflicts, siblingConflictPins);
         if (workspaceRetained && typeof workspace.root === 'string' && workspace.root.length > 0) {
           content += `\n\nRecovery: overlay kept for recovery at ${workspace.root}`;
         }

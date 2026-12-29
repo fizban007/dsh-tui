@@ -355,6 +355,35 @@ function decodesAsUtf8(buffer) {
 }
 
 /**
+ * Scans merged text for standard `<<<<<<<` .. `>>>>>>>` conflict blocks and returns
+ * their 1-indexed inclusive line ranges, matching upstream flare-code's
+ * `extract_conflict_spans`. An unclosed `<<<<<<<` block closes at the final line.
+ *
+ * @param {string} text merged file text
+ * @returns {Array<{ startLine: number, endLine: number }>}
+ */
+export function extractConflictSpans(text) {
+  const spans = [];
+  if (typeof text !== 'string' || text.length === 0) return spans;
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  let openStart;
+  for (let index = 0; index < lines.length; index += 1) {
+    const lineNo = index + 1;
+    if (lines[index].startsWith('<<<<<<<') && openStart === undefined) {
+      openStart = lineNo;
+    } else if (lines[index].startsWith('>>>>>>>') && openStart !== undefined) {
+      spans.push({ startLine: openStart, endLine: lineNo });
+      openStart = undefined;
+    }
+  }
+  if (openStart !== undefined) {
+    spans.push({ startLine: openStart, endLine: Math.max(lines.length, openStart) });
+  }
+  return spans;
+}
+
+/**
  * How a filesystem failure reads in a conflict reason: its errno code with the message
  * (`EACCES: permission denied, unlink 'f'`), or the message alone when there is no code
  * (Round-5 U21).
@@ -1927,6 +1956,7 @@ export async function mergeModifyWorkspaces(repoRoot, workspaces, options = {}) 
             kind: 'text',
             reason: `${result.conflicts} merge conflict(s) — conflict markers written`,
             candidates: [],
+            conflictSpans: extractConflictSpans(result.content.toString('utf8')),
             ...owned,
           });
         }
